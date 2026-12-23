@@ -1,0 +1,1430 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useState, useEffect, useRef, Suspense } from 'react';
+import { lazyWithRetry } from './utils/lazyWithRetry';
+import { Lock, Fingerprint, ShieldCheck, Wrench, Sparkles, RefreshCw } from 'lucide-react';
+import { Language, Currency, UserProfile, ToolCategory, ProtectedAppConfig } from './types';
+import {
+  getStoredLanguage,
+  setStoredLanguage,
+  getStoredCurrency,
+  setStoredCurrency,
+  getStoredPinnedTools,
+  setStoredPinnedTools,
+  getStoredRecentTools,
+  recordRecentTool,
+} from './utils/storage';
+import { authManager } from './utils/authManager';
+import { isAndroidNativeWebView, isAdminAccessEnabledInCurrentPlatform } from './utils/androidBridge';
+import { adminRoleManager, ADMIN_EMAIL } from './utils/adminRoleManager';
+import { superAdminAuth } from './utils/superAdminAuth';
+import { isDirectAdminRouteUrl } from './utils/interfaceRouter';
+import { appConfigManager } from './utils/appConfigManager';
+import { admobConfigManager } from './utils/admobConfigManager';
+import { goldSilverRateManager } from './utils/goldSilverRateManager';
+import { calendarVersionManager } from './utils/calendarVersionManager';
+import { directAdsService } from './utils/directAdsService';
+import { testConnection } from './firebase/config';
+import {
+  persistNavigationSession,
+  popNavigationView,
+  pushNavigationView,
+  restoreNavigationSession,
+  NavigationSessionState,
+} from './utils/navigationSession';
+import { loadToolDraft, saveToolDraft } from './utils/toolDraftStorage';
+import { ALL_CALCULATORS, getToolName, getToolDesc } from './data/calculatorList';
+import { Header } from './components/Header';
+import { BottomNav } from './components/BottomNav';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { FriendlyErrorBanner } from './components/FriendlyErrorBanner';
+import { sanitizeUserFacingMessage } from './utils/errorSystem';
+import { HomeView } from './views/HomeView';
+import { WelcomeSplash, WELCOME_SHOWN_SESSION_KEY } from './components/WelcomeSplash';
+import { playTapSound } from './utils/audio';
+import { useGlobalLanguageTranslator } from './utils/universalTranslator';
+import { pick5 } from './utils/i18nHelper';
+import { disableSensitiveProductionLogs } from './utils/securityHardening';
+import { appLockManager } from './utils/appLockManager';
+import { ownerSecurity } from './utils/ownerSecurity';
+import { autoPurgeExpiredRecycleBin } from './utils/recycleBinEngine';
+import './utils/androidBridge';
+
+// Core tab & top calculator loaders (idle-preloaded after splash for instant first-tap opening)
+const loadToolsView = () => import('./views/ToolsView').then((m) => ({ default: m.ToolsView }));
+const loadNotebookView = () => import('./views/NotebookView').then((m) => ({ default: m.NotebookView }));
+const loadHistoryView = () => import('./views/HistoryView').then((m) => ({ default: m.HistoryView }));
+const loadSettingsView = () => import('./views/SettingsView').then((m) => ({ default: m.SettingsView }));
+const loadDoodhCalculator = () => import('./components/tools/DoodhCalculator').then((m) => ({ default: m.DoodhCalculator }));
+const loadByajCalculator = () => import('./components/tools/ByajCalculator').then((m) => ({ default: m.ByajCalculator }));
+const loadPriceWeightCalculator = () => import('./components/tools/PriceWeightCalculator').then((m) => ({ default: m.PriceWeightCalculator }));
+const loadGoldSilverCalculator = () => import('./components/tools/GoldSilverCalculator').then((m) => ({ default: m.GoldSilverCalculator }));
+
+// Code-split heavy views & tools with automatic retry so offline/dev chunk fetches never crash ErrorBoundary
+const ToolsView = lazyWithRetry(loadToolsView);
+const NotebookView = lazyWithRetry(loadNotebookView);
+const HistoryView = lazyWithRetry(loadHistoryView);
+const SettingsView = lazyWithRetry(loadSettingsView);
+const RecycleBinView = lazyWithRetry(() => import('./views/RecycleBinView').then((m) => ({ default: m.RecycleBinView })));
+const DoodhCalculator = lazyWithRetry(loadDoodhCalculator);
+const ByajCalculator = lazyWithRetry(loadByajCalculator);
+const PriceWeightCalculator = lazyWithRetry(loadPriceWeightCalculator);
+const GoldSilverCalculator = lazyWithRetry(loadGoldSilverCalculator);
+const RamNaamJaapCounter = lazyWithRetry(() => import('./components/tools/RamNaamJaapCounter').then((m) => ({ default: m.RamNaamJaapCounter })));
+const KhetJotaiCalculator = lazyWithRetry(() => import('./components/tools/KhetJotaiCalculator').then((m) => ({ default: m.KhetJotaiCalculator })));
+const CarBookingManager = lazyWithRetry(() => import('./components/tools/CarBookingManager').then((m) => ({ default: m.CarBookingManager })));
+const QrGeneratorTool = lazyWithRetry(() => import('./components/tools/QrGeneratorTool').then((m) => ({ default: m.QrGeneratorTool })));
+const QrScannerTool = lazyWithRetry(() => import('./components/tools/QrScannerTool').then((m) => ({ default: m.QrScannerTool })));
+const GeneralCalculator = lazyWithRetry(() => import('./components/tools/GeneralCalculator').then((m) => ({ default: m.GeneralCalculator })));
+const PasalMainView = lazyWithRetry(() => import('./hamroPasal/views/PasalMainView').then((m) => ({ default: m.PasalMainView })));
+const StartupAnimationModal = lazyWithRetry(() => import('./components/StartupAnimationModal').then((m) => ({ default: m.StartupAnimationModal })));
+const ApkInstallModal = lazyWithRetry(() => import('./components/ApkInstallModal').then((m) => ({ default: m.ApkInstallModal })));
+const RemindersModal = lazyWithRetry(() => import('./components/RemindersModal').then((m) => ({ default: m.RemindersModal })));
+const NavigationDrawer = lazyWithRetry(() => import('./components/NavigationDrawer').then((m) => ({ default: m.NavigationDrawer })));
+const UserProfileModal = lazyWithRetry(() => import('./components/auth/UserProfileModal').then((m) => ({ default: m.UserProfileModal })));
+const LoginModal = lazyWithRetry(() => import('./components/auth/LoginModal').then((m) => ({ default: m.LoginModal })));
+const PrivacyPolicyModal = lazyWithRetry(() => import('./components/privacy/PrivacyPolicyModal').then((m) => ({ default: m.PrivacyPolicyModal })));
+const DirectAdRequestModal = lazyWithRetry(() => import('./components/ads/DirectAdRequestModal').then((m) => ({ default: m.DirectAdRequestModal })));
+const AdminPanelView = lazyWithRetry(() => import('./views/AdminPanelView').then((m) => ({ default: m.AdminPanelView })));
+
+export default function App() {
+  const allowAdminPlatform = isAdminAccessEnabledInCurrentPlatform();
+  const initialAdminRoute =
+    allowAdminPlatform && typeof window !== 'undefined' && isDirectAdminRouteUrl(window.location);
+  const initialUser = authManager.getCurrentUser() || authManager.ensureGuestSessionOnLaunch();
+  const initialNavSessionRef = useRef<NavigationSessionState | null>(null);
+  if (!initialNavSessionRef.current) {
+    initialNavSessionRef.current = restoreNavigationSession({
+      expectedUid: initialUser?.uid || null,
+      allowAdmin: allowAdminPlatform && Boolean(initialUser && !initialUser.isGuest && adminRoleManager.isAuthorizedAdminIdentity(initialUser.email)),
+    });
+  }
+
+  const [currentView, setCurrentView] = useState<string>(() =>
+    initialAdminRoute ? 'admin_panel' : initialNavSessionRef.current!.currentView
+  );
+  const [isAdminVerified, setIsAdminVerified] = useState<boolean>(() => superAdminAuth.isSessionValid());
+  const [isCheckingAdmin, setIsCheckingAdmin] = useState<boolean>(false);
+  const [navHistory, setNavHistory] = useState<string[]>(() => initialNavSessionRef.current!.navHistory);
+  const [goldSilverInitialMetal, setGoldSilverInitialMetal] = useState<'gold' | 'silver'>(
+    () => initialNavSessionRef.current!.goldSilverInitialMetal
+  );
+  const [language, setLanguage] = useState<Language>(getStoredLanguage());
+  const [currency, setCurrency] = useState<Currency>(getStoredCurrency());
+  const [pinnedIds, setPinnedIds] = useState<string[]>(getStoredPinnedTools());
+  const [recentIds, setRecentIds] = useState<string[]>(getStoredRecentTools());
+  const [toolsCategoryFilter, setToolsCategoryFilter] = useState<ToolCategory>(
+    () => initialNavSessionRef.current!.toolsCategoryFilter
+  );
+  const [user, setUser] = useState<UserProfile | null>(initialUser);
+  const [accountEpoch, setAccountEpoch] = useState<number>(Date.now());
+
+  // Modals & Drawers
+  const [isProfileModalOpen, setIsProfileModalOpen] = useState<boolean>(false);
+  const [isLoginModalOpen, setIsLoginModalOpen] = useState<boolean>(false);
+  const [isPrivacyModalOpen, setIsPrivacyModalOpen] = useState<boolean>(false);
+  const [isDirectAdModalOpen, setIsDirectAdModalOpen] = useState<boolean>(false);
+  const [isApkModalOpen, setIsApkModalOpen] = useState<boolean>(false);
+  const [is3DModalOpen, setIs3DModalOpen] = useState<boolean>(false);
+  const [isDrawerOpen, setIsDrawerOpen] = useState<boolean>(false);
+  const [isRemindersOpen, setIsRemindersOpen] = useState<boolean>(false);
+  const [showWelcomeSplash, setShowWelcomeSplash] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('autostart') === '1') return false;
+    } catch {
+      // ignore URL query errors
+    }
+    return true;
+  });
+  const [appConfig, setAppConfig] = useState<ProtectedAppConfig>(() => appConfigManager.getConfig());
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [isAppLocked, setIsAppLocked] = useState<boolean>(
+    () => appLockManager.isAppLockEnabled() && Boolean(authManager.getCurrentUser())
+  );
+  const [lockPinInput, setLockPinInput] = useState<string>('');
+  const [lockError, setLockError] = useState<string>('');
+  const [isUnlockingBio, setIsUnlockingBio] = useState<boolean>(false);
+
+  const prevUidRef = useRef<string | null>(initialUser?.uid || null);
+  const navStateRef = useRef<{ currentView: string; navHistory: string[] }>({
+    currentView,
+    navHistory,
+  });
+  navStateRef.current = { currentView, navHistory };
+  const hiddenAtRef = useRef<number | null>(null);
+
+  const performLogout = async () => {
+    const active = authManager.getCurrentUser();
+    if (active && !active.isGuest) {
+      await authManager.logout();
+      showToast('सफलतापूर्वक लॉगआउट हो गया। आपका डेटा सुरक्षित है।');
+    } else {
+      // Guest user: never wipe local data silently; open Login/Switch Account screen safely
+      showToast('खाता बदलने के लिए लॉगिन चुनें। आपका डेटा सुरक्षित है।');
+    }
+    setIsProfileModalOpen(false);
+    setIsDrawerOpen(false);
+    setIsLoginModalOpen(true);
+  };
+
+  const handleLogout = async () => {
+    await performLogout();
+  };
+
+  useEffect(() => {
+    disableSensitiveProductionLogs();
+    appLockManager.applyNativeScreenSecurityOnLaunch();
+    const startupTimer = setTimeout(() => {
+      const runCloudBootSync = () => {
+        appConfigManager.startCloudSync();
+        goldSilverRateManager.startCloudSync();
+        admobConfigManager.startCloudSync();
+        calendarVersionManager.startCloudSync();
+        directAdsService.startCloudSync();
+        void appConfigManager.refreshFromCloud();
+        void goldSilverRateManager.refreshFromCloud();
+        void admobConfigManager.refreshFromCloud(false);
+        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          void testConnection().catch(() => {});
+        }
+      };
+
+      const runPurge = () => {
+        const current = authManager.getCurrentUser();
+        void autoPurgeExpiredRecycleBin(current?.uid);
+      };
+      if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+        (window as unknown as { requestIdleCallback: (cb: () => void) => void }).requestIdleCallback(() => {
+          runCloudBootSync();
+          runPurge();
+        });
+      } else {
+        runCloudBootSync();
+        runPurge();
+      }
+    }, 600);
+
+    const unsubConfig = appConfigManager.subscribe((cfg) => {
+      setAppConfig(cfg);
+    });
+
+    const unsubAuth = authManager.subscribe((activeUser) => {
+      const resolvedUser =
+        activeUser ||
+        (authManager.didExplicitSignOut() ? null : authManager.ensureGuestSessionOnLaunch());
+      const prevUid = prevUidRef.current;
+      const nextUid = resolvedUser?.uid || null;
+      const uidChanged = nextUid !== prevUid;
+      prevUidRef.current = nextUid;
+
+      setUser(resolvedUser);
+
+      if (uidChanged) {
+        setPinnedIds(getStoredPinnedTools());
+        setRecentIds(getStoredRecentTools());
+        setCurrency(getStoredCurrency());
+        setLanguage(getStoredLanguage());
+        setAccountEpoch(Date.now());
+
+        if (resolvedUser) {
+          void autoPurgeExpiredRecycleBin(resolvedUser.uid);
+        }
+      }
+    });
+
+    const unsubRole = adminRoleManager.subscribe(() => {
+      setIsAdminVerified(superAdminAuth.isSessionValid());
+    });
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAtRef.current = Date.now();
+      } else if (document.visibilityState === 'visible') {
+        void autoPurgeExpiredRecycleBin(authManager.getCurrentUser()?.uid);
+        void appConfigManager.refreshFromCloud();
+        void goldSilverRateManager.refreshFromCloud();
+        void admobConfigManager.refreshFromCloud(false);
+        const hiddenAt = hiddenAtRef.current;
+        hiddenAtRef.current = null;
+        if (
+          hiddenAt &&
+          Date.now() - hiddenAt >= appLockManager.getIdleLockThresholdMs() &&
+          appLockManager.isAppLockEnabled() &&
+          authManager.getCurrentUser()
+        ) {
+          setLockPinInput('');
+          setLockError('');
+          setIsAppLocked(true);
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      clearTimeout(startupTimer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      unsubConfig();
+      unsubAuth();
+      unsubRole();
+    };
+  }, []);
+
+  // Automatically verify Admin access on Web when signed in as the authorized Admin email
+  useEffect(() => {
+    if (!allowAdminPlatform || !user || user.isGuest || !adminRoleManager.isAuthorizedAdminIdentity(user.email)) {
+      setIsAdminVerified(false);
+      setIsCheckingAdmin(false);
+      return;
+    }
+    let cancelled = false;
+    setIsCheckingAdmin(true);
+    void adminRoleManager
+      .verifyAndSyncRole(user)
+      .then((role) => {
+        if (cancelled) return;
+        if (role === 'admin') {
+          superAdminAuth.syncSessionFromRoleManager();
+          setIsAdminVerified(true);
+        } else {
+          setIsAdminVerified(false);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setIsCheckingAdmin(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [allowAdminPlatform, user?.uid, user?.email, user?.isGuest]);
+
+  // Persist current tool/view and navigation history across temporary interruptions
+  useEffect(() => {
+    persistNavigationSession({
+      currentView,
+      navHistory,
+      goldSilverInitialMetal,
+      toolsCategoryFilter,
+      ownerUid: user?.uid || null,
+      updatedAt: Date.now(),
+    });
+    admobConfigManager.notifyScreen(currentView);
+  }, [currentView, navHistory, goldSilverInitialMetal, toolsCategoryFilter, user?.uid]);
+
+  // Global full-APK + saved-data language translation
+  useGlobalLanguageTranslator(language);
+
+  // Idle-preload core bottom tabs and top Home calculators after splash disappears
+  useEffect(() => {
+    if (showWelcomeSplash || typeof window === 'undefined') return;
+    let cancelled = false;
+    const loaders = [
+      loadToolsView,
+      loadNotebookView,
+      loadHistoryView,
+      loadSettingsView,
+      loadDoodhCalculator,
+      loadByajCalculator,
+      loadPriceWeightCalculator,
+      loadGoldSilverCalculator,
+    ];
+    let index = 0;
+    let timerId: number | null = null;
+    let idleId: number | null = null;
+    const w = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+
+    const scheduleNext = () => {
+      if (cancelled || index >= loaders.length) return;
+      const run = () => {
+        if (cancelled || index >= loaders.length) return;
+        const loader = loaders[index++];
+        loader().catch(() => {
+          // Ignore prefetch errors; lazyWithRetry handles actual navigation
+        }).finally(() => {
+          if (!cancelled && index < loaders.length) {
+            timerId = window.setTimeout(scheduleNext, 180);
+          }
+        });
+      };
+      if (w.requestIdleCallback) {
+        idleId = w.requestIdleCallback(run, { timeout: 1200 });
+      } else {
+        timerId = window.setTimeout(run, 120);
+      }
+    };
+
+    timerId = window.setTimeout(scheduleNext, 350);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+      if (idleId !== null && w.cancelIdleCallback) w.cancelIdleCallback(idleId);
+    };
+  }, [showWelcomeSplash]);
+
+  // Keep latest modal & navigation state accessible to Android hardware Back button
+  const backContextRef = useRef<{
+    currentView: string;
+    canCloseLogin: boolean;
+    closeTopModalIfOpen: () => boolean;
+    goBack: () => void;
+  }>({
+    currentView: 'home',
+    canCloseLogin: false,
+    closeTopModalIfOpen: () => false,
+    goBack: () => {},
+  });
+
+  backContextRef.current = {
+    currentView,
+    canCloseLogin: true,
+    closeTopModalIfOpen: () => {
+      if (showWelcomeSplash) {
+        try {
+          sessionStorage.setItem(WELCOME_SHOWN_SESSION_KEY, '1');
+        } catch {
+          // ignore
+        }
+        setShowWelcomeSplash(false);
+        return true;
+      }
+      if (isPrivacyModalOpen) { setIsPrivacyModalOpen(false); return true; }
+      if (isDirectAdModalOpen) { setIsDirectAdModalOpen(false); return true; }
+      if (isProfileModalOpen) { setIsProfileModalOpen(false); return true; }
+      if (isRemindersOpen) { setIsRemindersOpen(false); return true; }
+      if (isApkModalOpen) { setIsApkModalOpen(false); return true; }
+      if (is3DModalOpen) { setIs3DModalOpen(false); return true; }
+      if (isDrawerOpen) { setIsDrawerOpen(false); return true; }
+      return false;
+    },
+    goBack: () => {
+      const next = popNavigationView(navStateRef.current);
+      setNavHistory(next.navHistory);
+      setCurrentView(next.currentView);
+      window.scrollTo({ top: 0, behavior: 'instant' });
+    },
+  };
+
+  useEffect(() => {
+    window.__ghauleHandleBackPress = (): boolean => {
+      const ctx = backContextRef.current;
+      if (ctx.closeTopModalIfOpen()) {
+        return true;
+      }
+      const ev = new CustomEvent('ghaule-hardware-back', { cancelable: true });
+      const notCancelled = window.dispatchEvent(ev);
+      if (!notCancelled || ev.defaultPrevented) {
+        return true;
+      }
+      if (ctx.currentView !== 'home') {
+        ctx.goBack();
+        return true;
+      }
+      return false;
+    };
+
+    const handlePopState = () => {
+      if (isAndroidNativeWebView()) return;
+      const ctx = backContextRef.current;
+      if (ctx.closeTopModalIfOpen()) {
+        try {
+          window.history.pushState({ ghauleView: ctx.currentView }, '');
+        } catch {
+          // ignore history error
+        }
+        return;
+      }
+      const ev = new CustomEvent('ghaule-hardware-back', { cancelable: true });
+      const notCancelled = window.dispatchEvent(ev);
+      if (!notCancelled || ev.defaultPrevented) {
+        try {
+          window.history.pushState({ ghauleView: ctx.currentView }, '');
+        } catch {
+          // ignore history error
+        }
+        return;
+      }
+      if (ctx.currentView !== 'home') {
+        ctx.goBack();
+      }
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      delete window.__ghauleHandleBackPress;
+    };
+  }, []);
+
+  // Sync state to storage
+  const handleLanguageChange = (lang: Language) => {
+    setLanguage(lang);
+    setStoredLanguage(lang);
+  };
+
+  const handleCurrencyChange = (curr: Currency) => {
+    setCurrency(curr);
+    setStoredCurrency(curr);
+  };
+
+  const handleTogglePin = (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    playTapSound();
+    let updated: string[];
+    if (pinnedIds.includes(id)) {
+      updated = pinnedIds.filter((p) => p !== id);
+    } else {
+      updated = [...pinnedIds, id];
+    }
+    setPinnedIds(updated);
+    setStoredPinnedTools(updated);
+    showToast(
+      updated.includes(id)
+        ? language === 'en'
+          ? 'Pinned to Home screen (★)'
+          : language === 'hi'
+          ? 'होम स्क्रीन पर जोड़ा गया (★)'
+          : language === 'bho'
+          ? 'होम स्क्रीन पर जोड़ल गइल (★)'
+          : language === 'mai'
+          ? 'होम स्क्रीन पर जोड़ल गेल (★)'
+          : 'होम स्क्रिनमा थपियो (★)'
+        : language === 'en'
+        ? 'Removed from Home screen'
+        : language === 'hi'
+        ? 'होम स्क्रीन से हटाया गया'
+        : language === 'bho'
+        ? 'होम स्क्रीन से हटावल गइल'
+        : language === 'mai'
+        ? 'होम स्क्रीन सँ हटाओल गेल'
+        : 'होम स्क्रिनबाट हटाइयो'
+    );
+  };
+
+  const isAuthorizedAdminUser = Boolean(
+    allowAdminPlatform &&
+      user &&
+      !user.isGuest &&
+      adminRoleManager.isAuthorizedAdminIdentity(user.email)
+  );
+
+  const triggerAdminVerification = async (targetUser: UserProfile | null) => {
+    if (!allowAdminPlatform || !targetUser || targetUser.isGuest || !adminRoleManager.isAuthorizedAdminIdentity(targetUser.email)) {
+      return;
+    }
+    setIsCheckingAdmin(true);
+    try {
+      const role = await adminRoleManager.verifyAndSyncRole(targetUser);
+      if (role === 'admin') {
+        superAdminAuth.syncSessionFromRoleManager();
+        setIsAdminVerified(true);
+      } else {
+        setIsAdminVerified(false);
+      }
+    } finally {
+      setIsCheckingAdmin(false);
+    }
+  };
+
+  const openAdminPanel = () => {
+    if (!allowAdminPlatform) return;
+    if (!user || user.isGuest) {
+      setIsLoginModalOpen(true);
+      showToast('Admin Panel के लिए कृपया Google से लॉगिन करें।');
+      return;
+    }
+    if (!adminRoleManager.isAuthorizedAdminIdentity(user.email)) {
+      showToast('Access Denied: केवल अधिकृत Admin खाता ही खोल सकता है।');
+      return;
+    }
+    if (!isAdminVerified) {
+      void triggerAdminVerification(user);
+    }
+    navigateTo('admin_panel');
+  };
+
+  const navigateTo = (view: string) => {
+    if (view === 'bank_investment') {
+      return;
+    }
+    if (view === 'hamro_pasal' && appConfig.features.disableHamroPasal) {
+      showToast('Hamro Pasal is temporarily disabled by Admin.');
+      return;
+    }
+    if (view === 'admin_panel' && !isAuthorizedAdminUser) {
+      return;
+    }
+    if (view === currentView) return;
+    const next = pushNavigationView(navStateRef.current, view);
+    setNavHistory(next.navHistory);
+    setCurrentView(next.currentView);
+    if (!isAndroidNativeWebView() && next.currentView !== 'home') {
+      try {
+        window.history.pushState({ ghauleView: next.currentView }, '');
+      } catch {
+        // ignore browser history errors
+      }
+    }
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  };
+
+  const handleBack = () => {
+    const next = popNavigationView(navStateRef.current);
+    setNavHistory(next.navHistory);
+    setCurrentView(next.currentView);
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  };
+
+  const handleSelectTool = (toolId: string, initialMetal?: 'gold' | 'silver') => {
+    if (initialMetal) {
+      setGoldSilverInitialMetal(initialMetal);
+      const existing = loadToolDraft<Record<string, unknown>>('gold-silver');
+      if (existing && existing.metal !== initialMetal) {
+        saveToolDraft('gold-silver', {
+          ...existing,
+          metal: initialMetal,
+          hasCustomRate: false,
+          selectedPurity: initialMetal === 'gold' ? '24K' : '999',
+          rateBasePurity: initialMetal === 'gold' ? '24K' : '999',
+        });
+      }
+    } else if (toolId === 'gold-silver') {
+      setGoldSilverInitialMetal('gold');
+    }
+    if (toolId === 'car-booking') {
+      setRecentIds(recordRecentTool(toolId));
+      navigateTo('notebook_car');
+      return;
+    }
+    setRecentIds(recordRecentTool(toolId));
+    navigateTo(`tool_${toolId}`);
+  };
+
+  const showToast = (msg: string) => {
+    const safeMsg = sanitizeUserFacingMessage(msg, 'toast', language);
+    setToastMessage(safeMsg);
+    setTimeout(() => {
+      setToastMessage(null);
+    }, 3000);
+  };
+
+  // 100% Pure Offline Interface — Zero Login / Zero Cloud / Zero Admin Blocking
+  const isInsideTool = currentView.startsWith('tool_');
+  const activeToolId = isInsideTool ? currentView.replace('tool_', '') : null;
+  const activeTool = activeToolId
+    ? ALL_CALCULATORS.find((c) => c.id === activeToolId)
+    : null;
+
+  // Complete separation for Hamro Pasal
+  if (currentView === 'hamro_pasal' && !appConfig.features.disableHamroPasal) {
+    return (
+      <>
+        <Suspense fallback={<div className="min-h-[100dvh] bg-[#EAF0F8] dark:bg-[#151E2E] flex items-center justify-center text-[#18243A] dark:text-[#EFF4FB] text-sm font-semibold">Loading...</div>}>
+          <PasalMainView
+            key={`pasal_${accountEpoch}`}
+            language={language}
+            onLanguageChange={handleLanguageChange}
+            onReturnToCalculator={handleBack}
+          />
+        </Suspense>
+        {showWelcomeSplash && !isAppLocked && (
+          <WelcomeSplash
+            language={language}
+            onComplete={() => setShowWelcomeSplash(false)}
+          />
+        )}
+      </>
+    );
+  }
+
+  return (
+    <div className="min-h-[100dvh] bg-[#DFE7F2] dark:bg-[#0F1624] flex justify-center items-start text-[#18243A] dark:text-[#EFF4FB] font-sans antialiased">
+      {/* Android Shell Container */}
+      <div className="w-full max-w-lg min-h-[100dvh] bg-[#EAF0F8] dark:bg-[#151E2E] flex flex-col sm:shadow-2xl relative overflow-x-clip">
+        {/* App Header */}
+        <Header
+          currentView={currentView}
+          activeToolTitle={
+            activeTool
+              ? getToolName(activeTool, language)
+              : currentView === 'admin_panel'
+              ? pick5(language, {
+                  en: 'Admin Panel',
+                  hi: 'एडमिन पैनल',
+                  ne: 'एडमिन पैनल',
+                  bho: 'एडमिन पैनल',
+                  mai: 'एडमिन पैनल',
+                })
+              : currentView === 'recycle_bin'
+              ? 'RECYCLE BIN'
+              : currentView === 'notebook_dudh'
+              ? language === 'en'
+                ? 'Milk Hisab'
+                : 'दूध हिसाब'
+              : currentView === 'notebook_car'
+              ? pick5(language, {
+                  en: 'Car Booking',
+                  hi: 'कार बुकिंग',
+                  ne: 'कार बुकिङ',
+                  bho: 'कार बुकिंग',
+                  mai: 'कार बुकिंग',
+                })
+              : undefined
+          }
+          activeToolSubtitle={
+            activeTool
+              ? getToolDesc(activeTool, language)
+              : currentView === 'admin_panel'
+              ? pick5(language, {
+                  en: 'Admin Control Center',
+                  hi: 'एडमिन कंट्रोल सेंटर',
+                  ne: 'एडमिन कन्ट्रोल सेन्टर',
+                  bho: 'एडमिन कंट्रोल सेंटर',
+                  mai: 'एडमिन कंट्रोल सेंटर',
+                })
+              : currentView === 'recycle_bin'
+              ? '30-Day Automatic Retention'
+              : undefined
+          }
+          onBack={handleBack}
+          language={language}
+          onLanguageChange={handleLanguageChange}
+          onOpenDrawer={() => setIsDrawerOpen(true)}
+          user={user}
+          onOpenApkModal={() => setIsApkModalOpen(true)}
+          onOpenHamroPasal={() => navigateTo('hamro_pasal')}
+          onOpenProfileModal={() => {
+            if (!user || user.isGuest) {
+              setIsLoginModalOpen(true);
+            } else {
+              setIsProfileModalOpen(true);
+            }
+          }}
+          onOpenLoginModal={() => setIsLoginModalOpen(true)}
+        />
+
+        {/* Main View Area */}
+        <main className="flex-1 min-w-0 px-3 sm:px-3.5 pt-3 pb-[calc(5.75rem+env(safe-area-inset-bottom,0px))]">
+          {appConfig.maintenance.maintenanceMode && !isAuthorizedAdminUser && currentView !== 'admin_panel' ? (
+            <div className="min-h-[60vh] flex flex-col items-center justify-center p-4 text-center" data-no-translate="true">
+              <div className="neu-card rounded-3xl p-6 max-w-sm w-full space-y-4">
+                <div className="w-14 h-14 mx-auto rounded-2xl neu-inset-sm flex items-center justify-center text-amber-600 dark:text-amber-400">
+                  <Wrench className="w-7 h-7" />
+                </div>
+                <h2 className="text-lg font-extrabold text-[#18243A] dark:text-[#EFF4FB]">
+                  {pick5(language, {
+                    en: 'Maintenance Mode',
+                    hi: 'ऐप रखरखाव जारी है',
+                    ne: 'मर्मत सम्भार हुँदैछ',
+                    bho: 'ऐप मेंटेनेंस चल रहल बा',
+                    mai: 'ऐप रखरखाव चलि रहल अछि',
+                  })}
+                </h2>
+                <p className="text-xs text-[#68758A] dark:text-[#94A3B8] leading-relaxed">
+                  {appConfig.maintenance.maintenanceMessage ||
+                    'Scheduled maintenance is underway. Please check back shortly.'}
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playTapSound();
+                      void appConfigManager.refreshFromCloud();
+                    }}
+                    className="neu-btn min-h-[42px] px-4 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Refresh</span>
+                  </button>
+                  {allowAdminPlatform && (
+                    <button
+                      type="button"
+                      onClick={() => setIsLoginModalOpen(true)}
+                      className="neu-btn-blue min-h-[42px] px-4 rounded-xl text-xs font-bold text-white cursor-pointer"
+                    >
+                      Admin Sign In
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : appConfigManager.isForceUpdateRequired() && !isAuthorizedAdminUser && currentView !== 'admin_panel' ? (
+            <div className="min-h-[60vh] flex flex-col items-center justify-center p-4 text-center" data-no-translate="true">
+              <div className="neu-card rounded-3xl p-6 max-w-sm w-full space-y-4">
+                <div className="w-14 h-14 mx-auto rounded-2xl neu-inset-sm flex items-center justify-center text-[#2455C5] dark:text-[#7BA5FF]">
+                  <Sparkles className="w-7 h-7" />
+                </div>
+                <h2 className="text-lg font-extrabold text-[#18243A] dark:text-[#EFF4FB]">
+                  {pick5(language, {
+                    en: `Update Required (v${appConfig.maintenance.latestAppVersion})`,
+                    hi: `नया अपडेट आवश्यक है (v${appConfig.maintenance.latestAppVersion})`,
+                    ne: `नयाँ अपडेट आवश्यक छ (v${appConfig.maintenance.latestAppVersion})`,
+                    bho: `नया अपडेट जरूरी बा (v${appConfig.maintenance.latestAppVersion})`,
+                    mai: `नव अपडेट आवश्यक अछि (v${appConfig.maintenance.latestAppVersion})`,
+                  })}
+                </h2>
+                <p className="text-xs text-[#68758A] dark:text-[#94A3B8] leading-relaxed">
+                  {appConfig.maintenance.updateNotes ||
+                    'Please update Gaule Calculator to the latest version to continue.'}
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => window.location.reload()}
+                    className="neu-btn-blue min-h-[42px] px-4 rounded-xl text-xs font-bold text-white cursor-pointer"
+                  >
+                    Reload / Update
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <>
+              {appConfigManager.isUpdateAvailable() && currentView === 'home' && (
+                <div className="mb-3 rounded-2xl neu-card-sm border border-[#2455C5]/25 p-3 flex items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Sparkles className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-extrabold text-[#18243A] dark:text-[#EFF4FB] truncate">
+                        New Update v{appConfig.maintenance.latestAppVersion}
+                      </p>
+                      {appConfig.maintenance.updateNotes && (
+                        <p className="text-[11px] text-[#68758A] dark:text-[#94A3B8] line-clamp-1">
+                          {appConfig.maintenance.updateNotes}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => window.location.reload()}
+                    className="neu-btn-blue px-3 py-1.5 rounded-xl text-[11px] font-bold text-white shrink-0 cursor-pointer"
+                  >
+                    Update
+                  </button>
+                </div>
+              )}
+              {currentView === 'home' && (
+            <HomeView
+              key={`home_${accountEpoch}`}
+              language={language}
+              currency={currency}
+              user={user}
+              pinnedIds={pinnedIds}
+              recentIds={recentIds}
+              onTogglePin={handleTogglePin}
+              onSelectTool={handleSelectTool}
+              onNavigate={(view) => {
+                if (view === 'tools') setToolsCategoryFilter('all');
+                navigateTo(view);
+              }}
+              onSelectCategory={(cat) => {
+                setToolsCategoryFilter(cat);
+                navigateTo('tools');
+              }}
+              onOpenProfileModal={() => setIsProfileModalOpen(true)}
+            />
+          )}
+
+          <Suspense fallback={<div className="py-12 text-center text-xs font-semibold text-[#667085] dark:text-[#94A3B8]">Loading...</div>}>
+            {currentView === 'tools' && (
+              <ToolsView
+                key={`tools_${accountEpoch}`}
+                language={language}
+                currency={currency}
+                pinnedIds={pinnedIds}
+                initialCategory={toolsCategoryFilter}
+                onTogglePin={handleTogglePin}
+                onSelectTool={handleSelectTool}
+                onOpenHamroPasal={() => navigateTo('hamro_pasal')}
+              />
+            )}
+
+            {(currentView === 'notebook' ||
+              currentView === 'notebook_dudh' ||
+              currentView === 'notebook_car') && (
+              <NotebookView
+                key={`notebook_${accountEpoch}_${currentView}`}
+                language={language}
+                currency={currency}
+                showToast={showToast}
+                onNavigate={navigateTo}
+                initialTab={
+                  currentView === 'notebook_dudh'
+                    ? 'dudh'
+                    : currentView === 'notebook_car'
+                    ? 'car'
+                    : 'pasal'
+                }
+              />
+            )}
+
+            {currentView === 'history' && (
+              <HistoryView
+                key={`history_${accountEpoch}`}
+                language={language}
+                currency={currency}
+                showToast={showToast}
+              />
+            )}
+
+            {currentView === 'recycle_bin' && (
+              <RecycleBinView
+                key={`recycle_bin_${accountEpoch}`}
+                language={language}
+                user={user}
+                showToast={showToast}
+              />
+            )}
+
+            {currentView === 'settings' && (
+              <SettingsView
+                key={`settings_${accountEpoch}`}
+                language={language}
+                onLanguageChange={handleLanguageChange}
+                currency={currency}
+                onCurrencyChange={handleCurrencyChange}
+                user={user}
+                onOpenPrivacyModal={() => setIsPrivacyModalOpen(true)}
+                onOpenDirectAdModal={isAuthorizedAdminUser ? () => setIsDirectAdModalOpen(true) : undefined}
+                onOpenProfileModal={() => setIsProfileModalOpen(true)}
+                onOpenLoginModal={() => setIsLoginModalOpen(true)}
+                onLogout={handleLogout}
+                onOpenRecycleBin={() => navigateTo('recycle_bin')}
+                onOpenAdminPanel={isAuthorizedAdminUser ? openAdminPanel : undefined}
+                showToast={showToast}
+              />
+            )}
+
+            {currentView === 'admin_panel' && allowAdminPlatform && (
+              isAuthorizedAdminUser && isAdminVerified ? (
+                <AdminPanelView
+                  language={language}
+                  user={user}
+                  onLogout={handleLogout}
+                  onSwitchAccount={() => {
+                    setIsLoginModalOpen(true);
+                  }}
+                  onBackToApp={() => navigateTo('home')}
+                  showToast={showToast}
+                />
+              ) : isAuthorizedAdminUser && isCheckingAdmin ? (
+                <div className="min-h-[60vh] flex flex-col items-center justify-center p-6 text-center" data-no-translate="true">
+                  <div className="neu-card rounded-3xl p-7 max-w-xs w-full space-y-3">
+                    <div className="w-10 h-10 mx-auto rounded-full border-3 border-[#2455C5] border-t-transparent animate-spin" />
+                    <h2 className="text-base font-bold text-[#18243A] dark:text-[#EFF4FB]">
+                      {pick5(language, {
+                        en: 'Verifying Admin Access...',
+                        hi: 'एडमिन एक्सेस की जाँच हो रही है...',
+                        ne: 'एडमिन पहुँच जाँच भइरहेको छ...',
+                        bho: 'एडमिन एक्सेस के जाँच हो रहल बा...',
+                        mai: 'एडमिन एक्सेसक जाँच भऽ रहल अछि...',
+                      })}
+                    </h2>
+                    <p className="text-xs text-[#68758A] dark:text-[#94A3B8]">
+                      {pick5(language, {
+                        en: `Checking verified Google account (${ADMIN_EMAIL})`,
+                        hi: `Google खाता (${ADMIN_EMAIL}) सत्यापित किया जा रहा है`,
+                        ne: `Google खाता (${ADMIN_EMAIL}) प्रमाणित गरिँदैछ`,
+                        bho: `Google खाता (${ADMIN_EMAIL}) सत्यापित कइल जा रहल बा`,
+                        mai: `Google खाता (${ADMIN_EMAIL}) सत्यापित कएल जा रहल अछि`,
+                      })}
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <div className="min-h-[60vh] flex flex-col items-center justify-center p-6 text-center" data-no-translate="true">
+                  <div className="neu-card rounded-3xl p-7 max-w-xs w-full flex flex-col items-center space-y-3">
+                    <div className="w-14 h-14 rounded-2xl neu-inset-sm flex items-center justify-center text-[#B91C1C] dark:text-[#F87171]">
+                      <Lock className="w-7 h-7" />
+                    </div>
+                    <h2 className="text-lg font-bold text-[#18243A] dark:text-[#EFF4FB]">
+                      {!user || user.isGuest
+                        ? pick5(language, {
+                            en: 'Admin Login Required',
+                            hi: 'एडमिन लॉगिन आवश्यक है',
+                            ne: 'एडमिन लगइन आवश्यक छ',
+                            bho: 'एडमिन लॉगिन जरूरी बा',
+                            mai: 'एडमिन लॉगिन आवश्यक अछि',
+                          })
+                        : isAuthorizedAdminUser
+                        ? pick5(language, {
+                            en: 'Admin Verification Needed',
+                            hi: 'एडमिन सत्यापन आवश्यक है',
+                            ne: 'एडमिन प्रमाणीकरण आवश्यक छ',
+                            bho: 'एडमिन सत्यापन जरूरी बा',
+                            mai: 'एडमिन सत्यापन आवश्यक अछि',
+                          })
+                        : pick5(language, {
+                            en: 'Access Denied',
+                            hi: 'प्रवेश अस्वीकृत',
+                            ne: 'पहुँच अस्वीकृत',
+                            bho: 'एक्सेस मना बा',
+                            mai: 'प्रवेश अस्वीकृत',
+                          })}
+                    </h2>
+                    <p className="text-xs text-[#68758A] dark:text-[#94A3B8] leading-relaxed">
+                      {!user || user.isGuest
+                        ? pick5(language, {
+                            en: `Please sign in with ${ADMIN_EMAIL} via Google to open the Admin Panel.`,
+                            hi: `एडमिन पैनल खोलने के लिए कृपया ${ADMIN_EMAIL} Google खाते से लॉगिन करें।`,
+                            ne: `एडमिन प्यानल खोल्न कृपया ${ADMIN_EMAIL} Google खाताबाट लगइन गर्नुहोस्।`,
+                            bho: `एडमिन पैनल खोले खातिर कृपया ${ADMIN_EMAIL} Google खाता से लॉगिन करीं।`,
+                            mai: `एडमिन पैनल खोलबाक लेल कृपया ${ADMIN_EMAIL} Google खाता सँ लॉगिन करू।`,
+                          })
+                        : isAuthorizedAdminUser
+                        ? adminRoleManager.getLastRoleDiagnostic().message ||
+                          pick5(language, {
+                            en: `Please re-verify Google Sign-In with ${ADMIN_EMAIL} to open the Admin Panel.`,
+                            hi: `एडमिन पैनल खोलने के लिए कृपया ${ADMIN_EMAIL} से Google Sign-In पुनः सत्यापित करें।`,
+                            ne: `एडमिन प्यानल खोल्न कृपया ${ADMIN_EMAIL} बाट Google Sign-In पुनः प्रमाणित गर्नुहोस्।`,
+                            bho: `एडमिन पैनल खोले खातिर कृपया ${ADMIN_EMAIL} से Google Sign-In फेर से सत्यापित करीं।`,
+                            mai: `एडमिन पैनल खोलबाक लेल कृपया ${ADMIN_EMAIL} सँ Google Sign-In पुनः सत्यापित करू।`,
+                          })
+                        : pick5(language, {
+                            en: `This Admin Panel is restricted to ${ADMIN_EMAIL} only.`,
+                            hi: `यह एडमिन पैनल केवल ${ADMIN_EMAIL} के लिए है।`,
+                            ne: `यो एडमिन प्यानल ${ADMIN_EMAIL} को लागि मात्र हो।`,
+                            bho: `ई एडमिन पैनल सिर्फ ${ADMIN_EMAIL} खातिर बा।`,
+                            mai: `ई एडमिन पैनल केवल ${ADMIN_EMAIL} कें लेल अछि।`,
+                          })}
+                    </p>
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => navigateTo('home')}
+                        className="neu-btn min-h-[42px] px-4 rounded-xl font-semibold text-xs cursor-pointer"
+                      >
+                        {pick5(language, {
+                          en: 'Back to Home',
+                          hi: 'होम पर जाएँ',
+                          ne: 'होममा फर्कनुहोस्',
+                          bho: 'होम पर जाईं',
+                          mai: 'होम पर जाउ',
+                        })}
+                      </button>
+                      {isAuthorizedAdminUser && (
+                        <button
+                          type="button"
+                          onClick={() => void triggerAdminVerification(user)}
+                          className="neu-btn min-h-[42px] px-4 rounded-xl font-semibold text-xs cursor-pointer"
+                        >
+                          {pick5(language, {
+                            en: 'Retry Verify',
+                            hi: 'पुनः जाँचें',
+                            ne: 'पुनः जाँच्नुहोस्',
+                            bho: 'फेर से जाँचीं',
+                            mai: 'पुनः जाँचू',
+                          })}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setIsLoginModalOpen(true)}
+                        className="neu-btn-blue min-h-[42px] px-4 rounded-xl font-semibold text-xs cursor-pointer"
+                      >
+                        {!user || user.isGuest
+                          ? pick5(language, {
+                              en: 'Sign In',
+                              hi: 'लॉगिन करें',
+                              ne: 'लगइन गर्नुहोस्',
+                              bho: 'लॉगिन करीं',
+                              mai: 'लॉगिन करू',
+                            })
+                          : isAuthorizedAdminUser
+                          ? pick5(language, {
+                              en: 'Re-Verify Google',
+                              hi: 'Google सत्यापित करें',
+                              ne: 'Google प्रमाणित गर्नुहोस्',
+                              bho: 'Google सत्यापित करीं',
+                              mai: 'Google सत्यापित करू',
+                            })
+                          : pick5(language, {
+                              en: 'Switch Account',
+                              hi: 'खाता बदलें',
+                              ne: 'खाता बदल्नुहोस्',
+                              bho: 'खाता बदलीं',
+                              mai: 'खाता बदलू',
+                            })}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )
+            )}
+
+            {/* Deep Calculator Views */}
+            {currentView === 'tool_doodh' && (
+              <DoodhCalculator
+                key={`doodh_${accountEpoch}`}
+                language={language}
+                currency={currency}
+                onOpenNotebook={() => navigateTo('notebook_dudh')}
+                showToast={showToast}
+              />
+            )}
+
+            {currentView === 'tool_byaj' && (
+              <ByajCalculator
+                key={`byaj_${accountEpoch}`}
+                language={language}
+                currency={currency}
+                showToast={showToast}
+              />
+            )}
+
+            {currentView === 'tool_price-weight' && (
+              <PriceWeightCalculator
+                key={`price_weight_${accountEpoch}`}
+                language={language}
+                currency={currency}
+                onOpenNotebook={() => navigateTo('notebook')}
+                showToast={showToast}
+              />
+            )}
+
+            {currentView === 'tool_gold-silver' && (
+              <GoldSilverCalculator
+                key={`gold_silver_${goldSilverInitialMetal}_${accountEpoch}`}
+                language={language}
+                currency={currency}
+                initialMetal={goldSilverInitialMetal}
+                onOpenNotebook={() => navigateTo('notebook')}
+                showToast={showToast}
+              />
+            )}
+
+            {currentView === 'tool_ram-naam-jaap' && (
+              <RamNaamJaapCounter
+                key={`ram_naam_jaap_${accountEpoch}`}
+                mode="sitaram"
+                language={language}
+                showToast={showToast}
+              />
+            )}
+
+            {currentView === 'tool_radhe-radhe-jaap' && (
+              <RamNaamJaapCounter
+                key={`radhe_radhe_jaap_${accountEpoch}`}
+                mode="radhe_radhe"
+                language={language}
+                showToast={showToast}
+              />
+            )}
+
+            {currentView === 'tool_khet-jotai' && (
+              <KhetJotaiCalculator
+                key={`khet_jotai_${accountEpoch}`}
+                language={language}
+                showToast={showToast}
+              />
+            )}
+
+            {currentView === 'tool_car-booking' && (
+              <CarBookingManager
+                key={`car_booking_${accountEpoch}`}
+                language={language}
+                currency={currency}
+                showToast={showToast}
+                onOpenRecycleBin={() => navigateTo('recycle_bin')}
+              />
+            )}
+
+            {currentView === 'tool_qr-generator' && (
+              <QrGeneratorTool
+                key={`qr_generator_${accountEpoch}`}
+                language={language}
+                showToast={showToast}
+              />
+            )}
+
+            {currentView === 'tool_qr-scanner' && (
+              <QrScannerTool
+                key={`qr_scanner_${accountEpoch}`}
+                language={language}
+                showToast={showToast}
+              />
+            )}
+
+            {/* Generic View for remaining tools */}
+            {isInsideTool &&
+              activeTool &&
+              ![
+                'doodh',
+                'byaj',
+                'price-weight',
+                'gold-silver',
+                'ram-naam-jaap',
+                'radhe-radhe-jaap',
+                'khet-jotai',
+                'car-booking',
+                'qr-generator',
+                'qr-scanner',
+              ].includes(activeTool.id) && (
+                <GeneralCalculator
+                  key={`general_${activeTool.id}_${accountEpoch}`}
+                  tool={activeTool}
+                  language={language}
+                  currency={currency}
+                  showToast={showToast}
+                  onBack={handleBack}
+                />
+            )}
+          </Suspense>
+            </>
+          )}
+        </main>
+
+        {/* Bottom Navigation */}
+        <BottomNav
+          currentView={currentView}
+          onNavigate={navigateTo}
+          language={language}
+        />
+
+        <Suspense fallback={null}>
+          {/* Side Navigation Drawer */}
+          {isDrawerOpen && (
+            <NavigationDrawer
+              isOpen={isDrawerOpen}
+              onClose={() => setIsDrawerOpen(false)}
+              currentView={currentView}
+              onNavigate={navigateTo}
+              language={language}
+              onLanguageChange={handleLanguageChange}
+              currency={currency}
+              onCurrencyChange={handleCurrencyChange}
+              user={user}
+              onOpenProfileModal={() => setIsProfileModalOpen(true)}
+              onOpenLoginModal={() => setIsLoginModalOpen(true)}
+              onLogout={handleLogout}
+              onOpenPrivacyModal={() => setIsPrivacyModalOpen(true)}
+              onOpenDirectAdModal={isAuthorizedAdminUser ? () => setIsDirectAdModalOpen(true) : undefined}
+              onOpenAdminPanel={isAuthorizedAdminUser ? openAdminPanel : undefined}
+            />
+          )}
+
+          {/* 3D Startup Animation Modal */}
+          {is3DModalOpen && (
+            <StartupAnimationModal
+              isOpen={is3DModalOpen}
+              onClose={() => setIs3DModalOpen(false)}
+              language={language}
+            />
+          )}
+
+          {/* Android APK & WebAPK Install & Troubleshooting Modal */}
+          {isApkModalOpen && (
+            <ApkInstallModal
+              isOpen={isApkModalOpen}
+              onClose={() => setIsApkModalOpen(false)}
+              language={language}
+              onDirectAccess={() => {
+                if (!user) {
+                  const guestUser = authManager.ensureGuestSessionOnLaunch();
+                  setUser(guestUser);
+                }
+                setIsApkModalOpen(false);
+              }}
+            />
+          )}
+
+          {/* Reminders & Alerts Modal */}
+          {isRemindersOpen && (
+            <RemindersModal
+              isOpen={isRemindersOpen}
+              onClose={() => setIsRemindersOpen(false)}
+              language={language}
+              showToast={showToast}
+            />
+          )}
+
+          {/* Profile Modal (Google Account + Offline Business Identity) */}
+          {isProfileModalOpen && (
+            <UserProfileModal
+              isOpen={isProfileModalOpen}
+              onClose={() => setIsProfileModalOpen(false)}
+              user={user}
+              language={language}
+              showToast={showToast}
+              onOpenLoginModal={() => setIsLoginModalOpen(true)}
+              onLogout={handleLogout}
+              onOpenAdminPanel={isAuthorizedAdminUser ? openAdminPanel : undefined}
+            />
+          )}
+
+          {/* Google Login + Guest Mode Modal */}
+          {isLoginModalOpen && (
+            <LoginModal
+              isOpen={isLoginModalOpen}
+              canClose={true}
+              onClose={() => setIsLoginModalOpen(false)}
+              language={language}
+              onLanguageChange={handleLanguageChange}
+              onLoginSuccess={(loggedInUser) => {
+                setUser(loggedInUser);
+                setIsLoginModalOpen(false);
+                if (!loggedInUser.isGuest) {
+                  showToast(
+                    loggedInUser.name
+                      ? `Welcome, ${loggedInUser.name}!`
+                      : 'Signed in with Google!'
+                  );
+                }
+              }}
+              onOpenPrivacyPolicy={() => {
+                setIsLoginModalOpen(false);
+                setIsPrivacyModalOpen(true);
+              }}
+              onOpenApkModal={() => {
+                setIsLoginModalOpen(false);
+                setIsApkModalOpen(true);
+              }}
+            />
+          )}
+
+          {/* Dedicated Privacy Policy Modal */}
+          {isPrivacyModalOpen && (
+            <PrivacyPolicyModal
+              isOpen={isPrivacyModalOpen}
+              onClose={() => setIsPrivacyModalOpen(false)}
+              language={language}
+            />
+          )}
+
+          {/* Direct Advertisement Contact & Request Status Modal (Admin only) */}
+          {isDirectAdModalOpen && isAuthorizedAdminUser && (
+            <DirectAdRequestModal
+              isOpen={isDirectAdModalOpen}
+              onClose={() => setIsDirectAdModalOpen(false)}
+              language={language}
+              user={user}
+              onOpenLoginModal={() => setIsLoginModalOpen(true)}
+              showToast={showToast}
+            />
+          )}
+        </Suspense>
+
+        {/* Offline Status Indicator */}
+        <OfflineIndicator language={language} />
+
+        {/* Calm User-Friendly Error Notification Banner */}
+        <FriendlyErrorBanner language={language} />
+
+        {/* Cold-Launch Welcome Splash Theme -> Directly reveals Main Dashboard */}
+        {showWelcomeSplash && !isAppLocked && (
+          <WelcomeSplash
+            language={language}
+            onComplete={() => setShowWelcomeSplash(false)}
+          />
+        )}
+
+        {/* Ephemeral Snackbar Notification */}
+        {toastMessage && (
+          <div className="fixed top-[calc(4.75rem+env(safe-area-inset-top,0px))] left-1/2 -translate-x-1/2 z-[65] neu-blue-panel text-white text-xs font-bold py-2 px-4 rounded-2xl max-w-[calc(100vw-2rem)] text-center break-words shadow-xl pointer-events-none">
+            {toastMessage}
+          </div>
+        )}
+
+        {/* Optional Enterprise App Lock Screen (Biometric + Salted PIN) */}
+        {isAppLocked && user && (
+          <div className="fixed inset-0 z-[90] bg-[#EAF0F8] dark:bg-[#151E2E] flex items-center justify-center p-4 pt-[calc(1rem+env(safe-area-inset-top,0px))] pb-[calc(1rem+env(safe-area-inset-bottom,0px))] overflow-y-auto">
+            <div className="w-full max-w-sm neu-card rounded-3xl p-5 sm:p-6 space-y-4 sm:space-y-5 text-center my-auto">
+              <div className="w-16 h-16 mx-auto rounded-2xl neu-blue-panel text-white flex items-center justify-center">
+                <Lock className="w-8 h-8" />
+              </div>
+
+              <div className="space-y-1">
+                <h2 className="text-base font-extrabold text-[#18243A] dark:text-[#EFF4FB]">
+                  GAULE CALCULATOR Locked
+                </h2>
+                <p className="text-xs text-[#68758A] dark:text-[#94A3B8] truncate">
+                  {user.name && !/^guest/i.test(user.name) ? user.name : 'Offline Device Mode'}
+                </p>
+              </div>
+
+              {appLockManager.isBiometricHardwareAvailable() && (
+                <button
+                  type="button"
+                  disabled={isUnlockingBio}
+                  onClick={async () => {
+                    setLockError('');
+                    setIsUnlockingBio(true);
+                    const res = await appLockManager.authenticateBiometric(user.uid);
+                    setIsUnlockingBio(false);
+                    if (res.success) {
+                      setIsAppLocked(false);
+                      setLockPinInput('');
+                    } else {
+                      setLockError(res.error || 'Biometric unlock failed.');
+                    }
+                  }}
+                  className="w-full min-h-[48px] py-2.5 px-4 rounded-2xl neu-btn-blue text-white text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                >
+                  <Fingerprint className="w-4.5 h-4.5" />
+                  <span>{isUnlockingBio ? 'Verifying...' : 'Unlock with Fingerprint / Device Lock'}</span>
+                </button>
+              )}
+
+              {ownerSecurity.isPinEnabled() && (
+                <form
+                  className="space-y-3"
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setLockError('');
+                    const res = await ownerSecurity.verifyPinAsync(lockPinInput);
+                    if (res.ok) {
+                      setIsAppLocked(false);
+                      setLockPinInput('');
+                    } else if (res.locked) {
+                      setLockError(`Too many wrong attempts. Try again in ${res.remainingSeconds}s.`);
+                    } else {
+                      setLockError('Incorrect Security PIN.');
+                    }
+                  }}
+                >
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={lockPinInput}
+                    onChange={(e) => setLockPinInput(e.target.value.replace(/\D/g, ''))}
+                    placeholder="Enter Security PIN"
+                    className="w-full min-h-[46px] py-2 px-4 rounded-2xl neu-inset-sm text-center text-sm font-extrabold tracking-widest text-[#18243A] dark:text-[#EFF4FB] outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="w-full min-h-[44px] py-2 px-4 rounded-2xl neu-btn text-xs font-extrabold text-[#18243A] dark:text-[#EFF4FB] flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <ShieldCheck className="w-4 h-4 text-[#2455C5]" />
+                    <span>Unlock with PIN</span>
+                  </button>
+                </form>
+              )}
+
+              {!appLockManager.isBiometricHardwareAvailable() && !ownerSecurity.isPinEnabled() && (
+                <button
+                  type="button"
+                  onClick={() => setIsAppLocked(false)}
+                  className="w-full min-h-[44px] py-2 px-4 rounded-2xl neu-btn-blue text-white text-xs font-extrabold cursor-pointer"
+                >
+                  Continue
+                </button>
+              )}
+
+              {lockError && (
+                <p className="text-[11px] font-bold text-red-600 dark:text-red-400">{lockError}</p>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

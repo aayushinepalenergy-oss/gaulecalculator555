@@ -1,0 +1,800 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User account identity, subscription status, and preferences stored under users/{uid}",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "email": { "type": "string" },
+        "name": { "type": "string" },
+        "photoURL": { "type": "string" },
+        "phoneNumber": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "lastLogin": { "type": ["string", "number"] },
+        "subscriptionPlan": { "type": "string" },
+        "subscriptionStatus": { "type": "string" },
+        "accountStatus": { "type": "string" },
+        "nonSensitiveSettings": {
+          "type": "object",
+          "properties": {
+            "language": { "type": "string" },
+            "currency": { "type": "string" },
+            "pinnedTools": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "provider": { "type": "string" },
+        "isAnonymous": { "type": "boolean" },
+        "linkedProviders": { "type": "array", "items": { "type": "string" } },
+        "phoneLocked": { "type": "boolean" },
+        "profileLocked": { "type": "boolean" },
+        "verifiedAt": { "type": ["number", "null"] },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["uid", "name"]
+    },
+    "UserDataRecord": {
+      "title": "UserDataRecord",
+      "description": "User-isolated private record envelope stored under users/{uid}/{module}/{recordId}",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "module": { "type": "string" },
+        "action": { "type": "string", "enum": ["set", "delete"] },
+        "deleted": { "type": "boolean" },
+        "version": { "type": "number" },
+        "updatedAt": { "type": "number" },
+        "syncedAt": { "type": ["number", "null"] },
+        "data": { "type": ["object", "null"] }
+      },
+      "required": ["id", "ownerUid", "module", "action", "deleted", "version", "updatedAt"]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized Admin account record",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "role": { "type": "string", "enum": ["admin"] },
+        "name": { "type": "string" },
+        "assignedBy": { "type": "string" },
+        "assignedAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["uid", "email", "role"]
+    },
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Protected application branding, feature toggles, security policy, backup policy, and maintenance settings",
+      "type": "object",
+      "properties": {
+        "branding": { "type": "object" },
+        "features": { "type": "object" },
+        "securityPolicy": { "type": "object" },
+        "backupPolicy": { "type": "object" },
+        "maintenance": { "type": "object" },
+        "configVersion": { "type": "number" },
+        "updatedAt": { "type": "number" },
+        "updatedBy": { "type": "string" }
+      },
+      "required": ["branding", "features", "securityPolicy", "backupPolicy", "maintenance", "updatedAt"]
+    },
+    "AdMobConfig": {
+      "title": "AdMobConfig",
+      "description": "Dynamic AdMob advertisement controls, unit IDs, placement toggles, frequency limits, and policy flags stored at app_config/admob (Admin write only, public read for APK sync)",
+      "type": "object",
+      "properties": {
+        "ads_enabled": { "type": "boolean" },
+        "banner_enabled": { "type": "boolean" },
+        "interstitial_enabled": { "type": "boolean" },
+        "rewarded_enabled": { "type": "boolean" },
+        "native_enabled": { "type": "boolean" },
+        "banner_ad_unit_id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^(|ca-app-pub-[0-9]{16}/[0-9]{10})$"
+        },
+        "interstitial_ad_unit_id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^(|ca-app-pub-[0-9]{16}/[0-9]{10})$"
+        },
+        "rewarded_ad_unit_id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^(|ca-app-pub-[0-9]{16}/[0-9]{10})$"
+        },
+        "native_ad_unit_id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^(|ca-app-pub-[0-9]{16}/[0-9]{10})$"
+        },
+        "ad_frequency": { "type": "number" },
+        "min_interval_seconds": { "type": "number" },
+        "max_ads_per_session": { "type": "number" },
+        "placements": {
+          "type": "object",
+          "properties": {
+            "home_banner": { "type": "boolean" },
+            "calculator_banner": { "type": "boolean" },
+            "history_banner": { "type": "boolean" },
+            "other_banner": { "type": "boolean" },
+            "rewarded_available": { "type": "boolean" }
+          }
+        },
+        "use_test_ads_only": { "type": "boolean" },
+        "child_directed_treatment": { "type": "boolean" },
+        "under_age_of_consent": { "type": "boolean" },
+        "max_ad_content_rating": { "type": "string", "enum": ["G", "PG", "T", "MA"] },
+        "config_version": { "type": "number" },
+        "updated_at": { "type": "number" },
+        "updated_by": { "type": "string", "maxLength": 256 }
+      },
+      "required": [
+        "ads_enabled",
+        "banner_enabled",
+        "interstitial_enabled",
+        "rewarded_enabled",
+        "native_enabled",
+        "banner_ad_unit_id",
+        "interstitial_ad_unit_id",
+        "rewarded_ad_unit_id",
+        "native_ad_unit_id",
+        "ad_frequency",
+        "min_interval_seconds",
+        "max_ads_per_session",
+        "placements",
+        "use_test_ads_only",
+        "child_directed_treatment",
+        "under_age_of_consent",
+        "max_ad_content_rating",
+        "config_version",
+        "updated_at",
+        "updated_by"
+      ]
+    },
+    "DirectAdRequest": {
+      "title": "DirectAdRequest",
+      "description": "Advertiser-submitted direct sponsorship request completely separate from Google AdMob",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 120 },
+        "trackingCode": { "type": "string", "pattern": "^AD-[A-Z0-9]{6}$" },
+        "ownerUid": { "type": "string", "maxLength": 160 },
+        "businessName": { "type": "string", "maxLength": 140 },
+        "contactNumber": { "type": "string", "maxLength": 32 },
+        "email": { "type": "string", "maxLength": 200 },
+        "adTitle": { "type": "string", "maxLength": 120 },
+        "adDetails": { "type": "string", "maxLength": 1200 },
+        "targetUrl": { "type": "string", "maxLength": 500 },
+        "format": { "type": "string", "enum": ["banner", "native", "sponsored_video"] },
+        "placement": { "type": "string", "enum": ["home", "tools", "history", "all"] },
+        "mediaType": { "type": "string", "enum": ["image", "video", "none"] },
+        "mediaUrl": { "type": "string", "maxLength": 1200 },
+        "mediaStoragePath": { "type": "string", "maxLength": 500 },
+        "requestedStartDate": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "requestedEndDate": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "budgetAmount": { "type": "number" },
+        "currency": { "type": "string", "enum": ["NPR", "INR"] },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected", "published"] },
+        "adminNote": { "type": "string", "maxLength": 500 },
+        "publishedCampaignId": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": [
+        "id",
+        "trackingCode",
+        "ownerUid",
+        "businessName",
+        "contactNumber",
+        "email",
+        "adTitle",
+        "adDetails",
+        "format",
+        "placement",
+        "mediaType",
+        "requestedStartDate",
+        "requestedEndDate",
+        "budgetAmount",
+        "currency",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DirectAdCampaign": {
+      "title": "DirectAdCampaign",
+      "description": "Published direct sponsorship campaign with schedule, automatic expiry, real impression/click counters, and separate direct revenue tracking",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 120 },
+        "requestId": { "type": "string", "maxLength": 120 },
+        "advertiserUid": { "type": "string", "maxLength": 160 },
+        "advertiserEmail": { "type": "string", "maxLength": 200 },
+        "businessName": { "type": "string", "maxLength": 140 },
+        "contactNumber": { "type": "string", "maxLength": 32 },
+        "adTitle": { "type": "string", "maxLength": 120 },
+        "adDetails": { "type": "string", "maxLength": 1200 },
+        "targetUrl": { "type": "string", "maxLength": 500 },
+        "format": { "type": "string", "enum": ["banner", "native", "sponsored_video"] },
+        "placement": { "type": "string", "enum": ["home", "tools", "history", "all"] },
+        "mediaType": { "type": "string", "enum": ["image", "video", "none"] },
+        "mediaUrl": { "type": "string", "maxLength": 1200 },
+        "mediaStoragePath": { "type": "string", "maxLength": 500 },
+        "startDate": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "endDate": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "enabled": { "type": "boolean" },
+        "agreedAmount": { "type": "number" },
+        "currency": { "type": "string", "enum": ["NPR", "INR"] },
+        "impressions": { "type": "number" },
+        "clicks": { "type": "number" },
+        "priority": { "type": "number" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" },
+        "publishedBy": { "type": "string", "maxLength": 256 }
+      },
+      "required": [
+        "id",
+        "businessName",
+        "adTitle",
+        "format",
+        "placement",
+        "mediaType",
+        "startDate",
+        "endDate",
+        "enabled",
+        "agreedAmount",
+        "currency",
+        "impressions",
+        "clicks",
+        "priority",
+        "createdAt",
+        "updatedAt",
+        "publishedBy"
+      ]
+    },
+    "SecurityLog": {
+      "title": "SecurityLog",
+      "description": "Immutable Admin security audit log entry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "eventType": { "type": "string" },
+        "email": { "type": "string" },
+        "uid": { "type": "string" },
+        "details": { "type": "string" },
+        "timestamp": { "type": "number" },
+        "source": { "type": "string" }
+      },
+      "required": ["id", "eventType", "timestamp"]
+    },
+    "CalendarVersion": {
+      "title": "CalendarVersion",
+      "description": "Published calendar dataset for specific Bikram Sambat year",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "year": { "type": "number" },
+        "status": { "type": "string" },
+        "publishedBy": { "type": "string" },
+        "publishedAt": { "type": "number" },
+        "totalDays": { "type": "number" },
+        "months": { "type": "string" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "year", "publishedBy", "publishedAt"]
+    },
+    "CalendarAuditLog": {
+      "title": "CalendarAuditLog",
+      "description": "Immutable audit trail of calendar operations",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "action": { "type": "string" },
+        "targetYear": { "type": "number" },
+        "authorEmail": { "type": "string" },
+        "authorUid": { "type": "string" },
+        "authorRole": { "type": "string" },
+        "details": { "type": "string" },
+        "timestamp": { "type": "number" }
+      },
+      "required": ["id", "action", "authorEmail", "authorUid", "timestamp"]
+    },
+    "CalendarBackup": {
+      "title": "CalendarBackup",
+      "description": "Calendar backup snapshot for disaster recovery",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "year": { "type": "number" },
+        "label": { "type": "string" },
+        "createdBy": { "type": "string" },
+        "timestamp": { "type": "number" },
+        "dataSnapshot": { "type": "string" }
+      },
+      "required": ["id", "year", "createdBy", "timestamp"]
+    },
+    "MarketRates": {
+      "title": "MarketRates",
+      "description": "Daily Nepal Gold and Silver market rates",
+      "type": "object",
+      "properties": {
+        "gold_rate_per_tola": { "type": "number" },
+        "silver_rate_per_tola": { "type": "number" },
+        "gold_rate_purity": { "type": "string" },
+        "silver_rate_purity": { "type": "string" },
+        "source": { "type": "string" },
+        "updated_at": { "type": "number" },
+        "updated_by": { "type": "string" },
+        "rate_type": { "type": "string", "enum": ["official", "manual", "offline"] }
+      },
+      "required": ["gold_rate_per_tola", "silver_rate_per_tola", "updated_at"]
+    },
+    "AccountGovernance": {
+      "title": "AccountGovernance",
+      "description": "Non-private account status, verification, blue tick, and operational identity metadata managed for Admin governance",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "displayLabel": { "type": "string" },
+        "email": { "type": "string" },
+        "phoneNumber": { "type": "string" },
+        "photoURL": { "type": "string" },
+        "provider": { "type": "string" },
+        "accountStatus": { "type": "string", "enum": ["active", "suspended", "blocked", "guest"] },
+        "accountStatusReason": { "type": "string" },
+        "accountStatusUpdatedAt": { "type": "number" },
+        "accountStatusUpdatedBy": { "type": "string" },
+        "verificationStatus": { "type": "string", "enum": ["not_verified", "pending", "approved", "rejected"] },
+        "blueTick": { "type": "boolean" },
+        "verificationReason": { "type": "string" },
+        "verifiedAt": { "type": ["number", "null"] },
+        "verifiedBy": { "type": "string" },
+        "subscriptionPlan": { "type": "string", "enum": ["free", "premium_monthly", "premium_yearly", "lifetime_pro"] },
+        "subscriptionStatus": { "type": "string", "enum": ["active", "expired", "free", "suspended", "blocked"] },
+        "appVersion": { "type": "string" },
+        "registeredAt": { "type": "number" },
+        "lastLoginAt": { "type": "number" },
+        "lastActiveAt": { "type": "number" },
+        "lastActiveDateKathmandu": { "type": "string" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["uid", "accountStatus", "subscriptionPlan", "updatedAt"]
+    },
+    "DailyActiveUserEntry": {
+      "title": "DailyActiveUserEntry",
+      "description": "Unique daily active authenticated UID record scoped by Asia/Kathmandu calendar date",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "dateKey": { "type": "string" },
+        "timezone": { "type": "string", "enum": ["Asia/Kathmandu"] },
+        "firstSeenAt": { "type": "number" },
+        "lastSeenAt": { "type": "number" },
+        "appVersion": { "type": "string" }
+      },
+      "required": ["uid", "dateKey", "timezone", "firstSeenAt", "lastSeenAt"]
+    },
+    "AccountActionHistory": {
+      "title": "AccountActionHistory",
+      "description": "Immutable history of Admin account access actions (activate, suspend, block, unblock)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "targetUid": { "type": "string" },
+        "targetEmail": { "type": "string" },
+        "actionType": { "type": "string", "enum": ["activate", "suspend", "block", "unblock"] },
+        "previousStatus": { "type": "string" },
+        "newStatus": { "type": "string" },
+        "reason": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "adminEmail": { "type": "string" },
+        "timestamp": { "type": "number" }
+      },
+      "required": ["id", "targetUid", "actionType", "previousStatus", "newStatus", "adminUid", "adminEmail", "timestamp"]
+    },
+    "VerificationHistory": {
+      "title": "VerificationHistory",
+      "description": "Immutable history of Admin verification and Blue Tick decisions",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "targetUid": { "type": "string" },
+        "targetEmail": { "type": "string" },
+        "actionType": { "type": "string", "enum": ["grant_blue_tick", "remove_blue_tick", "approve_verification", "reject_verification", "set_verification_status"] },
+        "previousStatus": { "type": "string" },
+        "newStatus": { "type": "string" },
+        "previousBlueTick": { "type": "boolean" },
+        "newBlueTick": { "type": "boolean" },
+        "reason": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "adminEmail": { "type": "string" },
+        "timestamp": { "type": "number" }
+      },
+      "required": ["id", "targetUid", "actionType", "newStatus", "newBlueTick", "adminUid", "adminEmail", "timestamp"]
+    },
+    "UserNotification": {
+      "title": "UserNotification",
+      "description": "Single-user or broadcast operational announcement created by Admin",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "type": { "type": "string", "enum": ["announcement", "maintenance", "app_update", "service_info", "account_notice"] },
+        "targetType": { "type": "string", "enum": ["single", "all"] },
+        "targetUid": { "type": "string" },
+        "targetEmail": { "type": "string" },
+        "targetName": { "type": "string" },
+        "deliveryStatus": { "type": "string", "enum": ["sent", "delivered", "read", "failed"] },
+        "createdByUid": { "type": "string" },
+        "createdByEmail": { "type": "string" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["id", "title", "message", "type", "targetType", "targetUid", "deliveryStatus", "createdByUid", "createdByEmail", "createdAt"]
+    },
+    "AdminAuditLog": {
+      "title": "AdminAuditLog",
+      "description": "Immutable Admin audit trail for all user governance, verification, and notification actions",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "adminEmail": { "type": "string" },
+        "targetUid": { "type": "string" },
+        "actionType": { "type": "string" },
+        "previousStatus": { "type": "string" },
+        "newStatus": { "type": "string" },
+        "reason": { "type": "string" },
+        "timestamp": { "type": "number" }
+      },
+      "required": ["id", "adminUid", "adminEmail", "targetUid", "actionType", "timestamp"]
+    },
+    "SecurityAuditEvent": {
+      "title": "SecurityAuditEvent",
+      "description": "User-isolated security audit trail (login, logout, account switch, backup, biometric, integrity alerts)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "eventType": { "type": "string" },
+        "severity": { "type": "string", "enum": ["info", "warning", "critical"] },
+        "details": { "type": "string" },
+        "timestamp": { "type": "number" },
+        "source": { "type": "string" }
+      },
+      "required": ["id", "ownerUid", "eventType", "timestamp"]
+    },
+    "OperationalMetric": {
+      "title": "OperationalMetric",
+      "description": "Aggregate non-private operational analytics summary maintained by Admin",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "totalAccounts": { "type": "number" },
+        "activeAccounts": { "type": "number" },
+        "suspendedAccounts": { "type": "number" },
+        "blockedAccounts": { "type": "number" },
+        "dailyActiveUsers": { "type": "number" },
+        "dauDateKey": { "type": "string" },
+        "premiumAccounts": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "totalAccounts", "updatedAt"]
+    },
+    "SharedHisabRecord": {
+      "title": "SharedHisabRecord",
+      "description": "Read-only shared hisab record snapshot keyed by cryptographically secure non-enumerable Share ID",
+      "type": "object",
+      "properties": {
+        "shareId": {
+          "type": "string",
+          "minLength": 12,
+          "maxLength": 28,
+          "pattern": "^[A-Z]{2,4}(-[A-HJ-NP-Z2-9]{4}){2,4}$"
+        },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "ownerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "ownerShopName": { "type": "string", "maxLength": 120 },
+        "originalRecordId": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "moduleType": {
+          "type": "string",
+          "enum": ["milk_hisab", "dairy_hisab", "customer_hisab", "shop_hisab", "byaj_hisab", "other_hisab"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "disabled", "revoked"]
+        },
+        "readOnly": { "type": "boolean" },
+        "currency": { "type": "string", "enum": ["NPR", "INR"] },
+        "recordTitle": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "periodLabel": { "type": "string", "maxLength": 120 },
+        "summary": { "type": "object" },
+        "entries": { "type": "array" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "version": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "lastSyncedAt": { "type": "number" }
+      },
+      "required": [
+        "shareId",
+        "ownerUid",
+        "ownerName",
+        "originalRecordId",
+        "moduleType",
+        "status",
+        "readOnly",
+        "currency",
+        "recordTitle",
+        "summary",
+        "entries",
+        "version",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SharedHisabAccessLog": {
+      "title": "SharedHisabAccessLog",
+      "description": "Immutable read-only access audit event recorded when an authorized viewer opens a shared hisab record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "shareId": {
+          "type": "string",
+          "minLength": 12,
+          "maxLength": 28,
+          "pattern": "^[A-Z]{2,4}(-[A-HJ-NP-Z2-9]{4}){2,4}$"
+        },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "viewerUid": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "viewerLabel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "accessedAt": { "type": "string", "format": "date-time" },
+        "clientTimestamp": { "type": "number" }
+      },
+      "required": ["id", "shareId", "ownerUid", "viewerUid", "viewerLabel", "accessedAt"]
+    },
+    "RecycleBinRecord": {
+      "title": "RecycleBinRecord",
+      "description": "User-isolated Recycle Bin entry with server-trusted 30-day retention deadline and full recoverable snapshot",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "recordId": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "module": { "type": "string", "enum": ["recycle_bin"] },
+        "action": { "type": "string", "enum": ["set", "delete"] },
+        "deleted": { "type": "boolean" },
+        "version": { "type": "number" },
+        "updatedAt": { "type": "number" },
+        "syncedAt": { "type": ["number", "null"] },
+        "deletionStatus": {
+          "type": "string",
+          "enum": ["active", "restored", "permanently_deleted", "expired"]
+        },
+        "expiresAtMs": { "type": ["number", "null"] },
+        "serverDeletedAt": { "type": ["string", "null"], "format": "date-time" },
+        "serverExpiresAt": { "type": ["string", "null"], "format": "date-time" },
+        "data": { "type": ["object", "null"] }
+      },
+      "required": ["id", "ownerUid", "module", "action", "deleted", "version", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "UserProfile",
+      "description": "User account profile, UID identity, subscription, and preferences"
+    },
+    "/users/{userId}/notes/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated notes records"
+    },
+    "/users/{userId}/history/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated calculation history records"
+    },
+    "/users/{userId}/calculations/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated saved calculation records"
+    },
+    "/users/{userId}/savedRecords/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated saved calculator records"
+    },
+    "/users/{userId}/customers/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated Khata customer records"
+    },
+    "/users/{userId}/transactions/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated transaction records"
+    },
+    "/users/{userId}/khata/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated khata ledger entries"
+    },
+    "/users/{userId}/milkDiary/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated milk diary records"
+    },
+    "/users/{userId}/milkRecords/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated milk business calculation records"
+    },
+    "/users/{userId}/byajLedger/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated interest (Byaj) ledger records"
+    },
+    "/users/{userId}/hamroPasal/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated Hamro Pasal shops, customers, products, and orders"
+    },
+    "/users/{userId}/milkManagement/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated Dairy/Milk business management data"
+    },
+    "/users/{userId}/bankInvestment/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated bank and investment records"
+    },
+    "/users/{userId}/settings/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated app and tool settings"
+    },
+    "/users/{userId}/branding/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated dairy/shop branding profile"
+    },
+    "/users/{userId}/privateProfile/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated extended profile details and attachments"
+    },
+    "/users/{userId}/ramNaamJaap/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated Ram Naam Jaap Counter numeric session & daily target records (no audio recordings; strictly inaccessible to Admin)"
+    },
+    "/users/{userId}/sharedHisabIndex/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated owner index of generated Share IDs"
+    },
+    "/users/{userId}/savedSharedHisab/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated viewer bookmarks of Share IDs (always re-validated live against /shared_hisab/{shareId})"
+    },
+    "/users/{userId}/profile/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated extended profile settings & identity records"
+    },
+    "/users/{userId}/dairy/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated dairy/milk hisab records"
+    },
+    "/users/{userId}/byaj/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated interest (Byaj) hisab records"
+    },
+    "/users/{userId}/gold_silver/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated gold & silver rate calculation records"
+    },
+    "/users/{userId}/shop/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated shop POS records"
+    },
+    "/users/{userId}/bank/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated bank & investment records"
+    },
+    "/users/{userId}/income_expense/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated income and expense records"
+    },
+    "/users/{userId}/tractor/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated tractor / khet jotai field ploughing records"
+    },
+    "/users/{userId}/documents/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated customer documents, receipts, and PDF metadata"
+    },
+    "/users/{userId}/photos/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated photo metadata records"
+    },
+    "/users/{userId}/backups/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated encrypted Firebase cloud backup index metadata"
+    },
+    "/users/{userId}/securityAuditLogs/{recordId}": {
+      "schema": "SecurityAuditEvent",
+      "description": "User-isolated immutable security audit log entries"
+    },
+    "/users/{userId}/recycle_bin/{recordId}": {
+      "schema": "RecycleBinRecord",
+      "description": "User-isolated Recycle Bin records with 30-day server-trusted automatic permanent deletion"
+    },
+    "/shared_hisab/{shareId}": {
+      "schema": "SharedHisabRecord",
+      "description": "Cryptographically addressed read-only shared hisab record (non-enumerable by viewers, owner-only writes, server-enforced status and expiration)"
+    },
+    "/shared_hisab/{shareId}/access_logs/{logId}": {
+      "schema": "SharedHisabAccessLog",
+      "description": "Immutable basic sharing activity events readable strictly by the parent share owner"
+    },
+    "/admins/{adminId}": {
+      "schema": "AdminUser",
+      "description": "Authorized Admin records"
+    },
+    "/app_config/admob": {
+      "schema": "AdMobConfig",
+      "description": "Dynamic AdMob advertisement settings and unit IDs (Admin custom-claim write only; read-only sync for Android APK)"
+    },
+    "/direct_ad_requests/{requestId}": {
+      "schema": "DirectAdRequest",
+      "description": "Advertiser direct sponsorship requests (owner create/read own; Admin approve/reject/publish)"
+    },
+    "/direct_ad_campaigns/{campaignId}": {
+      "schema": "DirectAdCampaign",
+      "description": "Published direct sponsorship campaigns (public read, Admin CRUD, atomic +1 impression/click counter increment)"
+    },
+    "/app_config/{configId}": {
+      "schema": "AppConfig",
+      "description": "Protected application settings (Admin write only)"
+    },
+    "/security_logs/{logId}": {
+      "schema": "SecurityLog",
+      "description": "Immutable Admin security audit logs"
+    },
+    "/calendar_versions/{versionId}": {
+      "schema": "CalendarVersion",
+      "description": "Published calendar versions collection"
+    },
+    "/calendar_audit_logs/{logId}": {
+      "schema": "CalendarAuditLog",
+      "description": "Immutable audit log of all calendar modifications"
+    },
+    "/calendar_backups/{backupId}": {
+      "schema": "CalendarBackup",
+      "description": "Calendar point-in-time backups collection"
+    },
+    "/gold_silver_rates/{rateId}": {
+      "schema": "MarketRates",
+      "description": "Public gold and silver rates with Admin write access"
+    },
+    "/account_governance/{userId}": {
+      "schema": "AccountGovernance",
+      "description": "Non-private account status & subscription governance metadata for Admin oversight"
+    },
+    "/operational_analytics/{metricId}": {
+      "schema": "OperationalMetric",
+      "description": "Non-private operational summary counters for Admin dashboard"
+    },
+    "/daily_active_users/{dateKey}/users/{userId}": {
+      "schema": "DailyActiveUserEntry",
+      "description": "Unique daily active authenticated UIDs counted once per Asia/Kathmandu calendar day"
+    },
+    "/account_action_history/{historyId}": {
+      "schema": "AccountActionHistory",
+      "description": "Immutable Admin account access action history"
+    },
+    "/verification_history/{historyId}": {
+      "schema": "VerificationHistory",
+      "description": "Immutable Admin verification and Blue Tick history"
+    },
+    "/user_notifications/{notificationId}": {
+      "schema": "UserNotification",
+      "description": "Admin single-user and broadcast announcements and maintenance notices"
+    },
+    "/admin_audit_logs/{logId}": {
+      "schema": "AdminAuditLog",
+      "description": "Immutable Admin operational audit log"
+    }
+  }
+}

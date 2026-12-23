@@ -1,0 +1,824 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Central Firebase Cloud Backup Manager for Ghaule Calculator
+ * Feature: Date Save & Account (Firebase Cloud Backup & Restore)
+ *
+ * Architecture Guarantees:
+ * 1. Google Login is strictly for authentication; backups store directly in MY Firebase
+ *    (Firebase Storage `users/{uid}/backups/{fileName}` + Firestore `users/{uid}/backups/{backupId}`).
+ * 2. Zero user data stored in users' personal Google Drive; zero Drive OAuth tokens required.
+ * 3. Strict per-UID ownership isolation & SHA-256 integrity checksum verification.
+ */
+
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  setDoc,
+} from 'firebase/firestore';
+import {
+  deleteObject,
+  getDownloadURL,
+  ref,
+  uploadString,
+} from 'firebase/storage';
+import { auth, db, storage } from '../firebase/config';
+import { syncEngine } from '../firebase/syncEngine';
+import { offlineRoomDb, isUnsyncedState } from './offlineRoomDb';
+import { getTodayBS } from './nepaliCalendar';
+import { downloadTextFile } from './androidBridge';
+import { userDriveCrypto, EncryptedDriveEnvelope } from '../security/userDriveCrypto';
+import { securityAuditLogger } from './securityAuditLogger';
+import { filterBackupAgainstTombstonesAndExpiry } from './recycleBinEngine';
+
+export interface BackupSummary {
+  customerCount: number;
+  dailyRecordCount: number;
+  paymentCount: number;
+  billsCount: number;
+  pasalOrderCount: number;
+  notesCount: number;
+}
+
+export interface BackupMetadata {
+  backupId: string;
+  appVersion: string;
+  createdAt: string;
+  bsDate: string;
+  userEmail: string;
+  userUid: string;
+  checksum: string;
+  sizeBytes: number;
+  summary: BackupSummary;
+  storagePath?: string;
+  encrypted?: boolean;
+  keyFingerprint?: string;
+}
+
+export interface CloudBackupItem {
+  id: string;
+  name: string;
+  createdTime: string;
+  size: number;
+  metadata?: BackupMetadata;
+}
+
+export interface ConnectedDriveUser {
+  email: string;
+  displayName: string;
+  photoURL?: string;
+  uid: string;
+}
+
+const APP_VERSION = '2.0.0';
+const BACKUP_PREFIX = 'ghaule_backup_';
+const MAX_VERIFIED_BACKUPS = 10;
+
+const EXCLUDED_KEY_PREFIXES = [
+  'ghaule_vault_dek_v2_',
+  'ghaule_sa_',
+  'ghaule_super_admin_',
+  'ghaule_drive_binding_v2_',
+  'ghaule_pending_sync_',
+  'ghaule_room_records_v1_',
+  'ghaule_synced_v_',
+  'ghaule_gst_',
+];
+
+const EXCLUDED_EXACT_KEYS = new Set([
+  'ghaule_cloud_backup_session',
+  'ghaule_drive_connected_user_info',
+  'ghaule_known_accounts',
+  'ghaule_active_account',
+  'ghaule_rbac_active_role',
+  'ghaule_known_admins',
+  'ghaule_security_pin',
+  'ghaule_security_pin_active',
+]);
+
+async function computeSha256Hex(text: string): Promise<string> {
+  const bytes = new TextEncoder().encode(text);
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  let hash = 2166136261;
+  for (let i = 0; i < bytes.length; i += 1) {
+    hash ^= bytes[i];
+    hash = Math.imul(hash, 16777619);
+  }
+  return `fallback_${(hash >>> 0).toString(16)}`;
+}
+
+function getActiveUserRecord(): ConnectedDriveUser | null {
+  const testUid = (globalThis as any).__GHAULE_TEST_AUTH_UID__;
+  const fbUser = auth?.currentUser;
+  if (fbUser && (!testUid || fbUser.uid === testUid)) {
+    if (fbUser.isAnonymous) return null;
+    return {
+      uid: fbUser.uid,
+      email: fbUser.email || '',
+      displayName: fbUser.displayName || 'Gaule User',
+      photoURL: fbUser.photoURL || undefined,
+    };
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem('ghaule_active_account');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.uid && !parsed?.isGuest) {
+          return {
+            uid: parsed.uid,
+            email: parsed.email || '',
+            displayName: parsed.name || parsed.displayName || 'Gaule User',
+            photoURL: parsed.photoURL || undefined,
+          };
+        }
+      }
+    }
+  } catch {}
+  if (typeof testUid === 'string' && testUid && !testUid.startsWith('guest_')) {
+    return {
+      uid: testUid,
+      email: `${testUid}@test.local`,
+      displayName: 'Test User',
+    };
+  }
+  return null;
+}
+
+function isKeyAllowedForUid(key: string, uid: string, activeMatchesTarget: boolean): boolean {
+  if (!key || !uid) return false;
+  if (EXCLUDED_EXACT_KEYS.has(key)) return false;
+  if (EXCLUDED_KEY_PREFIXES.some((p) => key.startsWith(p))) return false;
+
+  if (key.startsWith('ghaule_u_')) {
+    return key.startsWith(`ghaule_u_${uid}_`);
+  }
+
+  if (key.startsWith('ghaule_milk_')) {
+    if (key.endsWith(`_${uid}`)) return true;
+    if (/_[A-Za-z0-9]{16,}$/.test(key) && !key.endsWith(`_${uid}`)) return false;
+    return activeMatchesTarget;
+  }
+
+  if (!activeMatchesTarget) return false;
+  return (
+    key.startsWith('ghaule_') ||
+    key.startsWith('pasal_') ||
+    key.startsWith('dairy_') ||
+    key.startsWith('bill_') ||
+    key.includes('customer') ||
+    key.includes('notes')
+  );
+}
+
+class CloudBackupManager {
+  private listeners: Set<() => void> = new Set();
+
+  public subscribe(cb: () => void) {
+    this.listeners.add(cb);
+    return () => this.listeners.delete(cb);
+  }
+
+  private notify() {
+    this.listeners.forEach((cb) => {
+      try {
+        cb();
+      } catch {}
+    });
+  }
+
+  public getConnectedUser(): ConnectedDriveUser | null {
+    return getActiveUserRecord();
+  }
+
+  public getAccessToken(): string | null {
+    // Firebase Auth handles tokens automatically; no Drive OAuth token required.
+    return getActiveUserRecord() ? 'firebase_authenticated' : null;
+  }
+
+  public isConnected(): boolean {
+    return Boolean(getActiveUserRecord());
+  }
+
+  public async connectGoogleAccount(): Promise<{ success: boolean; user?: ConnectedDriveUser; error?: string }> {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return {
+        success: false,
+        error: 'You are currently offline. Please connect to the internet to access your Google Account backups.',
+      };
+    }
+    const user = getActiveUserRecord();
+    if (!user) {
+      return { success: false, error: 'Please sign in with Google, Phone, or Email first.' };
+    }
+    this.notify();
+    return { success: true, user };
+  }
+
+  public async switchGoogleAccount(): Promise<{ success: boolean; user?: ConnectedDriveUser; error?: string }> {
+    return this.connectGoogleAccount();
+  }
+
+  public disconnect() {
+    this.notify();
+  }
+
+  public collectAllAppData(targetUid?: string): { data: Record<string, string>; summary: BackupSummary } {
+    const emptySummary: BackupSummary = {
+      customerCount: 0,
+      dailyRecordCount: 0,
+      paymentCount: 0,
+      billsCount: 0,
+      pasalOrderCount: 0,
+      notesCount: 0,
+    };
+
+    if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
+      return { data: {}, summary: emptySummary };
+    }
+
+    const uid = targetUid || getActiveUserRecord()?.uid;
+    if (!uid || uid.startsWith('guest_')) {
+      return { data: {}, summary: emptySummary };
+    }
+
+    let activeProfileUid: string | null = null;
+    try {
+      const raw = localStorage.getItem('ghaule_active_account');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.uid && !parsed?.isGuest) activeProfileUid = parsed.uid;
+      }
+    } catch {}
+    const activeMatchesTarget = !activeProfileUid || activeProfileUid === uid;
+
+    const data: Record<string, string> = {};
+    const summary: BackupSummary = { ...emptySummary };
+
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !isKeyAllowedForUid(key, uid, activeMatchesTarget)) continue;
+
+      const val = localStorage.getItem(key);
+      if (val !== null) {
+        data[key] = val;
+        try {
+          if (key.includes('customer') || key.endsWith('customers')) {
+            const parsed = JSON.parse(val);
+            if (Array.isArray(parsed)) summary.customerCount += parsed.length;
+          } else if (key.includes('daily_record') || key.includes('milk_diary')) {
+            const parsed = JSON.parse(val);
+            if (Array.isArray(parsed)) summary.dailyRecordCount += parsed.length;
+          } else if (key.includes('payments') || key.includes('allocation')) {
+            const parsed = JSON.parse(val);
+            if (Array.isArray(parsed)) summary.paymentCount += parsed.length;
+          } else if (key.includes('bills') || key.includes('universal_bills')) {
+            const parsed = JSON.parse(val);
+            if (Array.isArray(parsed)) summary.billsCount += parsed.length;
+          } else if (key.includes('pasal_orders') || key.includes('orders')) {
+            const parsed = JSON.parse(val);
+            if (Array.isArray(parsed)) summary.pasalOrderCount += parsed.length;
+          } else if (key.includes('notes')) {
+            const parsed = JSON.parse(val);
+            if (Array.isArray(parsed)) summary.notesCount += parsed.length;
+          }
+        } catch {}
+      }
+    }
+
+    return { data, summary };
+  }
+
+  public restoreAppData(data: Record<string, string>, targetUid?: string): { success: boolean; keysRestored: number } {
+    if (typeof window === 'undefined' || !data) return { success: false, keysRestored: 0 };
+    const uid = targetUid || getActiveUserRecord()?.uid;
+    if (!uid || uid.startsWith('guest_')) return { success: false, keysRestored: 0 };
+
+    const { sanitizedStorageDump } = filterBackupAgainstTombstonesAndExpiry(uid, data, []);
+    let count = 0;
+    for (const [key, value] of Object.entries(sanitizedStorageDump)) {
+      if (typeof key === 'string' && typeof value === 'string' && isKeyAllowedForUid(key, uid, true)) {
+        localStorage.setItem(key, value);
+        count++;
+      }
+    }
+    return { success: true, keysRestored: count };
+  }
+
+  public async listBackups(): Promise<CloudBackupItem[]> {
+    const user = this.getConnectedUser();
+    if (!user) {
+      throw new Error('Please sign in first to access your account backups.');
+    }
+
+    const snap = await getDocs(collection(db, 'users', user.uid, 'backups'));
+    const items: CloudBackupItem[] = [];
+
+    snap.forEach((docSnap) => {
+      const raw = docSnap.data() as any;
+      if (!raw || raw.deleted === true || (raw.ownerUid && raw.ownerUid !== user.uid)) return;
+      const meta = (raw.data || {}) as BackupMetadata;
+      items.push({
+        id: docSnap.id,
+        name: `${BACKUP_PREFIX}${meta.bsDate?.replace(/\//g, '_') || docSnap.id}.json`,
+        createdTime: meta.createdAt || new Date(raw.updatedAt || Date.now()).toISOString(),
+        size: Number(meta.sizeBytes || 0),
+        metadata: meta,
+      });
+    });
+
+    items.sort((a, b) => new Date(b.createdTime).getTime() - new Date(a.createdTime).getTime());
+    return items;
+  }
+
+  public async uploadBackup(onProgress?: (step: string, pct: number) => void): Promise<BackupMetadata> {
+    const user = this.getConnectedUser();
+    if (!user) {
+      throw new Error('Please sign in first to save backups to your Google Account.');
+    }
+
+    if (onProgress) onProgress('Collecting your account-scoped ledgers and records...', 20);
+    const { data, summary } = this.collectAllAppData(user.uid);
+    if (Object.keys(data).length === 0) {
+      throw new Error('No local application data found to backup.');
+    }
+
+    const todayBs = getTodayBS();
+    const bsDateStr = `${todayBs.year}/${String(todayBs.month).padStart(2, '0')}/${String(todayBs.day).padStart(2, '0')}`;
+    const timestamp = Date.now();
+    const backupId = `GHAULE_BAK_${timestamp}`;
+    const fileName = `${BACKUP_PREFIX}${todayBs.year}_${todayBs.month}_${todayBs.day}_${timestamp}.json`;
+    const storagePath = `users/${user.uid}/backups/${fileName}`;
+
+    const rawBackupObj = {
+      ownerUid: user.uid,
+      userEmail: user.email,
+      createdAt: new Date(timestamp).toISOString(),
+      bsDate: bsDateStr,
+      storageDump: data,
+    };
+
+    if (onProgress) onProgress('Securing and preparing your Google Account backup...', 45);
+    let uploadPayloadStr: string;
+    let encrypted = false;
+    let keyFingerprint: string | undefined;
+
+    try {
+      const envelope = await userDriveCrypto.encryptJson(user.uid, rawBackupObj);
+      uploadPayloadStr = JSON.stringify(envelope);
+      encrypted = true;
+      keyFingerprint = envelope.keyFingerprint;
+    } catch {
+      // Fallback only if WebCrypto is unavailable in a restricted runtime
+      uploadPayloadStr = JSON.stringify(rawBackupObj);
+    }
+
+    const checksum = await computeSha256Hex(uploadPayloadStr);
+
+    const metadata: BackupMetadata = {
+      backupId,
+      appVersion: APP_VERSION,
+      createdAt: new Date(timestamp).toISOString(),
+      bsDate: bsDateStr,
+      userEmail: user.email,
+      userUid: user.uid,
+      checksum,
+      sizeBytes: uploadPayloadStr.length,
+      summary,
+      storagePath,
+      encrypted,
+      ...(keyFingerprint ? { keyFingerprint } : {}),
+    };
+
+    if (onProgress) onProgress('Saving backup to your Google Account...', 75);
+    const storageRef = ref(storage, storagePath);
+    await uploadString(storageRef, uploadPayloadStr, 'raw', { contentType: 'application/json' });
+
+    const { buildSanitizedUserRecordEnvelope } = await import('../firebase/firestoreSanitizer');
+    await setDoc(
+      doc(db, 'users', user.uid, 'backups', backupId),
+      buildSanitizedUserRecordEnvelope({
+        uid: user.uid,
+        module: 'backups',
+        recordId: backupId,
+        payload: metadata,
+        version: 1,
+        updatedAt: timestamp,
+        syncedAt: Date.now(),
+        action: 'set',
+        deleted: false,
+      })
+    );
+
+    if (onProgress) onProgress('Maintaining latest 10 backup versions...', 90);
+    await this.pruneOldBackups().catch(() => {});
+    syncEngine.recordBackupCreated(user.uid, timestamp);
+    void securityAuditLogger.record(
+      user.uid,
+      'BACKUP_CREATED',
+      `Created ${encrypted ? 'AES-256-GCM encrypted' : 'standard'} backup (${backupId}, ${uploadPayloadStr.length} bytes).`,
+      'info'
+    );
+
+    if (onProgress) onProgress('Backup saved to your Google Account!', 100);
+    return metadata;
+  }
+
+  /**
+   * Creates a standalone AES-256-GCM encrypted + SHA-256 verified local backup file
+   * containing both UID-scoped Room records (including offline pending records) and localStorage data.
+   * Safe to save separately before an APK uninstall or device change.
+   */
+  public async exportEncryptedPendingBackup(targetUid?: string): Promise<{
+    fileId: string;
+    fileName: string;
+    checksum: string;
+    ownerUid: string;
+    roomRecordCount: number;
+    pendingRecordCount: number;
+    keysCount: number;
+    payloadJson: string;
+    encrypted: boolean;
+  }> {
+    const activeUser = getActiveUserRecord();
+    const uid = targetUid || activeUser?.uid;
+    if (!uid || uid.startsWith('guest_')) {
+      throw new Error('Please sign in first to export an encrypted account backup.');
+    }
+
+    const { data, summary } = this.collectAllAppData(uid);
+    const roomRecords = offlineRoomDb.getRecordsForUid(uid);
+    const pendingCount = roomRecords.filter((r) => isUnsyncedState(r.syncState)).length;
+    const timestamp = Date.now();
+    const todayBs = getTodayBS();
+    const bsDate = `${todayBs.year}/${String(todayBs.month).padStart(2, '0')}/${String(todayBs.day).padStart(2, '0')}`;
+    const tag = `${todayBs.year}_${todayBs.month}_${todayBs.day}_${timestamp}`;
+    const fileName = `Ghaule_Encrypted_Backup_${tag}.ghaulebak.json`;
+
+    const plainPayload = {
+      schema: 'ghaule_pending_backup_v1',
+      ownerUid: uid,
+      userEmail: activeUser?.uid === uid ? activeUser.email : '',
+      exportedAt: new Date(timestamp).toISOString(),
+      timestamp,
+      bsDate,
+      summary,
+      roomRecords,
+      storageDump: data,
+    };
+
+    const envelope = await userDriveCrypto.encryptJson(uid, plainPayload);
+    const envelopeJson = JSON.stringify(envelope);
+    const checksum = await computeSha256Hex(envelopeJson);
+
+    const fileWrapper = {
+      format: 'ghaule_encrypted_backup_v1',
+      ownerUid: uid,
+      createdAt: plainPayload.exportedAt,
+      bsDate,
+      checksum,
+      roomRecordCount: roomRecords.length,
+      pendingRecordCount: pendingCount,
+      envelope,
+    };
+    const payloadJson = JSON.stringify(fileWrapper, null, 2);
+
+    if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+      void downloadTextFile(payloadJson, fileName, 'application/json');
+    }
+
+    syncEngine.recordBackupCreated(uid, timestamp);
+    void securityAuditLogger.record(
+      uid,
+      'ENCRYPTED_BACKUP_EXPORTED',
+      `Exported AES-256-GCM local backup (${fileName}, ${roomRecords.length} Room records, ${pendingCount} pending).`,
+      'info'
+    );
+
+    return {
+      fileId: `enc_local_${tag}`,
+      fileName,
+      checksum,
+      ownerUid: uid,
+      roomRecordCount: roomRecords.length,
+      pendingRecordCount: pendingCount,
+      keysCount: Object.keys(data).length,
+      payloadJson,
+      encrypted: true,
+    };
+  }
+
+  /**
+   * Verifies SHA-256 integrity, enforces strict ownerUid match (rejecting foreign accounts),
+   * decrypts AES-256-GCM envelope, and restores storage + offline pending Room records.
+   */
+  public async verifyAndImportEncryptedBackup(
+    rawJsonText: string,
+    expectedUid?: string
+  ): Promise<{
+    success: boolean;
+    keysRestored: number;
+    roomRecordsRestored: number;
+    pendingRestored: number;
+    ownerUid: string;
+    bsDate: string;
+  }> {
+    const uid = expectedUid || getActiveUserRecord()?.uid;
+    if (!uid || uid.startsWith('guest_')) {
+      throw new Error('Please sign in first to verify and restore an encrypted backup.');
+    }
+
+    let parsedWrapper: any;
+    try {
+      parsedWrapper = JSON.parse(rawJsonText);
+    } catch {
+      throw new Error('The selected backup file could not be read.');
+    }
+
+    if (
+      !parsedWrapper ||
+      parsedWrapper.format !== 'ghaule_encrypted_backup_v1' ||
+      !parsedWrapper.envelope
+    ) {
+      throw new Error('Unrecognized backup file. Please choose a backup created by GAULE Calculator.');
+    }
+
+    if (parsedWrapper.ownerUid && parsedWrapper.ownerUid !== uid) {
+      void securityAuditLogger.record(
+        uid,
+        'CROSS_UID_BLOCKED',
+        `Blocked import of encrypted backup owned by ${String(parsedWrapper.ownerUid).slice(0, 8)}...`,
+        'critical'
+      );
+      throw new Error('Account mismatch: this encrypted backup belongs to a different Google Account.');
+    }
+
+    const envelope = parsedWrapper.envelope as EncryptedDriveEnvelope;
+    if (envelope.ownerUid && envelope.ownerUid !== uid) {
+      void securityAuditLogger.record(
+        uid,
+        'CROSS_UID_BLOCKED',
+        `Blocked envelope ownerUid mismatch on backup import.`,
+        'critical'
+      );
+      throw new Error('Account mismatch: this encrypted backup belongs to a different account.');
+    }
+
+    if (parsedWrapper.checksum) {
+      const actualChecksum = await computeSha256Hex(JSON.stringify(envelope));
+      if (actualChecksum !== parsedWrapper.checksum) {
+        void securityAuditLogger.record(
+          uid,
+          'TAMPER_DETECTED',
+          'Encrypted local backup failed SHA-256 checksum verification.',
+          'critical'
+        );
+        throw new Error('Integrity verification failed: this backup file may be corrupted or modified.');
+      }
+    }
+
+    const decrypted = await userDriveCrypto.decryptJson<any>(uid, envelope);
+    if (!decrypted || decrypted.ownerUid !== uid) {
+      void securityAuditLogger.record(
+        uid,
+        'CROSS_UID_BLOCKED',
+        'Decrypted backup payload ownerUid mismatch.',
+        'critical'
+      );
+      throw new Error('Account mismatch: decrypted backup does not belong to the active account.');
+    }
+
+    const { sanitizedStorageDump, sanitizedRoomRecords } = filterBackupAgainstTombstonesAndExpiry(
+      uid,
+      decrypted.storageDump || {},
+      Array.isArray(decrypted.roomRecords) ? decrypted.roomRecords : []
+    );
+
+    const { keysRestored } = this.restoreAppData(sanitizedStorageDump, uid);
+
+    let roomRecordsRestored = 0;
+    let pendingRestored = 0;
+    if (Array.isArray(sanitizedRoomRecords)) {
+      for (const rec of sanitizedRoomRecords) {
+        if (!rec || rec.ownerUid !== uid || !rec.recordId || !rec.module) continue;
+        const collectionPath =
+          rec.collectionPath || syncEngine.resolveCloudPath(uid, String(rec.module), String(rec.recordId));
+        if (isUnsyncedState(rec.syncState)) {
+          offlineRoomDb.upsertLocalPending({
+            ownerUid: uid,
+            module: rec.module,
+            recordId: rec.recordId,
+            collectionPath,
+            action: rec.action === 'delete' ? 'delete' : 'set',
+            payload: rec.payload,
+            updatedAt: Number(rec.updatedAt || Date.now()),
+            version: Number(rec.version || 1),
+          });
+          pendingRestored += 1;
+        } else {
+          offlineRoomDb.upsertRemoteSynced({
+            ownerUid: uid,
+            module: rec.module,
+            recordId: rec.recordId,
+            collectionPath,
+            payload: rec.payload,
+            updatedAt: Number(rec.updatedAt || Date.now()),
+            version: Number(rec.version || 1),
+            action: rec.action === 'delete' ? 'delete' : 'set',
+            deleted: Boolean(rec.deleted),
+          });
+        }
+        roomRecordsRestored += 1;
+      }
+    }
+
+    syncEngine.recordBackupCreated(uid, Date.now());
+    void securityAuditLogger.record(
+      uid,
+      'ENCRYPTED_BACKUP_RESTORED',
+      `Verified & restored encrypted backup (${keysRestored} storage keys, ${roomRecordsRestored} Room records).`,
+      'info'
+    );
+
+    return {
+      success: true,
+      keysRestored,
+      roomRecordsRestored,
+      pendingRestored,
+      ownerUid: uid,
+      bsDate: String(decrypted.bsDate || parsedWrapper.bsDate || ''),
+    };
+  }
+
+  /**
+   * Local file export fallback (zero Google Drive usage).
+   */
+  public async exportVisibleFolderBackup(): Promise<{
+    fileId: string;
+    folderId: string;
+    fileName: string;
+    checksum: string;
+  }> {
+    const user = this.getConnectedUser();
+    if (!user) {
+      throw new Error('Please sign in first.');
+    }
+    const { data, summary } = this.collectAllAppData(user.uid);
+    const todayBs = getTodayBS();
+    const tag = `${todayBs.year}_${todayBs.month}_${todayBs.day}_${Date.now()}`;
+    const fileName = `Ghaule_Backup_${tag}.json`;
+    const payload = JSON.stringify(
+      {
+        exportedAt: new Date().toISOString(),
+        bsDate: `${todayBs.year}/${todayBs.month}/${todayBs.day}`,
+        ownerUid: user.uid,
+        summary,
+        storageDump: data,
+      },
+      null,
+      2
+    );
+    const checksum = await computeSha256Hex(payload);
+    await downloadTextFile(payload, fileName, 'application/json');
+    return {
+      fileId: `local_${tag}`,
+      folderId: 'device_downloads',
+      fileName,
+      checksum,
+    };
+  }
+
+  public async restoreBackup(
+    backupId: string,
+    onProgress?: (step: string, pct: number) => void
+  ): Promise<{ success: boolean; keysRestored: number; metadata: BackupMetadata }> {
+    const user = this.getConnectedUser();
+    if (!user) {
+      throw new Error('Please sign in first to restore from your Google Account.');
+    }
+
+    if (onProgress) onProgress('Fetching backup details from your account...', 25);
+    const indexSnap = await getDoc(doc(db, 'users', user.uid, 'backups', backupId));
+    if (!indexSnap.exists()) {
+      throw new Error('Backup record not found in your account.');
+    }
+
+    const rawIndex = indexSnap.data() as any;
+    if (rawIndex.ownerUid && rawIndex.ownerUid !== user.uid) {
+      void securityAuditLogger.record(user.uid, 'CROSS_UID_BLOCKED', `Blocked backup restore for mismatched ownerUid (${backupId}).`, 'critical');
+      throw new Error('Security check failed: Backup belongs to a different account.');
+    }
+
+    const meta = (rawIndex.data || {}) as BackupMetadata;
+    const storagePath = meta.storagePath;
+    if (!storagePath || !storagePath.startsWith(`users/${user.uid}/backups/`)) {
+      void securityAuditLogger.record(user.uid, 'CROSS_UID_BLOCKED', `Blocked backup restore due to invalid Storage path (${backupId}).`, 'critical');
+      throw new Error('Invalid backup storage location.');
+    }
+
+    if (onProgress) onProgress('Downloading backup from your Google Account...', 55);
+    const url = await getDownloadURL(ref(storage, storagePath));
+    const res = await fetch(url);
+    if (!res.ok) {
+      throw new Error('Could not download backup from your Google Account.');
+    }
+
+    const rawText = await res.text();
+    if (onProgress) onProgress('Verifying your backup and Google Account...', 75);
+
+    if (meta.checksum) {
+      const actualChecksum = await computeSha256Hex(rawText);
+      if (actualChecksum !== meta.checksum) {
+        void securityAuditLogger.record(user.uid, 'TAMPER_DETECTED', `Backup SHA-256 checksum mismatch for ${backupId}.`, 'critical');
+        throw new Error('This backup file appears damaged or modified and cannot be restored.');
+      }
+    }
+
+    let parsed = JSON.parse(rawText);
+    if (parsed && parsed.alg === 'AES-256-GCM' && parsed.ciphertext && parsed.iv) {
+      if (parsed.ownerUid && parsed.ownerUid !== user.uid) {
+        void securityAuditLogger.record(user.uid, 'CROSS_UID_BLOCKED', `Encrypted backup ownerUid mismatch (${backupId}).`, 'critical');
+        throw new Error('This backup belongs to a different Google Account.');
+      }
+      if (onProgress) onProgress('Unlocking your protected backup...', 82);
+      parsed = await userDriveCrypto.decryptJson(user.uid, parsed as EncryptedDriveEnvelope);
+    }
+
+    if (parsed.ownerUid && parsed.ownerUid !== user.uid) {
+      void securityAuditLogger.record(user.uid, 'CROSS_UID_BLOCKED', `Backup inner payload ownerUid mismatch (${backupId}).`, 'critical');
+      throw new Error('This backup belongs to a different Google Account.');
+    }
+
+    if (onProgress) onProgress('Restoring customers, milk ledgers and records...', 90);
+    const { success, keysRestored } = this.restoreAppData(parsed.storageDump || {}, user.uid);
+    if (!success) {
+      throw new Error('Failed to restore data into local storage.');
+    }
+
+    void securityAuditLogger.record(
+      user.uid,
+      'BACKUP_RESTORED',
+      `Restored verified backup (${backupId}, ${keysRestored} storage keys).`,
+      'info'
+    );
+
+    if (onProgress) onProgress('Restore completed successfully!', 100);
+    return {
+      success: true,
+      keysRestored,
+      metadata: meta,
+    };
+  }
+
+  public async pruneOldBackups(maxKeep = MAX_VERIFIED_BACKUPS): Promise<number> {
+    try {
+      const all = await this.listBackups();
+      if (all.length <= maxKeep) return 0;
+
+      const toDelete = all.slice(maxKeep);
+      let deleted = 0;
+      for (const item of toDelete) {
+        const ok = await this.deleteBackup(item.id);
+        if (ok) deleted++;
+      }
+      return deleted;
+    } catch {
+      return 0;
+    }
+  }
+
+  public async deleteBackup(backupId: string): Promise<boolean> {
+    const user = this.getConnectedUser();
+    if (!user) return false;
+
+    try {
+      const docRef = doc(db, 'users', user.uid, 'backups', backupId);
+      const snap = await getDoc(docRef);
+      if (snap.exists()) {
+        const raw = snap.data() as any;
+        if (raw.ownerUid && raw.ownerUid !== user.uid) {
+          return false;
+        }
+        const storagePath = raw.data?.storagePath;
+        if (typeof storagePath === 'string' && storagePath.startsWith(`users/${user.uid}/backups/`)) {
+          await deleteObject(ref(storage, storagePath)).catch(() => {});
+        }
+      }
+      await deleteDoc(docRef);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+export const cloudBackupManager = new CloudBackupManager();

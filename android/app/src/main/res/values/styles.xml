@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.GauleCalculator" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:windowBackground">#12316B</item>
+        <item name="android:statusBarColor">#12316B</item>
+        <item name="android:navigationBarColor">#12316B</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

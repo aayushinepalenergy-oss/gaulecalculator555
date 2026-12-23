@@ -1,0 +1,52 @@
+{
+  "name": "react-example",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "build": "vite build",
+    "start": "tsx server.ts",
+    "preview": "vite preview",
+    "clean": "rm -rf dist server.js",
+    "lint": "tsc --noEmit",
+    "build:android": "VITE_ANDROID_APK=true VITE_DISABLE_ADMIN=true npm run build && rm -rf android/app/src/main/assets/www && mkdir -p android/app/src/main/assets/www && cp -r dist/. android/app/src/main/assets/www/ && rm -rf android/app/src/main/assets/www/assets/aistudio/Screenshot_* android/app/src/main/assets/www/assets/aistudio/screenshot_* android/app/src/main/assets/www/assets/aistudio/file_* android/app/src/main/assets/www/assets/aistudio/IMG_20261113_104800_d465bc78.png android/app/src/main/assets/www/assets/aistudio/IMG_20261111_* android/app/src/main/assets/www/assets/aistudio/IMG_20261119_* android/app/src/main/assets/www/downloads"
+  },
+  "dependencies": {
+    "@google/genai": "^2.4.0",
+    "@sonill/nepali-dates": "^1.0.7",
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/canvas-confetti": "^1.9.0",
+    "@types/qrcode": "^1.5.6",
+    "@vitejs/plugin-react": "^6.1.1",
+    "canvas-confetti": "^1.9.4",
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "firebase": "^13.2.0",
+    "jspdf": "^4.2.1",
+    "jspdf-autotable": "^5.0.9",
+    "jsqr": "^1.4.0",
+    "lucide-react": "^0.546.0",
+    "motion": "^12.23.24",
+    "nepali-date-converter": "^3.4.2",
+    "qrcode": "^1.5.4",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
+    "vite": "^8.3.0",
+    "vite-plugin-pwa": "^2.0.0"
+  },
+  "devDependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "autoprefixer": "^10.4.21",
+    "esbuild": "^0.25.0",
+    "eslint": "^10.15.0",
+    "firebase-admin": "^14.5.1",
+    "tailwindcss": "^4.3.3",
+    "tsx": "^4.21.0",
+    "typescript": "^7.0.2"
+  }
+}

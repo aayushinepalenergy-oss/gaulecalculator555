@@ -1,0 +1,574 @@
+import { CalculationHistoryItem, CustomerItem, MilkDiaryEntry, NoteItem, Language, Currency, ByajLedgerEntry, ByajPayment } from '../types';
+import { authManager } from './authManager';
+import { syncEngine } from '../firebase/syncEngine';
+import { formatDateToBS } from './nepaliCalendar';
+import { getActiveUserSlipIdentity } from './userIdentityHelper';
+import { moveToRecycleBin } from './recycleBinEngine';
+import { offlineRoomDb } from './offlineRoomDb';
+
+function persistRecordForActiveUser(
+  module: string,
+  recordId: string,
+  payload: any,
+  action: 'set' | 'delete'
+): void {
+  const user = authManager.getCurrentUser();
+  if (!user) return;
+  if (!user.isGuest) {
+    syncEngine.pushItemChange(user.uid, module as any, recordId, payload, action);
+  } else {
+    offlineRoomDb.saveGuestLocalRecord({
+      ownerUid: user.uid,
+      module,
+      recordId,
+      action,
+      payload,
+    });
+  }
+}
+
+const BASE_KEYS = {
+  LANGUAGE: 'lang',
+  CURRENCY: 'currency',
+  PINNED: 'pinned_tools',
+  RECENT_TOOLS: 'recent_tools',
+  HISTORY: 'calc_history',
+  NOTES: 'notes',
+  CUSTOMERS: 'customers',
+  MILK_DIARY: 'milk_diary',
+  BYAJ_LEDGER: 'byaj_ledger',
+  HAS_SEEN_STARTUP: 'has_seen_startup',
+};
+
+function getKey(baseKey: string): string {
+  const prefix = authManager.getActiveStoragePrefix();
+  return `${prefix}${baseKey}`;
+}
+
+const parsedJsonCache = new Map<string, { raw: string; value: unknown }>();
+
+function readJsonCached<T>(key: string, fallback: T): T {
+  if (typeof window === 'undefined') return fallback;
+  const raw = localStorage.getItem(key);
+  if (!raw) {
+    parsedJsonCache.delete(key);
+    return fallback;
+  }
+  const hit = parsedJsonCache.get(key);
+  if (hit && hit.raw === raw) {
+    return (Array.isArray(hit.value) ? hit.value.slice() : hit.value) as T;
+  }
+  try {
+    const parsed = JSON.parse(raw) as T;
+    parsedJsonCache.set(key, { raw, value: parsed });
+    return (Array.isArray(parsed) ? parsed.slice() : parsed) as T;
+  } catch {
+    parsedJsonCache.delete(key);
+    return fallback;
+  }
+}
+
+function writeJsonCached<T>(key: string, value: T): void {
+  const raw = JSON.stringify(value);
+  localStorage.setItem(key, raw);
+  parsedJsonCache.set(key, { raw, value: Array.isArray(value) ? value.slice() : value });
+}
+
+// Seamless legacy migration helper
+function migrateLegacyIfPresent(legacyKey: string, newKey: string) {
+  if (typeof window === 'undefined') return;
+  const legacyVal = localStorage.getItem(legacyKey);
+  const newVal = localStorage.getItem(newKey);
+  if (legacyVal && !newVal) {
+    localStorage.setItem(newKey, legacyVal);
+  }
+}
+
+export function getStoredLanguage(): Language {
+  if (typeof window === 'undefined') return 'hi';
+  migrateLegacyIfPresent('ghaule_lang', getKey(BASE_KEYS.LANGUAGE));
+  return (localStorage.getItem(getKey(BASE_KEYS.LANGUAGE)) as Language) ||
+    (localStorage.getItem('ghaule_lang') as Language) ||
+    'hi';
+}
+
+export function setStoredLanguage(lang: Language): void {
+  if (typeof window === 'undefined') return;
+  localStorage.setItem(getKey(BASE_KEYS.LANGUAGE), lang);
+  localStorage.setItem('ghaule_lang', lang);
+}
+
+export function getStoredCurrency(): Currency {
+  if (typeof window === 'undefined') return 'NPR';
+  return (localStorage.getItem(getKey(BASE_KEYS.CURRENCY)) as Currency) || 'NPR';
+}
+
+export function setStoredCurrency(curr: Currency): void {
+  if (typeof window === 'undefined') return;
+  localStorage.setItem(getKey(BASE_KEYS.CURRENCY), curr);
+  persistRecordForActiveUser('settings', 'prefs', { currency: curr }, 'set');
+}
+
+const PERMANENTLY_REMOVED_TOOL_IDS = new Set([
+  'land-area',
+  'unit-conv',
+  'cement-calc',
+  'paint-calc',
+  'land-valuation',
+  'doc-scanner',
+  'bank_investment',
+]);
+
+export function getStoredPinnedTools(): string[] {
+  const defaultPinned = ['doodh', 'byaj', 'price-weight', 'gold-silver'];
+  if (typeof window === 'undefined') return defaultPinned;
+  const parsed = readJsonCached<unknown>(getKey(BASE_KEYS.PINNED), null);
+  return Array.isArray(parsed)
+    ? parsed.filter((id) => typeof id === 'string' && id !== 'nepali-patro' && !PERMANENTLY_REMOVED_TOOL_IDS.has(id))
+    : defaultPinned;
+}
+
+export function setStoredPinnedTools(tools: string[]): void {
+  if (typeof window === 'undefined') return;
+  writeJsonCached(getKey(BASE_KEYS.PINNED), tools);
+  persistRecordForActiveUser('settings', 'prefs', { pinned: tools }, 'set');
+}
+
+export function getStoredRecentTools(): string[] {
+  if (typeof window === 'undefined') return [];
+  const parsed = readJsonCached<unknown>(getKey(BASE_KEYS.RECENT_TOOLS), null);
+  return Array.isArray(parsed)
+    ? parsed.filter((id) => typeof id === 'string' && !PERMANENTLY_REMOVED_TOOL_IDS.has(id))
+    : [];
+}
+
+export function recordRecentTool(toolId: string): string[] {
+  if (PERMANENTLY_REMOVED_TOOL_IDS.has(toolId)) return getStoredRecentTools();
+  const existing = getStoredRecentTools().filter((id) => id !== toolId);
+  const updated = [toolId, ...existing].slice(0, 8);
+  if (typeof window !== 'undefined') {
+    writeJsonCached(getKey(BASE_KEYS.RECENT_TOOLS), updated);
+  }
+  return updated;
+}
+
+// ----------------- CALCULATION HISTORY -----------------
+export function getStoredHistory(): CalculationHistoryItem[] {
+  return readJsonCached<CalculationHistoryItem[]>(getKey(BASE_KEYS.HISTORY), []);
+}
+
+export function saveCalculationToHistory(
+  item: Omit<CalculationHistoryItem, 'id' | 'timestamp'>
+): CalculationHistoryItem {
+  const history = getStoredHistory();
+  const activeId = getActiveUserSlipIdentity();
+  const enrichedDetails: Record<string, any> = {
+    ...(item.details || {}),
+    ...(activeId.name ? { issuerName: activeId.name } : {}),
+    ...(activeId.phoneNumber ? { issuerPhone: activeId.phoneNumber } : {}),
+    ...(activeId.address ? { issuerAddress: activeId.address } : {}),
+    ...(activeId.is100Verified ? { issuerVerified100: true } : {}),
+  };
+
+  const newItem: CalculationHistoryItem = {
+    ...item,
+    details: enrichedDetails,
+    id: `calc_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
+    timestamp: Date.now(),
+  };
+  const updated = [newItem, ...history];
+  localStorage.setItem(getKey(BASE_KEYS.HISTORY), JSON.stringify(updated));
+
+  persistRecordForActiveUser('history', newItem.id, newItem, 'set');
+
+  return newItem;
+}
+
+export function deleteHistoryItem(id: string): void {
+  const history = getStoredHistory();
+  const target = history.find((h) => h.id === id);
+  if (target) {
+    moveToRecycleBin({
+      originalCollection: 'history',
+      originalDocumentId: target.id,
+      originalSubType: 'calc_history',
+      recordName: target.title || target.toolName || 'Calculation',
+      recordType: 'Calculation History',
+      originalModule: 'History',
+      originalData: target,
+    });
+  }
+  const updated = history.filter((h) => h.id !== id);
+  localStorage.setItem(getKey(BASE_KEYS.HISTORY), JSON.stringify(updated));
+
+  persistRecordForActiveUser('history', id, null, 'delete');
+}
+
+export function clearAllHistory(): void {
+  const history = getStoredHistory();
+  history.forEach((item) => {
+    moveToRecycleBin({
+      originalCollection: 'history',
+      originalDocumentId: item.id,
+      originalSubType: 'calc_history',
+      recordName: item.title || item.toolName || 'Calculation',
+      recordType: 'Calculation History',
+      originalModule: 'History',
+      originalData: item,
+    });
+  });
+  localStorage.setItem(getKey(BASE_KEYS.HISTORY), JSON.stringify([]));
+
+  history.forEach((item) => {
+    persistRecordForActiveUser('history', item.id, null, 'delete');
+  });
+}
+
+// ----------------- NOTES STORAGE -----------------
+export function getStoredNotes(): NoteItem[] {
+  return readJsonCached<NoteItem[]>(getKey(BASE_KEYS.NOTES), []);
+}
+
+export function saveNote(
+  note: Omit<NoteItem, 'id' | 'createdAt' | 'updatedAt'>,
+  editId?: string
+): NoteItem {
+  const notes = getStoredNotes();
+  const now = Date.now();
+  let targetNote: NoteItem;
+
+  if (editId) {
+    const updated = notes.map((n) => {
+      if (n.id === editId) {
+        targetNote = { ...n, ...note, updatedAt: now };
+        return targetNote;
+      }
+      return n;
+    });
+    localStorage.setItem(getKey(BASE_KEYS.NOTES), JSON.stringify(updated));
+    targetNote = updated.find((n) => n.id === editId)!;
+  } else {
+    targetNote = {
+      ...note,
+      id: `note_${now}_${Math.random().toString(36).substr(2, 5)}`,
+      createdAt: now,
+      updatedAt: now,
+    };
+    localStorage.setItem(getKey(BASE_KEYS.NOTES), JSON.stringify([targetNote, ...notes]));
+  }
+
+  persistRecordForActiveUser('notes', targetNote.id, targetNote, 'set');
+
+  return targetNote;
+}
+
+export function deleteNote(id: string): void {
+  const notes = getStoredNotes();
+  const target = notes.find((n) => n.id === id);
+  if (target) {
+    moveToRecycleBin({
+      originalCollection: 'notes',
+      originalDocumentId: target.id,
+      originalSubType: 'note',
+      recordName: target.title || 'Untitled Note',
+      recordType: 'Note',
+      originalModule: 'Notebook',
+      originalData: target,
+    });
+  }
+  const updated = notes.filter((n) => n.id !== id);
+  localStorage.setItem(getKey(BASE_KEYS.NOTES), JSON.stringify(updated));
+
+  persistRecordForActiveUser('notes', id, null, 'delete');
+}
+
+// ----------------- CUSTOMER LEDGER STORAGE -----------------
+export function getStoredCustomers(): CustomerItem[] {
+  return readJsonCached<CustomerItem[]>(getKey(BASE_KEYS.CUSTOMERS), []);
+}
+
+export function saveCustomer(
+  customer: Omit<CustomerItem, 'id' | 'updatedAt'>,
+  editId?: string
+): CustomerItem {
+  const customers = getStoredCustomers();
+  const now = Date.now();
+  let targetCustomer: CustomerItem;
+
+  if (editId) {
+    const updated = customers.map((c) => {
+      if (c.id === editId) {
+        targetCustomer = { ...c, ...customer, updatedAt: now };
+        return targetCustomer;
+      }
+      return c;
+    });
+    localStorage.setItem(getKey(BASE_KEYS.CUSTOMERS), JSON.stringify(updated));
+    targetCustomer = updated.find((c) => c.id === editId)!;
+  } else {
+    targetCustomer = {
+      ...customer,
+      id: `cust_${now}_${Math.random().toString(36).substr(2, 5)}`,
+      updatedAt: now,
+    };
+    localStorage.setItem(getKey(BASE_KEYS.CUSTOMERS), JSON.stringify([targetCustomer, ...customers]));
+  }
+
+  persistRecordForActiveUser('savedRecords', targetCustomer.id, targetCustomer, 'set');
+
+  return targetCustomer;
+}
+
+export function deleteCustomer(id: string): void {
+  const customers = getStoredCustomers();
+  const target = customers.find((c) => c.id === id);
+  if (target) {
+    moveToRecycleBin({
+      originalCollection: 'savedRecords',
+      originalDocumentId: target.id,
+      originalSubType: 'customer',
+      recordName: target.name || 'Customer',
+      recordType: 'Customer Ledger',
+      originalModule: 'Khata',
+      originalData: target,
+    });
+  }
+  const updated = customers.filter((c) => c.id !== id);
+  localStorage.setItem(getKey(BASE_KEYS.CUSTOMERS), JSON.stringify(updated));
+
+  persistRecordForActiveUser('savedRecords', id, null, 'delete');
+}
+
+// ----------------- MILK DIARY STORAGE -----------------
+export function getStoredMilkDiary(): MilkDiaryEntry[] {
+  return readJsonCached<MilkDiaryEntry[]>(getKey(BASE_KEYS.MILK_DIARY), []);
+}
+
+export function saveMilkDiaryEntry(entry: Omit<MilkDiaryEntry, 'id'>): MilkDiaryEntry {
+  const entries = getStoredMilkDiary();
+  const newEntry: MilkDiaryEntry = {
+    ...entry,
+    id: `milk_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
+  };
+  const updated = [newEntry, ...entries];
+  localStorage.setItem(getKey(BASE_KEYS.MILK_DIARY), JSON.stringify(updated));
+
+  persistRecordForActiveUser('savedRecords', newEntry.id, newEntry, 'set');
+
+  return newEntry;
+}
+
+export function deleteMilkDiaryEntry(id: string): void {
+  const entries = getStoredMilkDiary();
+  const target = entries.find((e) => e.id === id);
+  if (target) {
+    moveToRecycleBin({
+      originalCollection: 'savedRecords',
+      originalDocumentId: target.id,
+      originalSubType: 'milk_diary',
+      recordName: `${target.bsDate || target.date} (${target.totalLtr} L)`,
+      recordType: 'Milk Diary',
+      originalModule: 'Dudh Hisab',
+      originalData: target,
+    });
+  }
+  const updated = entries.filter((e) => e.id !== id);
+  localStorage.setItem(getKey(BASE_KEYS.MILK_DIARY), JSON.stringify(updated));
+
+  persistRecordForActiveUser('savedRecords', id, null, 'delete');
+}
+
+// ----------------- BYAJ (INTEREST) LEDGER STORAGE -----------------
+export function getStoredByajLedger(): ByajLedgerEntry[] {
+  return readJsonCached<ByajLedgerEntry[]>(getKey(BASE_KEYS.BYAJ_LEDGER), []);
+}
+
+export function saveByajLedgerEntry(
+  entry: Omit<ByajLedgerEntry, 'id' | 'createdAt' | 'updatedAt'>,
+  id?: string
+): ByajLedgerEntry {
+  const entries = getStoredByajLedger();
+  const now = Date.now();
+  let updatedEntry: ByajLedgerEntry;
+
+  if (id) {
+    const existing = entries.find((e) => e.id === id);
+    updatedEntry = {
+      ...entry,
+      id,
+      createdAt: existing ? existing.createdAt : now,
+      updatedAt: now,
+    };
+    const updated = entries.map((e) => (e.id === id ? updatedEntry : e));
+    localStorage.setItem(getKey(BASE_KEYS.BYAJ_LEDGER), JSON.stringify(updated));
+  } else {
+    updatedEntry = {
+      ...entry,
+      id: `byaj_${now}_${Math.random().toString(36).substr(2, 5)}`,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const updated = [updatedEntry, ...entries];
+    localStorage.setItem(getKey(BASE_KEYS.BYAJ_LEDGER), JSON.stringify(updated));
+  }
+
+  persistRecordForActiveUser('savedRecords', updatedEntry.id, updatedEntry, 'set');
+
+  return updatedEntry;
+}
+
+export function deleteByajLedgerEntry(id: string): void {
+  const entries = getStoredByajLedger();
+  const target = entries.find((e) => e.id === id);
+  if (target) {
+    moveToRecycleBin({
+      originalCollection: 'savedRecords',
+      originalDocumentId: target.id,
+      originalSubType: 'byaj_ledger',
+      recordName: target.borrowerName || 'Byaj Account',
+      recordType: 'Byaj Account',
+      originalModule: 'Byaj Ledger',
+      originalData: target,
+    });
+  }
+  const updated = entries.filter((e) => e.id !== id);
+  localStorage.setItem(getKey(BASE_KEYS.BYAJ_LEDGER), JSON.stringify(updated));
+
+  persistRecordForActiveUser('savedRecords', id, null, 'delete');
+}
+
+export function addByajPayment(
+  entryId: string,
+  amount: number,
+  type: 'interest' | 'principal',
+  note?: string,
+  extra?: {
+    date?: string;
+    direction?: 'received' | 'made';
+    method?: 'cash' | 'bank' | 'esewa' | 'khalti' | 'qr';
+    billPhoto?: string;
+    returnDate?: string;
+    interestRate?: number;
+  }
+): ByajLedgerEntry | null {
+  const entries = getStoredByajLedger();
+  const target = entries.find((e) => e.id === entryId);
+  if (!target) return null;
+
+  const payment: ByajPayment = {
+    id: `pay_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`,
+    date: extra?.date || formatDateToBS(new Date(), 'ne'),
+    amount,
+    type,
+    note: note || (type === 'interest' ? 'ब्याज भुक्तानी' : 'साँवा भुक्तानी'),
+    direction: extra?.direction || 'received',
+    method: extra?.method || 'cash',
+    billPhoto: extra?.billPhoto,
+    returnDate: extra?.returnDate,
+    interestRate: extra?.interestRate,
+  };
+
+  const updatedPayments = [...(target.payments || []), payment];
+  const updatedEntry: ByajLedgerEntry = {
+    ...target,
+    payments: updatedPayments,
+    updatedAt: Date.now(),
+  };
+
+  const updated = entries.map((e) => (e.id === entryId ? updatedEntry : e));
+  localStorage.setItem(getKey(BASE_KEYS.BYAJ_LEDGER), JSON.stringify(updated));
+
+  persistRecordForActiveUser('savedRecords', updatedEntry.id, updatedEntry, 'set');
+
+  return updatedEntry;
+}
+
+export function toggleByajSettled(entryId: string): ByajLedgerEntry | null {
+  const entries = getStoredByajLedger();
+  const target = entries.find((e) => e.id === entryId);
+  if (!target) return null;
+
+  const updatedEntry: ByajLedgerEntry = {
+    ...target,
+    isSettled: !target.isSettled,
+    updatedAt: Date.now(),
+  };
+
+  const updated = entries.map((e) => (e.id === entryId ? updatedEntry : e));
+  localStorage.setItem(getKey(BASE_KEYS.BYAJ_LEDGER), JSON.stringify(updated));
+
+  persistRecordForActiveUser('savedRecords', updatedEntry.id, updatedEntry, 'set');
+
+  return updatedEntry;
+}
+
+export function deleteByajPayment(entryId: string, paymentId: string): ByajLedgerEntry | null {
+  const entries = getStoredByajLedger();
+  const target = entries.find((e) => e.id === entryId);
+  if (!target) return null;
+
+  const targetPayment = (target.payments || []).find((p) => p.id === paymentId);
+  if (targetPayment) {
+    moveToRecycleBin({
+      originalCollection: 'savedRecords',
+      originalDocumentId: `${entryId}__${paymentId}`,
+      originalSubType: 'byaj_payment',
+      recordName: `${target.borrowerName} - ${targetPayment.amount}`,
+      recordType: 'Byaj Payment',
+      originalModule: 'Byaj Ledger',
+      originalData: {
+        parentEntryId: entryId,
+        payment: targetPayment,
+        parentSnapshot: target,
+      },
+    });
+  }
+
+  const updatedEntry: ByajLedgerEntry = {
+    ...target,
+    payments: (target.payments || []).filter((p) => p.id !== paymentId),
+    updatedAt: Date.now(),
+  };
+
+  const updated = entries.map((e) => (e.id === entryId ? updatedEntry : e));
+  localStorage.setItem(getKey(BASE_KEYS.BYAJ_LEDGER), JSON.stringify(updated));
+
+  persistRecordForActiveUser('savedRecords', updatedEntry.id, updatedEntry, 'set');
+
+  return updatedEntry;
+}
+
+// ----------------- BACKUP & RESTORE -----------------
+export function exportAppData(): string {
+  const data = {
+    version: '2.0',
+    exportDate: new Date().toISOString(),
+    account: authManager.getCurrentUser(),
+    pinned: getStoredPinnedTools(),
+    history: getStoredHistory(),
+    notes: getStoredNotes(),
+    customers: getStoredCustomers(),
+    milkDiary: getStoredMilkDiary(),
+    byajLedger: getStoredByajLedger(),
+    language: getStoredLanguage(),
+    currency: getStoredCurrency(),
+  };
+  return JSON.stringify(data, null, 2);
+}
+
+export function importAppData(jsonString: string): boolean {
+  try {
+    const data = JSON.parse(jsonString);
+    if (data.pinned) setStoredPinnedTools(data.pinned);
+    if (data.history) localStorage.setItem(getKey(BASE_KEYS.HISTORY), JSON.stringify(data.history));
+    if (data.notes) localStorage.setItem(getKey(BASE_KEYS.NOTES), JSON.stringify(data.notes));
+    if (data.customers) localStorage.setItem(getKey(BASE_KEYS.CUSTOMERS), JSON.stringify(data.customers));
+    if (data.milkDiary) localStorage.setItem(getKey(BASE_KEYS.MILK_DIARY), JSON.stringify(data.milkDiary));
+    if (data.byajLedger) localStorage.setItem(getKey(BASE_KEYS.BYAJ_LEDGER), JSON.stringify(data.byajLedger));
+    if (data.language) setStoredLanguage(data.language);
+    if (data.currency) setStoredCurrency(data.currency);
+    return true;
+  } catch {
+    return false;
+  }
+}

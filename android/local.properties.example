@@ -1,0 +1,6 @@
+# Copy to android/local.properties with your Android SDK path and Web OAuth Client ID
+sdk.dir=/path/to/Android/Sdk
+# Optional override if not already generated from app/google-services.json default_web_client_id:
+# GOOGLE_WEB_CLIENT_ID=YOUR_REAL_WEB_CLIENT_ID.apps.googleusercontent.com
+# Real build-time AdMob App ID (also configured in app/src/main/AndroidManifest.xml):
+ADMOB_APP_ID=ca-app-pub-2522810442730393~6281555356

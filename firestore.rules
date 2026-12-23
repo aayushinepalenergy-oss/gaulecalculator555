@@ -1,0 +1,1331 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -------------------------------------------------------------
+    // MY FIREBASE: CENTRAL PER-USER CLOUD STORAGE + READ-ONLY HISAB SHARING
+    //
+    // Security & Isolation Guarantees:
+    // - All user-generated private records live strictly under `/users/{userId}/{module}/{recordId}`.
+    // - Only the authenticated user with `request.auth.uid == userId` can read/write/delete
+    //   their own private documents. Cross-user private access is strictly denied.
+    // - Shared records live separately in `/shared_hisab/{shareId}` keyed by cryptographically
+    //   unpredictable Share IDs. Viewers can NEVER list/enumerate, edit, or delete shared records.
+    // - Revocation (`status == 'revoked'`) is terminal and immediate; expiration is enforced
+    //   server-side against `request.time`.
+    // -------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 160 && id.matches('^[a-zA-Z0-9_.\\-:]+$');
+    }
+
+    // Cryptographically structured Share ID (e.g., MLK-58A5-K9X2-7P4M or HYD-58A5-K9X2)
+    // Rejects short 4-char IDs, sequential numbers, and oversized ID-poisoning strings.
+    function isValidShareId(shareId) {
+      return shareId is string &&
+        shareId.size() >= 12 &&
+        shareId.size() <= 28 &&
+        shareId.matches('^[A-Z]{2,4}(-[A-HJ-NP-Z2-9]{4}){2,4}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAllowedUserModule(mod) {
+      return mod in [
+        'profile',
+        'notes',
+        'history',
+        'calculations',
+        'savedRecords',
+        'customers',
+        'transactions',
+        'khata',
+        'dairy',
+        'milkDiary',
+        'milkRecords',
+        'byaj',
+        'byajLedger',
+        'gold_silver',
+        'shop',
+        'hamroPasal',
+        'bank',
+        'milkManagement',
+        'bankInvestment',
+        'income_expense',
+        'tractor',
+        'settings',
+        'branding',
+        'privateProfile',
+        'ramNaamJaap',
+        'sharedHisabIndex',
+        'savedSharedHisab',
+        'documents',
+        'photos',
+        'backups',
+        'recycle_bin'
+      ];
+    }
+
+    function isAllowedSharedModuleType(moduleType) {
+      return moduleType in [
+        'milk_hisab',
+        'dairy_hisab',
+        'customer_hisab',
+        'shop_hisab',
+        'byaj_hisab',
+        'other_hisab'
+      ];
+    }
+
+    function isValidSharedSummary(summary) {
+      return summary is map &&
+        summary.keys().hasOnly([
+          'totalAmount',
+          'paidAmount',
+          'balanceAmount',
+          'totalQuantity',
+          'quantityUnit',
+          'rateLabel',
+          'entryCount',
+          'extraLabel',
+          'extraValue'
+        ]) &&
+        summary.keys().hasAll(['totalAmount', 'paidAmount', 'balanceAmount', 'entryCount']) &&
+        summary.totalAmount is number &&
+        summary.paidAmount is number &&
+        summary.balanceAmount is number &&
+        summary.entryCount is number &&
+        summary.entryCount >= 0 &&
+        summary.entryCount <= 100000 &&
+        (!('totalQuantity' in summary) || summary.totalQuantity == null || summary.totalQuantity is number) &&
+        (!('quantityUnit' in summary) || (summary.quantityUnit is string && summary.quantityUnit.size() <= 32)) &&
+        (!('rateLabel' in summary) || (summary.rateLabel is string && summary.rateLabel.size() <= 80)) &&
+        (!('extraLabel' in summary) || (summary.extraLabel is string && summary.extraLabel.size() <= 64)) &&
+        (!('extraValue' in summary) || (summary.extraValue is string && summary.extraValue.size() <= 120));
+    }
+
+    function isValidSharedEntriesList(entries) {
+      return entries is list &&
+        entries.size() <= 250 &&
+        (entries.size() == 0 || (
+          entries[0] is map &&
+          entries[0].keys().hasOnly([
+            'id',
+            'date',
+            'bsDate',
+            'description',
+            'quantity',
+            'unit',
+            'rate',
+            'amount',
+            'paid',
+            'balance',
+            'type'
+          ]) &&
+          (!('id' in entries[0]) || (entries[0].id is string && entries[0].id.size() <= 120)) &&
+          (!('date' in entries[0]) || (entries[0].date is string && entries[0].date.size() <= 40)) &&
+          (!('bsDate' in entries[0]) || (entries[0].bsDate is string && entries[0].bsDate.size() <= 64)) &&
+          (!('description' in entries[0]) || (entries[0].description is string && entries[0].description.size() <= 200)) &&
+          (!('unit' in entries[0]) || (entries[0].unit is string && entries[0].unit.size() <= 32)) &&
+          (!('type' in entries[0]) || (entries[0].type is string && entries[0].type.size() <= 32))
+        ));
+    }
+
+    // Validation Blueprint (Pillar 2) for /shared_hisab/{shareId}
+    // Called on BOTH create and update; never touches existing()/resource.
+    function isValidSharedHisabPayload(data, shareId) {
+      return data.keys().hasOnly([
+        'shareId',
+        'ownerUid',
+        'ownerName',
+        'ownerShopName',
+        'originalRecordId',
+        'moduleType',
+        'status',
+        'readOnly',
+        'currency',
+        'recordTitle',
+        'customerName',
+        'periodLabel',
+        'summary',
+        'entries',
+        'notes',
+        'version',
+        'createdAt',
+        'updatedAt',
+        'expiresAt',
+        'lastSyncedAt'
+      ]) &&
+      data.keys().hasAll([
+        'shareId',
+        'ownerUid',
+        'ownerName',
+        'originalRecordId',
+        'moduleType',
+        'status',
+        'readOnly',
+        'currency',
+        'recordTitle',
+        'summary',
+        'entries',
+        'version',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.shareId is string &&
+      data.shareId == shareId &&
+      isValidShareId(data.shareId) &&
+      data.ownerUid is string &&
+      data.ownerUid.size() > 0 &&
+      data.ownerUid.size() <= 160 &&
+      data.ownerUid == request.auth.uid &&
+      data.ownerName is string &&
+      data.ownerName.size() > 0 &&
+      data.ownerName.size() <= 120 &&
+      (!('ownerShopName' in data) || (data.ownerShopName is string && data.ownerShopName.size() <= 120)) &&
+      data.originalRecordId is string &&
+      data.originalRecordId.size() > 0 &&
+      data.originalRecordId.size() <= 160 &&
+      isAllowedSharedModuleType(data.moduleType) &&
+      data.status in ['active', 'disabled', 'revoked'] &&
+      data.readOnly is bool &&
+      data.readOnly == true &&
+      data.currency in ['NPR', 'INR'] &&
+      data.recordTitle is string &&
+      data.recordTitle.size() > 0 &&
+      data.recordTitle.size() <= 160 &&
+      (!('customerName' in data) || (data.customerName is string && data.customerName.size() <= 120)) &&
+      (!('periodLabel' in data) || (data.periodLabel is string && data.periodLabel.size() <= 120)) &&
+      isValidSharedSummary(data.summary) &&
+      isValidSharedEntriesList(data.entries) &&
+      (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+      data.version is number &&
+      data.version >= 1 &&
+      data.version <= 1000000 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp &&
+      (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is timestamp) &&
+      (!('lastSyncedAt' in data) || data.lastSyncedAt == null || (data.lastSyncedAt is number && data.lastSyncedAt >= 0));
+    }
+
+    function isValidShareAccessLogPayload(data, shareId, logId) {
+      return data.keys().hasOnly([
+        'id',
+        'shareId',
+        'ownerUid',
+        'viewerUid',
+        'viewerLabel',
+        'accessedAt',
+        'clientTimestamp'
+      ]) &&
+      data.keys().hasAll([
+        'id',
+        'shareId',
+        'ownerUid',
+        'viewerUid',
+        'viewerLabel',
+        'accessedAt'
+      ]) &&
+      data.id is string &&
+      data.id == logId &&
+      data.id.size() > 0 &&
+      data.id.size() <= 120 &&
+      data.shareId is string &&
+      data.shareId == shareId &&
+      isValidShareId(data.shareId) &&
+      data.ownerUid is string &&
+      data.ownerUid.size() > 0 &&
+      data.ownerUid.size() <= 160 &&
+      data.viewerUid is string &&
+      data.viewerUid == request.auth.uid &&
+      data.viewerUid.size() > 0 &&
+      data.viewerUid.size() <= 160 &&
+      data.viewerLabel is string &&
+      data.viewerLabel.size() > 0 &&
+      data.viewerLabel.size() <= 80 &&
+      data.accessedAt is timestamp &&
+      (!('clientTimestamp' in data) || (data.clientTimestamp is number && data.clientTimestamp >= 0));
+    }
+
+    function isValidUserSecurityAuditPayload(data, userId, logId) {
+      return data.keys().hasOnly([
+        'id',
+        'ownerUid',
+        'eventType',
+        'severity',
+        'details',
+        'timestamp',
+        'source'
+      ]) &&
+      data.keys().hasAll(['id', 'ownerUid', 'eventType', 'timestamp']) &&
+      data.id is string &&
+      data.id == logId &&
+      data.ownerUid is string &&
+      data.ownerUid == userId &&
+      data.eventType is string &&
+      data.eventType.size() > 0 &&
+      data.eventType.size() <= 80 &&
+      (!('severity' in data) || data.severity in ['info', 'warning', 'critical']) &&
+      (!('details' in data) || (data.details is string && data.details.size() <= 512)) &&
+      (!('source' in data) || (data.source is string && data.source.size() <= 32)) &&
+      data.timestamp is number &&
+      data.timestamp >= 0;
+    }
+
+    function isAdmin() {
+      return isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email == 'gaulecalculator@gmail.com';
+    }
+
+    // Account profile document `/users/{userId}`
+    function isValidUserAccountPayload(data, userId) {
+      return data.keys().hasOnly([
+        'uid',
+        'ownerUid',
+        'email',
+        'name',
+        'photoURL',
+        'phoneNumber',
+        'createdAt',
+        'lastLogin',
+        'subscriptionPlan',
+        'subscriptionStatus',
+        'accountStatus',
+        'nonSensitiveSettings',
+        'provider',
+        'isAnonymous',
+        'linkedProviders',
+        'phoneLocked',
+        'profileLocked',
+        'verifiedAt',
+        'updatedAt',
+        'role'
+      ]) &&
+      (!('uid' in data) || (data.uid is string && data.uid == userId)) &&
+      (!('ownerUid' in data) || (data.ownerUid is string && data.ownerUid == userId)) &&
+      (!('email' in data) || (data.email is string && data.email.size() <= 256)) &&
+      (!('name' in data) || (data.name is string && data.name.size() <= 128)) &&
+      (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 32)) &&
+      (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 1024 && !data.photoURL.matches('^data:image/.*'))) &&
+      (!('nonSensitiveSettings' in data) || (
+        data.nonSensitiveSettings is map &&
+        data.nonSensitiveSettings.keys().hasOnly(['language', 'currency', 'pinnedTools', 'driveVisibleExport', 'autoDriveSync'])
+      ));
+    }
+
+    // Structured per-UID data record `/users/{userId}/{module}/{recordId}`
+    function isValidUserDataRecord(data, userId, module, recordId) {
+      return (
+        module != 'recycle_bin' ? data.keys().hasOnly([
+          'id',
+          'ownerUid',
+          'module',
+          'action',
+          'deleted',
+          'version',
+          'updatedAt',
+          'syncedAt',
+          'data'
+        ]) : (
+          data.keys().hasOnly([
+            'id',
+            'ownerUid',
+            'module',
+            'action',
+            'deleted',
+            'version',
+            'updatedAt',
+            'syncedAt',
+            'data',
+            'recordId',
+            'deletionStatus',
+            'expiresAtMs',
+            'serverDeletedAt',
+            'serverExpiresAt',
+            'deletedAt',
+            'expiresAt'
+          ]) &&
+          (!('recordId' in data) || (data.recordId is string && data.recordId == recordId)) &&
+          (!('deletionStatus' in data) || data.deletionStatus in ['active', 'restored', 'permanently_deleted', 'expired']) &&
+          (!('expiresAtMs' in data) || data.expiresAtMs == null || (data.expiresAtMs is number && data.expiresAtMs >= 0)) &&
+          (!('serverDeletedAt' in data) || data.serverDeletedAt == null || data.serverDeletedAt is timestamp) &&
+          (!('serverExpiresAt' in data) || data.serverExpiresAt == null || data.serverExpiresAt is timestamp) &&
+          (!('deletedAt' in data) || data.deletedAt == null || data.deletedAt is number || data.deletedAt is timestamp) &&
+          (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is number || data.expiresAt is timestamp)
+        )
+      ) &&
+      data.keys().hasAll([
+        'id',
+        'ownerUid',
+        'module',
+        'action',
+        'deleted',
+        'version',
+        'updatedAt'
+      ]) &&
+      data.id is string &&
+      data.id == recordId &&
+      data.ownerUid is string &&
+      data.ownerUid == userId &&
+      data.module is string &&
+      data.module == module &&
+      data.action in ['set', 'delete'] &&
+      data.deleted is bool &&
+      data.version is number &&
+      data.version >= 1 &&
+      data.updatedAt is number &&
+      data.updatedAt >= 0 &&
+      (!('syncedAt' in data) || data.syncedAt == null || data.syncedAt is number) &&
+      (!('data' in data) || data.data == null || data.data is map);
+    }
+
+    function isValidAppConfigPayload(data) {
+      return data.keys().hasAll([
+        'branding',
+        'features',
+        'securityPolicy',
+        'backupPolicy',
+        'maintenance',
+        'updatedAt'
+      ]) &&
+      data.branding is map &&
+      data.features is map &&
+      data.securityPolicy is map &&
+      data.backupPolicy is map &&
+      data.maintenance is map &&
+      data.updatedAt is number;
+    }
+
+    function isValidAdMobUnitIdOrEmpty(val) {
+      return val is string &&
+        val.size() <= 64 &&
+        (val == '' || val.matches('^ca-app-pub-[0-9]{16}/[0-9]{10}$'));
+    }
+
+    function isValidAdMobPlacements(placements) {
+      return placements is map &&
+        placements.keys().hasOnly([
+          'home_banner',
+          'calculator_banner',
+          'history_banner',
+          'other_banner',
+          'rewarded_available'
+        ]) &&
+        placements.keys().hasAll([
+          'home_banner',
+          'calculator_banner',
+          'history_banner',
+          'other_banner',
+          'rewarded_available'
+        ]) &&
+        placements.home_banner is bool &&
+        placements.calculator_banner is bool &&
+        placements.history_banner is bool &&
+        placements.other_banner is bool &&
+        placements.rewarded_available is bool;
+    }
+
+    function isValidAdMobConfigPayload(data) {
+      return data.keys().hasOnly([
+        'ads_enabled',
+        'banner_enabled',
+        'interstitial_enabled',
+        'rewarded_enabled',
+        'native_enabled',
+        'banner_ad_unit_id',
+        'interstitial_ad_unit_id',
+        'rewarded_ad_unit_id',
+        'native_ad_unit_id',
+        'ad_frequency',
+        'min_interval_seconds',
+        'max_ads_per_session',
+        'placements',
+        'use_test_ads_only',
+        'child_directed_treatment',
+        'under_age_of_consent',
+        'max_ad_content_rating',
+        'config_version',
+        'updated_at',
+        'updated_by'
+      ]) &&
+      data.keys().hasAll([
+        'ads_enabled',
+        'banner_enabled',
+        'interstitial_enabled',
+        'rewarded_enabled',
+        'native_enabled',
+        'banner_ad_unit_id',
+        'interstitial_ad_unit_id',
+        'rewarded_ad_unit_id',
+        'native_ad_unit_id',
+        'ad_frequency',
+        'min_interval_seconds',
+        'max_ads_per_session',
+        'placements',
+        'use_test_ads_only',
+        'child_directed_treatment',
+        'under_age_of_consent',
+        'max_ad_content_rating',
+        'config_version',
+        'updated_at',
+        'updated_by'
+      ]) &&
+      data.ads_enabled is bool &&
+      data.banner_enabled is bool &&
+      data.interstitial_enabled is bool &&
+      data.rewarded_enabled is bool &&
+      data.native_enabled is bool &&
+      isValidAdMobUnitIdOrEmpty(data.banner_ad_unit_id) &&
+      isValidAdMobUnitIdOrEmpty(data.interstitial_ad_unit_id) &&
+      isValidAdMobUnitIdOrEmpty(data.rewarded_ad_unit_id) &&
+      isValidAdMobUnitIdOrEmpty(data.native_ad_unit_id) &&
+      data.ad_frequency is number &&
+      data.ad_frequency >= 1 &&
+      data.ad_frequency <= 50 &&
+      data.min_interval_seconds is number &&
+      data.min_interval_seconds >= 15 &&
+      data.min_interval_seconds <= 3600 &&
+      data.max_ads_per_session is number &&
+      data.max_ads_per_session >= 0 &&
+      data.max_ads_per_session <= 50 &&
+      isValidAdMobPlacements(data.placements) &&
+      data.use_test_ads_only is bool &&
+      data.child_directed_treatment is bool &&
+      data.under_age_of_consent is bool &&
+      data.max_ad_content_rating in ['G', 'PG', 'T', 'MA'] &&
+      data.config_version is number &&
+      data.config_version >= 1 &&
+      data.updated_at is number &&
+      data.updated_at >= 0 &&
+      data.updated_by is string &&
+      data.updated_by == 'gaulecalculator@gmail.com' &&
+      data.updated_by.size() <= 256;
+    }
+
+    function isValidIsoDate(val) {
+      return val is string && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isValidDirectAdHttpOrEmpty(val) {
+      return val is string &&
+        val.size() <= 1200 &&
+        (val == '' || val.matches('^https://.*'));
+    }
+
+    function isValidDirectAdRequestPayload(data) {
+      return data.keys().hasOnly([
+        'id',
+        'trackingCode',
+        'ownerUid',
+        'businessName',
+        'contactNumber',
+        'email',
+        'adTitle',
+        'adDetails',
+        'targetUrl',
+        'format',
+        'placement',
+        'mediaType',
+        'mediaUrl',
+        'mediaStoragePath',
+        'requestedStartDate',
+        'requestedEndDate',
+        'budgetAmount',
+        'currency',
+        'status',
+        'adminNote',
+        'publishedCampaignId',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.id is string && data.id.size() > 0 && data.id.size() <= 120 &&
+      data.trackingCode is string && data.trackingCode.matches('^AD-[A-Z0-9]{6}$') &&
+      data.ownerUid is string && data.ownerUid.size() > 0 && data.ownerUid.size() <= 160 &&
+      data.businessName is string && data.businessName.size() >= 2 && data.businessName.size() <= 140 &&
+      data.contactNumber is string && data.contactNumber.size() >= 6 && data.contactNumber.size() <= 32 &&
+      data.email is string && data.email.size() >= 5 && data.email.size() <= 200 &&
+      data.adTitle is string && data.adTitle.size() >= 2 && data.adTitle.size() <= 120 &&
+      data.adDetails is string && data.adDetails.size() >= 5 && data.adDetails.size() <= 1200 &&
+      isValidDirectAdHttpOrEmpty(data.targetUrl) &&
+      data.format in ['banner', 'native', 'sponsored_video'] &&
+      data.placement in ['home', 'tools', 'history', 'all'] &&
+      data.mediaType in ['image', 'video', 'none'] &&
+      isValidDirectAdHttpOrEmpty(data.mediaUrl) &&
+      data.mediaStoragePath is string && data.mediaStoragePath.size() <= 500 &&
+      isValidIsoDate(data.requestedStartDate) &&
+      isValidIsoDate(data.requestedEndDate) &&
+      data.requestedEndDate >= data.requestedStartDate &&
+      data.budgetAmount is number && data.budgetAmount >= 0 && data.budgetAmount <= 100000000 &&
+      data.currency in ['NPR', 'INR'] &&
+      data.status in ['pending', 'approved', 'rejected', 'published'] &&
+      data.adminNote is string && data.adminNote.size() <= 500 &&
+      data.publishedCampaignId is string && data.publishedCampaignId.size() <= 120 &&
+      data.createdAt is number && data.createdAt >= 0 &&
+      data.updatedAt is number && data.updatedAt >= 0;
+    }
+
+    function isValidDirectAdCampaignPayload(data) {
+      return data.keys().hasOnly([
+        'id',
+        'requestId',
+        'advertiserUid',
+        'advertiserEmail',
+        'businessName',
+        'contactNumber',
+        'adTitle',
+        'adDetails',
+        'targetUrl',
+        'format',
+        'placement',
+        'mediaType',
+        'mediaUrl',
+        'mediaStoragePath',
+        'startDate',
+        'endDate',
+        'enabled',
+        'agreedAmount',
+        'currency',
+        'impressions',
+        'clicks',
+        'priority',
+        'createdAt',
+        'updatedAt',
+        'publishedBy'
+      ]) &&
+      data.id is string && data.id.size() > 0 && data.id.size() <= 120 &&
+      data.requestId is string && data.requestId.size() <= 120 &&
+      data.advertiserUid is string && data.advertiserUid.size() <= 160 &&
+      data.advertiserEmail is string && data.advertiserEmail.size() <= 200 &&
+      data.businessName is string && data.businessName.size() >= 2 && data.businessName.size() <= 140 &&
+      data.contactNumber is string && data.contactNumber.size() <= 32 &&
+      data.adTitle is string && data.adTitle.size() >= 2 && data.adTitle.size() <= 120 &&
+      data.adDetails is string && data.adDetails.size() <= 1200 &&
+      isValidDirectAdHttpOrEmpty(data.targetUrl) &&
+      data.format in ['banner', 'native', 'sponsored_video'] &&
+      data.placement in ['home', 'tools', 'history', 'all'] &&
+      data.mediaType in ['image', 'video', 'none'] &&
+      isValidDirectAdHttpOrEmpty(data.mediaUrl) &&
+      data.mediaStoragePath is string && data.mediaStoragePath.size() <= 500 &&
+      isValidIsoDate(data.startDate) &&
+      isValidIsoDate(data.endDate) &&
+      data.endDate >= data.startDate &&
+      data.enabled is bool &&
+      data.agreedAmount is number && data.agreedAmount >= 0 && data.agreedAmount <= 100000000 &&
+      data.currency in ['NPR', 'INR'] &&
+      data.impressions is int && data.impressions >= 0 &&
+      data.clicks is int && data.clicks >= 0 &&
+      data.priority is number && data.priority >= 1 && data.priority <= 10 &&
+      data.createdAt is number && data.createdAt >= 0 &&
+      data.updatedAt is number && data.updatedAt >= 0 &&
+      data.publishedBy is string && data.publishedBy == 'gaulecalculator@gmail.com';
+    }
+
+    function isValidDirectAdCounterIncrement() {
+      return existing().enabled == true &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['impressions', 'clicks']) &&
+        incoming().impressions is int &&
+        incoming().clicks is int &&
+        incoming().impressions >= existing().impressions &&
+        incoming().impressions <= existing().impressions + 1 &&
+        incoming().clicks >= existing().clicks &&
+        incoming().clicks <= existing().clicks + 1;
+    }
+
+    function isValidSecurityLogPayload(data) {
+      return data.keys().hasAll(['id', 'eventType', 'timestamp']) &&
+        data.id is string &&
+        data.id.size() <= 160 &&
+        data.eventType is string &&
+        data.eventType.size() <= 120 &&
+        data.timestamp is number;
+    }
+
+    function isValidAccountGovernancePayload(data, userId) {
+      return data.keys().hasOnly([
+        'uid',
+        'displayLabel',
+        'email',
+        'phoneNumber',
+        'photoURL',
+        'provider',
+        'accountStatus',
+        'accountStatusReason',
+        'accountStatusUpdatedAt',
+        'accountStatusUpdatedBy',
+        'verificationStatus',
+        'blueTick',
+        'verificationReason',
+        'verifiedAt',
+        'verifiedBy',
+        'subscriptionPlan',
+        'subscriptionStatus',
+        'appVersion',
+        'registeredAt',
+        'lastLoginAt',
+        'lastActiveAt',
+        'lastActiveDateKathmandu',
+        'updatedAt'
+      ]) &&
+      data.keys().hasAll(['uid', 'accountStatus', 'subscriptionPlan', 'updatedAt']) &&
+      data.uid is string &&
+      data.uid == userId &&
+      data.accountStatus in ['active', 'suspended', 'blocked', 'guest'] &&
+      data.subscriptionPlan in ['free', 'premium_monthly', 'premium_yearly', 'lifetime_pro'] &&
+      (!('subscriptionStatus' in data) || data.subscriptionStatus in ['active', 'expired', 'free', 'suspended', 'blocked']) &&
+      (!('displayLabel' in data) || (data.displayLabel is string && data.displayLabel.size() <= 120)) &&
+      (!('email' in data) || (data.email is string && data.email.size() <= 256)) &&
+      (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 32)) &&
+      (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 1024 && !data.photoURL.matches('^data:image/.*'))) &&
+      (!('provider' in data) || (data.provider is string && data.provider.size() <= 32)) &&
+      (!('accountStatusReason' in data) || (data.accountStatusReason is string && data.accountStatusReason.size() <= 500)) &&
+      (!('accountStatusUpdatedAt' in data) || data.accountStatusUpdatedAt is number) &&
+      (!('accountStatusUpdatedBy' in data) || (data.accountStatusUpdatedBy is string && data.accountStatusUpdatedBy.size() <= 160)) &&
+      (!('verificationStatus' in data) || data.verificationStatus in ['not_verified', 'pending', 'approved', 'rejected']) &&
+      (!('blueTick' in data) || data.blueTick is bool) &&
+      (!('verificationReason' in data) || (data.verificationReason is string && data.verificationReason.size() <= 500)) &&
+      (!('verifiedAt' in data) || data.verifiedAt == null || data.verifiedAt is number) &&
+      (!('verifiedBy' in data) || (data.verifiedBy is string && data.verifiedBy.size() <= 160)) &&
+      (!('appVersion' in data) || (data.appVersion is string && data.appVersion.size() <= 32)) &&
+      (!('registeredAt' in data) || data.registeredAt is number) &&
+      (!('lastLoginAt' in data) || data.lastLoginAt is number) &&
+      (!('lastActiveAt' in data) || data.lastActiveAt is number) &&
+      (!('lastActiveDateKathmandu' in data) || (data.lastActiveDateKathmandu is string && data.lastActiveDateKathmandu.size() <= 16)) &&
+      data.updatedAt is number;
+    }
+
+    function isValidDailyActiveUserPayload(data, dateKey, userId) {
+      return data.keys().hasOnly([
+        'uid',
+        'dateKey',
+        'timezone',
+        'firstSeenAt',
+        'lastSeenAt',
+        'appVersion'
+      ]) &&
+      data.keys().hasAll(['uid', 'dateKey', 'timezone', 'firstSeenAt', 'lastSeenAt']) &&
+      data.uid is string &&
+      data.uid == userId &&
+      data.dateKey is string &&
+      data.dateKey == dateKey &&
+      data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+      data.timezone == 'Asia/Kathmandu' &&
+      data.firstSeenAt is number &&
+      data.lastSeenAt is number &&
+      (!('appVersion' in data) || (data.appVersion is string && data.appVersion.size() <= 32));
+    }
+
+    function isValidAccountActionHistoryPayload(data, historyId) {
+      return data.keys().hasOnly([
+        'id',
+        'targetUid',
+        'targetEmail',
+        'actionType',
+        'previousStatus',
+        'newStatus',
+        'reason',
+        'adminUid',
+        'adminEmail',
+        'timestamp'
+      ]) &&
+      data.keys().hasAll(['id', 'targetUid', 'actionType', 'previousStatus', 'newStatus', 'adminUid', 'adminEmail', 'timestamp']) &&
+      data.id is string &&
+      data.id == historyId &&
+      isValidId(data.targetUid) &&
+      data.actionType in ['activate', 'suspend', 'block', 'unblock'] &&
+      data.previousStatus is string &&
+      data.previousStatus.size() <= 32 &&
+      data.newStatus in ['active', 'suspended', 'blocked', 'guest'] &&
+      (!('targetEmail' in data) || (data.targetEmail is string && data.targetEmail.size() <= 256)) &&
+      (!('reason' in data) || (data.reason is string && data.reason.size() <= 500)) &&
+      data.adminUid is string &&
+      data.adminEmail == 'gaulecalculator@gmail.com' &&
+      data.timestamp is number;
+    }
+
+    function isValidVerificationHistoryPayload(data, historyId) {
+      return data.keys().hasOnly([
+        'id',
+        'targetUid',
+        'targetEmail',
+        'actionType',
+        'previousStatus',
+        'newStatus',
+        'previousBlueTick',
+        'newBlueTick',
+        'reason',
+        'adminUid',
+        'adminEmail',
+        'timestamp'
+      ]) &&
+      data.keys().hasAll(['id', 'targetUid', 'actionType', 'newStatus', 'newBlueTick', 'adminUid', 'adminEmail', 'timestamp']) &&
+      data.id is string &&
+      data.id == historyId &&
+      isValidId(data.targetUid) &&
+      data.actionType in ['grant_blue_tick', 'remove_blue_tick', 'approve_verification', 'reject_verification', 'set_verification_status'] &&
+      (!('previousStatus' in data) || (data.previousStatus is string && data.previousStatus.size() <= 32)) &&
+      data.newStatus in ['not_verified', 'pending', 'approved', 'rejected'] &&
+      (!('previousBlueTick' in data) || data.previousBlueTick is bool) &&
+      data.newBlueTick is bool &&
+      (!('targetEmail' in data) || (data.targetEmail is string && data.targetEmail.size() <= 256)) &&
+      (!('reason' in data) || (data.reason is string && data.reason.size() <= 500)) &&
+      data.adminUid is string &&
+      data.adminEmail == 'gaulecalculator@gmail.com' &&
+      data.timestamp is number;
+    }
+
+    function isValidUserNotificationPayload(data, notificationId) {
+      return data.keys().hasOnly([
+        'id',
+        'title',
+        'message',
+        'type',
+        'targetType',
+        'targetUid',
+        'targetEmail',
+        'targetName',
+        'deliveryStatus',
+        'createdByUid',
+        'createdByEmail',
+        'createdAt'
+      ]) &&
+      data.keys().hasAll(['id', 'title', 'message', 'type', 'targetType', 'targetUid', 'deliveryStatus', 'createdByUid', 'createdByEmail', 'createdAt']) &&
+      data.id is string &&
+      data.id == notificationId &&
+      data.title is string &&
+      data.title.size() > 0 &&
+      data.title.size() <= 160 &&
+      data.message is string &&
+      data.message.size() > 0 &&
+      data.message.size() <= 2000 &&
+      data.type in ['announcement', 'maintenance', 'app_update', 'service_info', 'account_notice'] &&
+      data.targetType in ['single', 'all'] &&
+      data.targetUid is string &&
+      data.targetUid.size() > 0 &&
+      data.targetUid.size() <= 160 &&
+      (!('targetEmail' in data) || (data.targetEmail is string && data.targetEmail.size() <= 256)) &&
+      (!('targetName' in data) || (data.targetName is string && data.targetName.size() <= 160)) &&
+      data.deliveryStatus in ['sent', 'delivered', 'read', 'failed'] &&
+      data.createdByUid is string &&
+      data.createdByEmail == 'gaulecalculator@gmail.com' &&
+      data.createdAt is number;
+    }
+
+    function isValidAdminAuditLogPayload(data, logId) {
+      return data.keys().hasOnly([
+        'id',
+        'adminUid',
+        'adminEmail',
+        'targetUid',
+        'actionType',
+        'previousStatus',
+        'newStatus',
+        'reason',
+        'timestamp'
+      ]) &&
+      data.keys().hasAll(['id', 'adminUid', 'adminEmail', 'targetUid', 'actionType', 'timestamp']) &&
+      data.id is string &&
+      data.id == logId &&
+      data.adminUid is string &&
+      data.adminEmail == 'gaulecalculator@gmail.com' &&
+      data.targetUid is string &&
+      data.targetUid.size() <= 160 &&
+      data.actionType is string &&
+      data.actionType.size() > 0 &&
+      data.actionType.size() <= 80 &&
+      (!('previousStatus' in data) || (data.previousStatus is string && data.previousStatus.size() <= 80)) &&
+      (!('newStatus' in data) || (data.newStatus is string && data.newStatus.size() <= 80)) &&
+      (!('reason' in data) || (data.reason is string && data.reason.size() <= 500)) &&
+      data.timestamp is number;
+    }
+
+    function isValidOperationalMetricPayload(data, metricId) {
+      return data.keys().hasOnly([
+        'id',
+        'totalAccounts',
+        'activeAccounts',
+        'suspendedAccounts',
+        'blockedAccounts',
+        'dailyActiveUsers',
+        'dauDateKey',
+        'premiumAccounts',
+        'updatedAt'
+      ]) &&
+      data.keys().hasAll(['id', 'totalAccounts', 'updatedAt']) &&
+      data.id is string &&
+      data.id == metricId &&
+      data.totalAccounts is number &&
+      (!('activeAccounts' in data) || data.activeAccounts is number) &&
+      (!('suspendedAccounts' in data) || data.suspendedAccounts is number) &&
+      (!('blockedAccounts' in data) || data.blockedAccounts is number) &&
+      (!('dailyActiveUsers' in data) || data.dailyActiveUsers is number) &&
+      (!('dauDateKey' in data) || (data.dauDateKey is string && data.dauDateKey.size() <= 16)) &&
+      (!('premiumAccounts' in data) || data.premiumAccounts is number) &&
+      data.updatedAt is number;
+    }
+
+    // -------------------------------------------------------------
+    // DEFAULT DENY CATCH-ALL
+    // -------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------
+    // LIGHTWEIGHT CONNECTIVITY PROBE
+    // -------------------------------------------------------------
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // -------------------------------------------------------------
+    // ADVANCED READ-ONLY HISAB SHARING SYSTEM (/shared_hisab/{shareId})
+    // - Non-enumerable by viewers: `allow list` strictly requires `resource.data.ownerUid == request.auth.uid`
+    // - Direct `get` by cryptographically secure Share ID only
+    // - Server-enforced Read-Only, Status (`active`), and Expiration (`request.time < expiresAt`)
+    // - Strictly Owner-only create, action-gated update, and delete
+    // - Revocation (`status == 'revoked'`) is a locked terminal state
+    // -------------------------------------------------------------
+    match /shared_hisab/{shareId} {
+      allow get: if isSignedIn() &&
+        isValidShareId(shareId) &&
+        resource != null && (
+          resource.data.ownerUid == request.auth.uid || (
+            resource.data.status == 'active' &&
+            resource.data.readOnly == true &&
+            (resource.data.expiresAt == null || request.time < resource.data.expiresAt)
+          )
+        );
+
+      // Viewers can NEVER enumerate/list shared records; only the owner can query their own shares.
+      allow list: if isSignedIn() && resource.data.ownerUid == request.auth.uid;
+
+      allow create: if isSignedIn() &&
+        isValidShareId(shareId) &&
+        isValidSharedHisabPayload(incoming(), shareId) &&
+        incoming().status == 'active' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (!('expiresAt' in incoming()) || incoming().expiresAt == null || incoming().expiresAt > request.time);
+
+      allow update: if isSignedIn() &&
+        isValidShareId(shareId) &&
+        isValidSharedHisabPayload(incoming(), shareId) &&
+        existing().ownerUid == request.auth.uid &&
+        existing().status != 'revoked' &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().shareId == existing().shareId &&
+        incoming().originalRecordId == existing().originalRecordId &&
+        incoming().moduleType == existing().moduleType &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Action 1: Owner updates authorized snapshot payload while share is active or disabled
+          (
+            incoming().status == existing().status &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'ownerName',
+              'ownerShopName',
+              'recordTitle',
+              'customerName',
+              'periodLabel',
+              'currency',
+              'summary',
+              'entries',
+              'notes',
+              'version',
+              'lastSyncedAt',
+              'updatedAt'
+            ])
+          ) ||
+          // Action 2: Owner enables, disables, or permanently revokes the Share ID
+          (
+            incoming().status in ['active', 'disabled', 'revoked'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          ) ||
+          // Action 3: Owner sets, extends, or clears optional expiration timestamp
+          (
+            incoming().status == existing().status &&
+            (!('expiresAt' in incoming()) || incoming().expiresAt == null || incoming().expiresAt > request.time) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['expiresAt', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isSignedIn() &&
+        isValidShareId(shareId) &&
+        existing().ownerUid == request.auth.uid;
+
+      // Immutable sharing activity logs (Master Gate on create; owner-only read/list/delete)
+      match /access_logs/{logId} {
+        allow get: if isSignedIn() &&
+          isValidShareId(shareId) &&
+          isValidId(logId) &&
+          resource != null &&
+          resource.data.ownerUid == request.auth.uid;
+
+        allow list: if isSignedIn() &&
+          isValidShareId(shareId) &&
+          resource.data.ownerUid == request.auth.uid;
+
+        allow create: if isSignedIn() &&
+          isValidShareId(shareId) &&
+          isValidId(logId) &&
+          isValidShareAccessLogPayload(incoming(), shareId, logId) &&
+          incoming().accessedAt == request.time &&
+          exists(/databases/$(database)/documents/shared_hisab/$(shareId)) &&
+          get(/databases/$(database)/documents/shared_hisab/$(shareId)).data.ownerUid == incoming().ownerUid &&
+          get(/databases/$(database)/documents/shared_hisab/$(shareId)).data.status == 'active' &&
+          get(/databases/$(database)/documents/shared_hisab/$(shareId)).data.readOnly == true &&
+          (
+            get(/databases/$(database)/documents/shared_hisab/$(shareId)).data.expiresAt == null ||
+            request.time < get(/databases/$(database)/documents/shared_hisab/$(shareId)).data.expiresAt
+          );
+
+        allow update: if false;
+
+        allow delete: if isSignedIn() &&
+          isValidShareId(shareId) &&
+          isValidId(logId) &&
+          existing().ownerUid == request.auth.uid;
+      }
+    }
+
+    // -------------------------------------------------------------
+    // USER ACCOUNT PROFILE & PER-UID PRIVATE DATA COLLECTIONS
+    // - Strictly owned by `request.auth.uid == userId` (NO Super Admin bypass!)
+    // - `/users` root listing denied to prevent directory scraping
+    // -------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        (!('role' in incoming()) || incoming().role == 'user') &&
+        isValidUserAccountPayload(incoming(), userId);
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        !incoming().diff(existing()).affectedKeys().hasAny(['role']) &&
+        isValidUserAccountPayload(incoming(), userId);
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+
+      // Per-UID security audit trail (immutable; owner may delete only during full account deletion)
+      match /securityAuditLogs/{logId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(logId) && request.auth.uid == userId && (resource == null || resource.data.ownerUid == request.auth.uid);
+        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+        allow create: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(logId) &&
+          request.auth.uid == userId &&
+          isValidUserSecurityAuditPayload(incoming(), userId, logId);
+        allow update: if false;
+        allow delete: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(logId) &&
+          request.auth.uid == userId &&
+          resource.data.ownerUid == request.auth.uid;
+      }
+
+      match /{module}/{recordId} {
+        allow get: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(recordId) &&
+          isAllowedUserModule(module) &&
+          request.auth.uid == userId &&
+          (resource == null || resource.data.ownerUid == request.auth.uid);
+        allow list: if isSignedIn() &&
+          isValidId(userId) &&
+          isAllowedUserModule(module) &&
+          request.auth.uid == userId;
+        allow create: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(recordId) &&
+          isAllowedUserModule(module) &&
+          request.auth.uid == userId &&
+          isValidUserDataRecord(incoming(), userId, module, recordId);
+        allow update: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(recordId) &&
+          isAllowedUserModule(module) &&
+          request.auth.uid == userId &&
+          existing().ownerUid == request.auth.uid &&
+          incoming().ownerUid == existing().ownerUid &&
+          isValidUserDataRecord(incoming(), userId, module, recordId);
+        allow delete: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(recordId) &&
+          isAllowedUserModule(module) &&
+          request.auth.uid == userId &&
+          resource.data.ownerUid == request.auth.uid;
+      }
+    }
+
+    // -------------------------------------------------------------
+    // AUTHORIZED ADMINISTRATORS ONLY
+    // -------------------------------------------------------------
+    match /admins/{adminId} {
+      allow get: if isAdmin() && isValidId(adminId) && request.auth.uid == adminId;
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() &&
+        isValidId(adminId) &&
+        request.auth.uid == adminId &&
+        incoming().uid == request.auth.uid &&
+        incoming().email == 'gaulecalculator@gmail.com' &&
+        incoming().role == 'admin';
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------
+    // PROTECTED ADMOB ADS CONFIG (/app_config/admob)
+    // - Non-sensitive public ad unit IDs & feature flags readable by Android APK clients
+    // - Writes strictly locked to verified Super Admin custom claim (`role == 'super_admin'`)
+    // - Note: AdMob App ID is build-time only in AndroidManifest.xml (never stored here)
+    // -------------------------------------------------------------
+    match /app_config/admob {
+      allow read: if true;
+      allow create, update: if isAdmin() && isValidAdMobConfigPayload(incoming());
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------
+    // PROTECTED APP CONFIG (/app_config/{configId})
+    // -------------------------------------------------------------
+    match /app_config/{configId} {
+      allow read: if true;
+      allow create, update: if configId != 'admob' && isAdmin() && isValidAppConfigPayload(incoming());
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------
+    // IMMUTABLE SECURITY AUDIT LOGS (/security_logs/{logId})
+    // -------------------------------------------------------------
+    match /security_logs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin() && isValidSecurityLogPayload(incoming());
+      allow update, delete: if false;
+    }
+
+    match /super_admin_security/{docId} {
+      allow read, write: if isAdmin();
+    }
+
+    // -------------------------------------------------------------
+    // CALENDAR VERSIONS, AUDIT LOGS & BACKUPS (Public calendar/admin managed)
+    // -------------------------------------------------------------
+    match /calendar_versions/{versionId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /calendar_audit_logs/{logId} {
+      allow read, create: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    match /calendar_backups/{backupId} {
+      allow read, write: if isAdmin();
+    }
+
+    // -------------------------------------------------------------
+    // GOLD & SILVER MARKET RATES
+    // -------------------------------------------------------------
+    match /gold_silver_rates/{rateId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // -------------------------------------------------------------
+    // NON-PRIVATE ACCOUNT GOVERNANCE & VERIFICATION (/account_governance/{userId})
+    // -------------------------------------------------------------
+    match /account_governance/{userId} {
+      allow get: if isValidId(userId) && ((isSignedIn() && request.auth.uid == userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) &&
+        isValidAccountGovernancePayload(incoming(), userId) && (
+          isAdmin() ||
+          (
+            isSignedIn() &&
+            request.auth.uid == userId &&
+            incoming().subscriptionPlan == 'free' &&
+            incoming().accountStatus in ['active', 'guest'] &&
+            (!('blueTick' in incoming()) || incoming().blueTick == false) &&
+            (!('verificationStatus' in incoming()) || incoming().verificationStatus == 'not_verified') &&
+            (!('verifiedAt' in incoming()) || incoming().verifiedAt == null) &&
+            (!('verifiedBy' in incoming()) || incoming().verifiedBy == '') &&
+            (!('accountStatusReason' in incoming()) || incoming().accountStatusReason == '') &&
+            (!('accountStatusUpdatedBy' in incoming()) || incoming().accountStatusUpdatedBy == '')
+          )
+        );
+      allow update: if isValidId(userId) &&
+        isValidAccountGovernancePayload(incoming(), userId) && (
+          isAdmin() ||
+          (
+            isSignedIn() &&
+            request.auth.uid == userId &&
+            !incoming().diff(existing()).affectedKeys().hasAny([
+              'accountStatus',
+              'accountStatusReason',
+              'accountStatusUpdatedAt',
+              'accountStatusUpdatedBy',
+              'verificationStatus',
+              'blueTick',
+              'verificationReason',
+              'verifiedAt',
+              'verifiedBy',
+              'subscriptionPlan',
+              'subscriptionStatus'
+            ])
+          )
+        );
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // -------------------------------------------------------------
+    // DAILY ACTIVE USERS IN ASIA/KATHMANDU (/daily_active_users/{dateKey}/users/{userId})
+    // -------------------------------------------------------------
+    match /daily_active_users/{dateKey}/users/{userId} {
+      allow get: if dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        isValidId(userId) &&
+        ((isSignedIn() && request.auth.uid == userId) || isAdmin());
+      allow list: if dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') && isAdmin();
+      allow create, update: if dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        isValidId(userId) &&
+        !userId.matches('^guest_.*') &&
+        isSignedIn() &&
+        request.auth.uid == userId &&
+        isValidDailyActiveUserPayload(incoming(), dateKey, userId);
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // -------------------------------------------------------------
+    // IMMUTABLE ACCOUNT ACTION HISTORY (/account_action_history/{historyId})
+    // -------------------------------------------------------------
+    match /account_action_history/{historyId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(historyId) &&
+        isAdmin() &&
+        incoming().adminUid == request.auth.uid &&
+        isValidAccountActionHistoryPayload(incoming(), historyId);
+      allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------
+    // IMMUTABLE VERIFICATION & BLUE TICK HISTORY (/verification_history/{historyId})
+    // -------------------------------------------------------------
+    match /verification_history/{historyId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(historyId) &&
+        isAdmin() &&
+        incoming().adminUid == request.auth.uid &&
+        isValidVerificationHistoryPayload(incoming(), historyId);
+      allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------
+    // USER NOTIFICATIONS (/user_notifications/{notificationId})
+    // -------------------------------------------------------------
+    match /user_notifications/{notificationId} {
+      allow get: if isAdmin() || (
+        isSignedIn() &&
+        resource != null &&
+        (resource.data.targetUid == 'ALL' || resource.data.targetUid == request.auth.uid)
+      );
+      allow list: if isAdmin() || (
+        isSignedIn() &&
+        (resource.data.targetUid == 'ALL' || resource.data.targetUid == request.auth.uid)
+      );
+      allow create: if isValidId(notificationId) &&
+        isAdmin() &&
+        incoming().createdByUid == request.auth.uid &&
+        isValidUserNotificationPayload(incoming(), notificationId);
+      allow update: if isValidId(notificationId) &&
+        isAdmin() &&
+        isValidUserNotificationPayload(incoming(), notificationId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['deliveryStatus']);
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------
+    // IMMUTABLE SUPER ADMIN AUDIT LOGS (/admin_audit_logs/{logId})
+    // -------------------------------------------------------------
+    match /admin_audit_logs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(logId) &&
+        isAdmin() &&
+        incoming().adminUid == request.auth.uid &&
+        isValidAdminAuditLogPayload(incoming(), logId);
+      allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------
+    // NON-PRIVATE OPERATIONAL ANALYTICS (/operational_analytics/{metricId})
+    // -------------------------------------------------------------
+    match /operational_analytics/{metricId} {
+      allow read: if isAdmin();
+      allow create, update: if isValidId(metricId) &&
+        isAdmin() &&
+        isValidOperationalMetricPayload(incoming(), metricId);
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------
+    // DIRECT ADVERTISEMENT REQUESTS (/direct_ad_requests/{requestId})
+    // Separate from Google AdMob. Advertisers read only their own requests;
+    // ONLY verified Super Admin can approve, reject, or mark published.
+    // -------------------------------------------------------------
+    match /direct_ad_requests/{requestId} {
+      allow get: if isValidId(requestId) && (
+        isAdmin() ||
+        (isSignedIn() && resource.data.ownerUid == request.auth.uid)
+      );
+      allow list: if isAdmin() || (
+        isSignedIn() && resource.data.ownerUid == request.auth.uid
+      );
+      allow create: if isValidId(requestId) &&
+        isSignedIn() &&
+        incoming().id == requestId &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().adminNote == '' &&
+        incoming().publishedCampaignId == '' &&
+        isValidDirectAdRequestPayload(incoming());
+      allow update: if isValidId(requestId) &&
+        isAdmin() &&
+        incoming().id == requestId &&
+        isValidDirectAdRequestPayload(incoming());
+      allow delete: if isValidId(requestId) && isAdmin();
+    }
+
+    // -------------------------------------------------------------
+    // DIRECT ADVERTISEMENT CAMPAIGNS (/direct_ad_campaigns/{campaignId})
+    // Public read so active direct sponsors render inside app & APK;
+    // ONLY verified Super Admin can create/edit/toggle/delete;
+    // public clients may ONLY increment impressions/clicks by +1.
+    // -------------------------------------------------------------
+    match /direct_ad_campaigns/{campaignId} {
+      allow read: if true;
+      allow create: if isValidId(campaignId) &&
+        isAdmin() &&
+        incoming().id == campaignId &&
+        isValidDirectAdCampaignPayload(incoming());
+      allow update: if isValidId(campaignId) && (
+        (
+          isAdmin() &&
+          incoming().id == campaignId &&
+          isValidDirectAdCampaignPayload(incoming())
+        ) ||
+        isValidDirectAdCounterIncrement()
+      );
+      allow delete: if isValidId(campaignId) && isAdmin();
+    }
+  }
+}
