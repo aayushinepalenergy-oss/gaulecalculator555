@@ -41,16 +41,144 @@
       "type": "object",
       "properties": {
         "id": { "type": "string" },
+        "recordId": { "type": "string" },
         "ownerUid": { "type": "string" },
         "module": { "type": "string" },
+        "moduleName": { "type": "string" },
         "action": { "type": "string", "enum": ["set", "delete"] },
         "deleted": { "type": "boolean" },
         "version": { "type": "number" },
+        "createdAt": { "type": "number" },
         "updatedAt": { "type": "number" },
         "syncedAt": { "type": ["number", "null"] },
+        "syncStatus": { "type": "string" },
+        "deletionStatus": { "type": "string" },
+        "operationId": { "type": "string" },
+        "deletionGeneration": { "type": "number" },
         "data": { "type": ["object", "null"] }
       },
       "required": ["id", "ownerUid", "module", "action", "deleted", "version", "updatedAt"]
+    },
+    "VersionHistorySnapshot": {
+      "title": "VersionHistorySnapshot",
+      "description": "User-isolated record revision snapshot with previous/updated diff values stored under users/{uid}/versionHistory/{versionId}",
+      "type": "object",
+      "properties": {
+        "versionId": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "moduleName": { "type": "string" },
+        "recordId": { "type": "string" },
+        "recordName": { "type": "string" },
+        "version": { "type": "number" },
+        "operationType": { "type": "string", "enum": ["CREATE", "UPDATE", "SOFT_DELETE", "RESTORE", "VERSION_RESTORE"] },
+        "operationId": { "type": "string" },
+        "deletionGeneration": { "type": "number" },
+        "createdAt": { "type": "number" },
+        "previousValues": { "type": ["object", "null"] },
+        "updatedValues": { "type": ["object", "null"] },
+        "restoredFromVersionId": { "type": ["string", "null"] },
+        "snapshot": { "type": ["object", "null"] }
+      },
+      "required": ["versionId", "ownerUid", "moduleName", "recordId", "version", "createdAt"]
+    },
+    "DeviceRegistration": {
+      "title": "DeviceRegistration",
+      "description": "User-isolated registered device metadata under users/{uid}/devices/{deviceId} (max 5 active phones)",
+      "type": "object",
+      "properties": {
+        "deviceId": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "platform": { "type": "string" },
+        "deviceLabel": { "type": "string" },
+        "deviceName": { "type": "string" },
+        "appVersion": { "type": "string" },
+        "registeredAt": { "type": "number" },
+        "lastActiveAt": { "type": "number" },
+        "lastSuccessfulSyncAt": { "type": ["number", "null"] },
+        "authorized": { "type": "boolean" },
+        "deviceStatus": { "type": "string", "enum": ["active", "revoked"] },
+        "revokedAt": { "type": ["number", "null"] },
+        "updatedAt": { "type": "number" },
+        "deletionGeneration": { "type": "number" }
+      },
+      "required": ["deviceId", "ownerUid", "platform", "authorized"]
+    },
+    "UserSyncMetadata": {
+      "title": "UserSyncMetadata",
+      "description": "User-isolated sync status & monotonic deletion generation metadata under users/{uid}/syncMetadata/{docId}",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string" },
+        "lastSyncedAt": { "type": "number" },
+        "lastServerSyncAt": { "type": "number" },
+        "deletionGeneration": { "type": "number" },
+        "pendingCount": { "type": "number" },
+        "failedCount": { "type": "number" },
+        "syncedCount": { "type": "number" },
+        "operationCount": { "type": "number" },
+        "lastDeviceId": { "type": "string" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["ownerUid", "deletionGeneration"]
+    },
+    "BackupValidationRecord": {
+      "title": "BackupValidationRecord",
+      "description": "Server-managed backup SHA-256 checksum and metadata verification under backupValidation/{uid}/records/{backupId}",
+      "type": "object",
+      "properties": {
+        "backupId": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "checksum": { "type": "string" },
+        "sizeBytes": { "type": "number" },
+        "recordCount": { "type": "number" },
+        "storagePath": { "type": "string" },
+        "triggerType": { "type": "string" },
+        "validated": { "type": "boolean" },
+        "validatedAt": { "type": "number" }
+      },
+      "required": ["backupId", "ownerUid", "checksum", "sizeBytes", "validated"]
+    },
+    "PermanentDeletionRegistryEntry": {
+      "title": "PermanentDeletionRegistryEntry",
+      "description": "Server-managed anti-resurrection permanent deletion tombstone under permanentDeletionRegistry/{uid}/records/{recordId}",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string" },
+        "moduleName": { "type": "string" },
+        "recordId": { "type": "string" },
+        "operationId": { "type": "string" },
+        "deletionGeneration": { "type": "number" },
+        "deletedAt": { "type": "number" },
+        "reason": { "type": "string" }
+      },
+      "required": ["ownerUid", "moduleName", "recordId", "deletionGeneration"]
+    },
+    "AccountDeletionRequestRecord": {
+      "title": "AccountDeletionRequestRecord",
+      "description": "Server-managed app-data-only deletion lifecycle record under accountDeletionRequests/{uid}",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string" },
+        "uid": { "type": "string" },
+        "state": { "type": "string" },
+        "deletionGeneration": { "type": "number" },
+        "requestedAt": { "type": "number" },
+        "completedAt": { "type": ["number", "null"] }
+      },
+      "required": ["requestId", "uid", "state", "deletionGeneration"]
+    },
+    "WriteLockRecord": {
+      "title": "WriteLockRecord",
+      "description": "Server-managed sync write lock preventing stale device writes during account deletion",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "locked": { "type": "boolean" },
+        "reason": { "type": "string" },
+        "requestId": { "type": "string" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["uid", "locked"]
     },
     "AdminUser": {
       "title": "AdminUser",
@@ -719,6 +847,58 @@
     "/users/{userId}/recycle_bin/{recordId}": {
       "schema": "RecycleBinRecord",
       "description": "User-isolated Recycle Bin records with 30-day server-trusted automatic permanent deletion"
+    },
+    "/users/{userId}/recycleBin/{recordId}": {
+      "schema": "RecycleBinRecord",
+      "description": "Canonical MDM Recycle Bin records with 30-day retention and deletion generation"
+    },
+    "/users/{userId}/invoices/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated Invoice Maker records"
+    },
+    "/users/{userId}/incomeExpense/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated Income & Expense records"
+    },
+    "/users/{userId}/goldSilver/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated Gold & Silver calculation records"
+    },
+    "/users/{userId}/versionHistory/{versionId}": {
+      "schema": "VersionHistorySnapshot",
+      "description": "User-isolated immutable revision snapshots per record"
+    },
+    "/users/{userId}/devices/{deviceId}": {
+      "schema": "DeviceRegistration",
+      "description": "User-isolated registered devices"
+    },
+    "/users/{userId}/syncMetadata/{docId}": {
+      "schema": "UserSyncMetadata",
+      "description": "User-isolated sync status & monotonic deletion generation metadata"
+    },
+    "/users/{userId}/auditLogs/{recordId}": {
+      "schema": "UserDataRecord",
+      "description": "User-isolated MDM audit logs"
+    },
+    "/permanentDeletionRegistry/{userId}/records/{recordId}": {
+      "schema": "PermanentDeletionRegistryEntry",
+      "description": "Private server-managed permanent deletion tombstones preventing offline resurrection"
+    },
+    "/accountDeletionRequests/{userId}": {
+      "schema": "AccountDeletionRequestRecord",
+      "description": "Private server-managed app-data deletion request tracking (Auth account preserved)"
+    },
+    "/writeLocks/{userId}": {
+      "schema": "WriteLockRecord",
+      "description": "Private server-managed write lock active during full account data deletion"
+    },
+    "/deviceAuthorizations/{userId}/devices/{deviceId}": {
+      "schema": "DeviceRegistration",
+      "description": "Private server-managed device authorization registry"
+    },
+    "/backupValidation/{userId}/records/{backupId}": {
+      "schema": "BackupValidationRecord",
+      "description": "Private server-managed backup integrity & tombstone validation records"
     },
     "/shared_hisab/{shareId}": {
       "schema": "SharedHisabRecord",

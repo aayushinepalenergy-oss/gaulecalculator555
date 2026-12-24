@@ -105,15 +105,15 @@ class PasalFirestoreSyncEngine {
     return true;
   }
 
-  private isTestSyncActive(): boolean {
-    return Boolean(
-      (globalThis as any).__GHAULE_TEST_FIRESTORE_TRANSPORT__ ||
-        (globalThis as any).__GHAULE_TEST_AUTH_UID__
-    );
+  private isLiveSyncEnabled(): boolean {
+    const uid = this.getCurrentUid();
+    if (!uid || uid.startsWith('guest_')) return false;
+    if ((globalThis as any).__GHAULE_OFFLINE_TEST__) return false;
+    return true;
   }
 
   public async syncShopToCloud(shop: ShopProfile): Promise<boolean> {
-    if (!this.isTestSyncActive()) return false;
+    if (!this.isLiveSyncEnabled()) return false;
     const uid = this.getCurrentUid();
     if (!uid || (globalThis as any).__GHAULE_OFFLINE_TEST__) {
       return false;
@@ -133,7 +133,7 @@ class PasalFirestoreSyncEngine {
   }
 
   public async syncCustomerToCloud(customer: CustomerRecord): Promise<boolean> {
-    if (!this.isTestSyncActive()) return false;
+    if (!this.isLiveSyncEnabled()) return false;
     const uid = this.getCurrentUid();
     if (!uid || (globalThis as any).__GHAULE_OFFLINE_TEST__) {
       return false;
@@ -153,7 +153,7 @@ class PasalFirestoreSyncEngine {
   }
 
   public async syncOrderToCloud(order: CustomerOrder): Promise<boolean> {
-    if (!this.isTestSyncActive()) return false;
+    if (!this.isLiveSyncEnabled()) return false;
     const uid = this.getCurrentUid();
     if (!uid || (globalThis as any).__GHAULE_OFFLINE_TEST__) {
       return false;
@@ -173,7 +173,7 @@ class PasalFirestoreSyncEngine {
   }
 
   public async syncPaymentToCloud(payment: CustomerPaymentRecord): Promise<boolean> {
-    if (!this.isTestSyncActive()) return false;
+    if (!this.isLiveSyncEnabled()) return false;
     const uid = this.getCurrentUid();
     if (!uid || (globalThis as any).__GHAULE_OFFLINE_TEST__) {
       return false;
@@ -197,7 +197,7 @@ class PasalFirestoreSyncEngine {
    */
   public startLiveShopSync(_shopId: string, onUpdate?: () => void) {
     this.stopLiveShopSync();
-    if (!this.isTestSyncActive()) {
+    if (!this.isLiveSyncEnabled()) {
       return;
     }
     const uid = this.getCurrentUid();

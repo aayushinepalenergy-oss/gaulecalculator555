@@ -20,6 +20,8 @@ import {
   X,
   FolderOpen,
   Layers,
+  Eye,
+  Calendar,
 } from 'lucide-react';
 import { Language, RecycleBinItem, UserProfile } from '../types';
 import {
@@ -82,8 +84,11 @@ export const RecycleBinView: React.FC<RecycleBinViewProps> = ({
   );
   const [searchQuery, setSearchQuery] = useState('');
   const [moduleFilter, setModuleFilter] = useState<string>('all');
+  const [dateFilter, setDateFilter] = useState<'all' | 'today' | 'last7days' | 'last30days' | 'expiring_soon'>('all');
+  const [exactDate, setExactDate] = useState<string>('');
   const [busyRecordId, setBusyRecordId] = useState<string | null>(null);
   const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<RecycleBinItem | null>(null);
+  const [detailTarget, setDetailTarget] = useState<RecycleBinItem | null>(null);
   const [confirmEmptyOpen, setConfirmEmptyOpen] = useState(false);
   const [conflictState, setConflictState] = useState<ConflictDialogState | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -127,8 +132,31 @@ export const RecycleBinView: React.FC<RecycleBinViewProps> = ({
 
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const dayMs = 24 * 60 * 60 * 1000;
+    const startOfToday = new Date(nowMs);
+    startOfToday.setHours(0, 0, 0, 0);
+    const todayMs = startOfToday.getTime();
+
     return items.filter((item) => {
       if (moduleFilter !== 'all' && item.originalModule !== moduleFilter) return false;
+
+      const deletedMs = Number(item.deletedAt || 0);
+      if (dateFilter === 'today' && deletedMs < todayMs) return false;
+      if (dateFilter === 'last7days' && deletedMs < nowMs - 7 * dayMs) return false;
+      if (dateFilter === 'last30days' && deletedMs < nowMs - 30 * dayMs) return false;
+      if (dateFilter === 'expiring_soon') {
+        const ret = getRemainingRetentionInfo(item, nowMs);
+        if (ret.isExpired || ret.remainingDays > 5) return false;
+      }
+
+      if (exactDate) {
+        const d = new Date(deletedMs);
+        const yyyy = d.getFullYear();
+        const mm = String(d.getMonth() + 1).padStart(2, '0');
+        const dd = String(d.getDate()).padStart(2, '0');
+        if (`${yyyy}-${mm}-${dd}` !== exactDate) return false;
+      }
+
       if (!q) return true;
       return (
         item.recordName.toLowerCase().includes(q) ||
@@ -137,7 +165,7 @@ export const RecycleBinView: React.FC<RecycleBinViewProps> = ({
         item.originalDocumentId.toLowerCase().includes(q)
       );
     });
-  }, [items, searchQuery, moduleFilter]);
+  }, [items, searchQuery, moduleFilter, dateFilter, exactDate, nowMs]);
 
   const handleRestore = async (
     item: RecycleBinItem,
@@ -338,49 +366,147 @@ export const RecycleBinView: React.FC<RecycleBinViewProps> = ({
         </div>
       </section>
 
-      {/* Search & Module Filter */}
+      {/* Search, Module & Date Filter */}
       {items.length > 0 && (
-        <div className="grid grid-cols-1 sm:grid-cols-5 gap-2.5">
-          <div className="sm:col-span-3 relative">
-            <Search className="w-4 h-4 text-[#68758A] dark:text-[#94A3B8] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              aria-label="Search deleted records"
-              placeholder={pick5(language, {
-                en: 'Search deleted records...',
-                hi: 'हटाए गए रिकॉर्ड खोजें...',
-                bho: 'डिलीट रिकॉर्ड खोजीं...',
-                mai: 'हटाओल रिकॉर्ड खोजू...',
-                ne: 'मेटाइएका रेकर्ड खोज्नुहोस्...',
-              })}
-              className="w-full min-h-[42px] pl-9 pr-3 py-2 rounded-xl neu-inset text-xs font-semibold text-[#18243A] dark:text-[#EFF4FB] placeholder:text-[#68758A] bg-transparent focus:outline-none"
-            />
+        <div className="space-y-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-6 gap-2.5">
+            <div className="sm:col-span-3 relative">
+              <Search className="w-4 h-4 text-[#68758A] dark:text-[#94A3B8] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                aria-label="Search deleted records"
+                placeholder={pick5(language, {
+                  en: 'Search deleted records...',
+                  hi: 'हटाए गए रिकॉर्ड खोजें...',
+                  bho: 'डिलीट रिकॉर्ड खोजीं...',
+                  mai: 'हटाओल रिकॉर्ड खोजू...',
+                  ne: 'मेटाइएका रेकर्ड खोज्नुहोस्...',
+                })}
+                className="w-full min-h-[42px] pl-9 pr-3 py-2 rounded-xl neu-inset text-xs font-semibold text-[#18243A] dark:text-[#EFF4FB] placeholder:text-[#68758A] bg-transparent focus:outline-none"
+              />
+            </div>
+
+            <div className="sm:col-span-3 grid grid-cols-2 gap-2">
+              <select
+                value={moduleFilter}
+                onChange={(e) => setModuleFilter(e.target.value)}
+                aria-label="Filter deleted records by module"
+                className="w-full min-h-[42px] px-2.5 py-2 rounded-xl neu-inset text-xs font-bold text-[#18243A] dark:text-[#EFF4FB] bg-[#EAF0F8] dark:bg-[#151E2E] focus:outline-none cursor-pointer"
+              >
+                <option value="all">
+                  {pick5(language, {
+                    en: 'All Modules',
+                    hi: 'सभी मॉड्यूल',
+                    bho: 'सभे मॉड्यूल',
+                    mai: 'सभ मॉड्यूल',
+                    ne: 'सबै मोड्युलहरू',
+                  })}
+                </option>
+                {moduleOptions.map((mod) => (
+                  <option key={mod} value={mod}>
+                    {mod}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={dateFilter}
+                onChange={(e) => setDateFilter(e.target.value as any)}
+                aria-label="Filter deleted records by date"
+                data-testid="recycle-bin-date-filter"
+                className="w-full min-h-[42px] px-2.5 py-2 rounded-xl neu-inset text-xs font-bold text-[#18243A] dark:text-[#EFF4FB] bg-[#EAF0F8] dark:bg-[#151E2E] focus:outline-none cursor-pointer"
+              >
+                <option value="all">
+                  {pick5(language, {
+                    en: 'All Dates',
+                    hi: 'सभी तिथियाँ',
+                    bho: 'सभे तारीख',
+                    mai: 'सभ तिथि',
+                    ne: 'सबै मिति',
+                  })}
+                </option>
+                <option value="today">
+                  {pick5(language, {
+                    en: 'Deleted Today',
+                    hi: 'आज हटाए गए',
+                    bho: 'आज डिलीट भइल',
+                    mai: 'आइ हटाओल गेल',
+                    ne: 'आज मेटाइएका',
+                  })}
+                </option>
+                <option value="last7days">
+                  {pick5(language, {
+                    en: 'Last 7 Days',
+                    hi: 'पिछले ७ दिन',
+                    bho: 'पिछला ७ दिन',
+                    mai: 'पिछला ७ दिन',
+                    ne: 'पछिल्लो ७ दिन',
+                  })}
+                </option>
+                <option value="last30days">
+                  {pick5(language, {
+                    en: 'Last 30 Days',
+                    hi: 'पिछले ३० दिन',
+                    bho: 'पिछला ३० दिन',
+                    mai: 'पिछला ३० दिन',
+                    ne: 'पछिल्लो ३० दिन',
+                  })}
+                </option>
+                <option value="expiring_soon">
+                  {pick5(language, {
+                    en: 'Expiring Soon (≤5d)',
+                    hi: 'जल्द समाप्त (≤५ दिन)',
+                    bho: 'जल्दी खत्म (≤५ दिन)',
+                    mai: 'जल्द समाप्त (≤५ दिन)',
+                    ne: 'चाँडै सकिने (≤५ दिन)',
+                  })}
+                </option>
+              </select>
+            </div>
           </div>
 
-          <div className="sm:col-span-2">
-            <select
-              value={moduleFilter}
-              onChange={(e) => setModuleFilter(e.target.value)}
-              aria-label="Filter deleted records by module"
-              className="w-full min-h-[42px] px-3 py-2 rounded-xl neu-inset text-xs font-bold text-[#18243A] dark:text-[#EFF4FB] bg-[#EAF0F8] dark:bg-[#151E2E] focus:outline-none cursor-pointer"
-            >
-              <option value="all">
+          <div className="flex items-center justify-between gap-2">
+            <label className="flex items-center gap-2 text-[11px] font-bold text-[#68758A] dark:text-[#94A3B8]">
+              <Calendar className="w-3.5 h-3.5 shrink-0" />
+              <span>
                 {pick5(language, {
-                  en: 'All Modules',
-                  hi: 'सभी मॉड्यूल',
-                  bho: 'सभे मॉड्यूल',
-                  mai: 'सभ मॉड्यूल',
-                  ne: 'सबै मोड्युलहरू',
+                  en: 'Specific date:',
+                  hi: 'विशेष तारीख:',
+                  bho: 'खास तारीख:',
+                  mai: 'विशेष तिथि:',
+                  ne: 'निश्चित मिति:',
                 })}
-              </option>
-              {moduleOptions.map((mod) => (
-                <option key={mod} value={mod}>
-                  {mod}
-                </option>
-              ))}
-            </select>
+              </span>
+              <input
+                type="date"
+                value={exactDate}
+                onChange={(e) => setExactDate(e.target.value)}
+                aria-label="Filter deleted records by exact date"
+                className="px-2.5 py-1 rounded-lg neu-inset text-[11px] font-bold text-[#18243A] dark:text-[#EFF4FB] bg-transparent focus:outline-none"
+              />
+            </label>
+            {(exactDate || dateFilter !== 'all' || moduleFilter !== 'all' || searchQuery) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setModuleFilter('all');
+                  setDateFilter('all');
+                  setExactDate('');
+                }}
+                className="text-[11px] font-bold text-[#2455C5] dark:text-[#7BA5FF] cursor-pointer px-2 py-1 rounded-lg neu-btn"
+              >
+                {pick5(language, {
+                  en: 'Reset Filters',
+                  hi: 'फ़िल्टर साफ़ करें',
+                  bho: 'फ़िल्टर साफ करीं',
+                  mai: 'फ़िल्टर साफ करू',
+                  ne: 'फिल्टर रिसेट',
+                })}
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -431,6 +557,8 @@ export const RecycleBinView: React.FC<RecycleBinViewProps> = ({
             onClick={() => {
               setSearchQuery('');
               setModuleFilter('all');
+              setDateFilter('all');
+              setExactDate('');
             }}
             className="min-h-[36px] px-3.5 py-1.5 rounded-xl neu-btn text-xs font-bold text-[#2455C5] dark:text-[#7BA5FF] cursor-pointer"
           >
@@ -555,22 +683,43 @@ export const RecycleBinView: React.FC<RecycleBinViewProps> = ({
                 </div>
 
                 {/* Action Buttons */}
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playTapSound();
+                      setDetailTarget(item);
+                    }}
+                    aria-label={`View details ${item.recordName}`}
+                    className="min-h-[40px] px-2.5 py-2 rounded-xl neu-btn text-[#18243A] dark:text-[#EFF4FB] text-xs font-extrabold flex items-center justify-center gap-1 cursor-pointer transition-transform active:scale-[0.98]"
+                  >
+                    <Eye className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      {pick5(language, {
+                        en: 'Details',
+                        hi: 'विवरण',
+                        bho: 'विवरण',
+                        mai: 'विवरण',
+                        ne: 'विवरण',
+                      })}
+                    </span>
+                  </button>
+
                   <button
                     type="button"
                     disabled={isBusy || retention.isExpired}
                     onClick={() => void handleRestore(item, 'check')}
                     aria-label={`Restore ${item.recordName}`}
-                    className="min-h-[40px] px-3 py-2 rounded-xl neu-blue-panel text-white text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45 transition-transform active:scale-[0.98]"
+                    className="min-h-[40px] px-2.5 py-2 rounded-xl neu-blue-panel text-white text-xs font-extrabold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-45 transition-transform active:scale-[0.98]"
                   >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span>
+                    <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
                       {pick5(language, {
                         en: 'Restore',
-                        hi: 'पुनर्स्थापित करें',
+                        hi: 'वापस लाएँ',
                         bho: 'वापस लाईं',
                         mai: 'वापस आनू',
-                        ne: 'पुनर्स्थापित गर्नुहोस्',
+                        ne: 'पुनर्स्थापना',
                       })}
                     </span>
                   </button>
@@ -583,16 +732,16 @@ export const RecycleBinView: React.FC<RecycleBinViewProps> = ({
                       setConfirmDeleteTarget(item);
                     }}
                     aria-label={`Delete forever ${item.recordName}`}
-                    className="min-h-[40px] px-3 py-2 rounded-xl neu-btn text-rose-600 dark:text-rose-400 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45 transition-transform active:scale-[0.98]"
+                    className="min-h-[40px] px-2.5 py-2 rounded-xl neu-btn text-rose-600 dark:text-rose-400 text-xs font-extrabold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-45 transition-transform active:scale-[0.98]"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>
+                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
                       {pick5(language, {
-                        en: 'Delete Forever',
+                        en: 'Delete',
                         hi: 'हमेशा हटाएँ',
                         bho: 'हमेशा हटाईं',
                         mai: 'हमेशा हटाबू',
-                        ne: 'स्थायी मेटाउनुहोस्',
+                        ne: 'स्थायी मेट्नुहोस्',
                       })}
                     </span>
                   </button>
@@ -859,6 +1008,159 @@ export const RecycleBinView: React.FC<RecycleBinViewProps> = ({
                   bho: 'रद्द करीं',
                   mai: 'रद्द करू',
                   ne: 'रद्द गर्नुहोस्',
+                })}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Original Record Details Dialog */}
+      {detailTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="recycle-detail-title"
+          className="fixed inset-0 z-50 bg-[#18243A]/60 flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md neu-card rounded-3xl p-5 space-y-4 bg-[#EAF0F8] dark:bg-[#151E2E] max-h-[85vh] flex flex-col">
+            <div className="flex items-start justify-between gap-2 shrink-0">
+              <div>
+                <h3
+                  id="recycle-detail-title"
+                  className="text-sm font-extrabold text-[#18243A] dark:text-[#EFF4FB]"
+                >
+                  {detailTarget.recordName}
+                </h3>
+                <p className="text-[11px] font-semibold text-[#68758A] dark:text-[#94A3B8]">
+                  {detailTarget.recordType} • {detailTarget.originalModule}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailTarget(null)}
+                aria-label="Close record details"
+                className="w-8 h-8 rounded-xl neu-btn flex items-center justify-center text-[#68758A] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-2xl neu-inset-sm space-y-2 overflow-y-auto text-xs">
+              <div className="flex justify-between gap-3 py-1 border-b border-black/5 dark:border-white/5">
+                <span className="font-bold text-[#68758A] dark:text-[#94A3B8]">
+                  {pick5(language, {
+                    en: 'Deleted on',
+                    hi: 'हटाया गया',
+                    bho: 'डिलीट तारीख',
+                    mai: 'हटाओल तिथि',
+                    ne: 'मेटाइएको मिति',
+                  })}
+                </span>
+                <span className="font-bold text-[#18243A] dark:text-[#EFF4FB] text-right">
+                  {formatDeletedDate(detailTarget.deletedAt, language)}
+                </span>
+              </div>
+              <div className="flex justify-between gap-3 py-1 border-b border-black/5 dark:border-white/5">
+                <span className="font-bold text-[#68758A] dark:text-[#94A3B8]">
+                  {pick5(language, {
+                    en: 'Remaining time',
+                    hi: 'बाकी समय',
+                    bho: 'बाचल समय',
+                    mai: 'बाचल समय',
+                    ne: 'बाँकी समय',
+                  })}
+                </span>
+                <span className="font-bold text-[#18243A] dark:text-[#EFF4FB] text-right">
+                  {getRemainingRetentionInfo(detailTarget, nowMs).remainingDays}d
+                </span>
+              </div>
+              {Object.entries((detailTarget.originalData && typeof detailTarget.originalData === 'object') ? detailTarget.originalData : {})
+                .filter(([k, v]) => {
+                  if (v === null || v === undefined || v === '') return false;
+                  if (
+                    k.startsWith('_') ||
+                    k === 'id' ||
+                    k === 'recordId' ||
+                    k === 'ownerUid' ||
+                    k === 'operationId' ||
+                    k === 'deletionGeneration' ||
+                    k === 'deleted' ||
+                    k === 'syncStatus' ||
+                    k === 'deletionStatus' ||
+                    k === 'moduleName'
+                  ) {
+                    return false;
+                  }
+                  return true;
+                })
+                .slice(0, 18)
+                .map(([key, val]) => {
+                  const isEpochMs =
+                    typeof val === 'number' &&
+                    Number.isFinite(val) &&
+                    val >= 1_000_000_000_000 &&
+                    (key.toLowerCase().includes('at') || key.toLowerCase().includes('date') || key.toLowerCase().includes('time'));
+                  const displayVal = isEpochMs
+                    ? formatDeletedDate(val, language)
+                    : typeof val === 'object'
+                    ? JSON.stringify(val).slice(0, 160)
+                    : String(val);
+                  return (
+                    <div key={key} className="flex justify-between gap-3 py-1 border-b border-black/5 dark:border-white/5 last:border-0">
+                      <span className="font-bold text-[#68758A] dark:text-[#94A3B8] capitalize break-words">
+                        {key.replace(/([A-Z])/g, ' $1').replace(/_/g, ' ')}
+                      </span>
+                      <span className="font-semibold text-[#18243A] dark:text-[#EFF4FB] text-right break-words max-w-[60%]">
+                        {displayVal}
+                      </span>
+                    </div>
+                  );
+                })}
+              {(detailTarget.cascadeChildren?.length || 0) > 0 && (
+                <div className="pt-2">
+                  <p className="font-extrabold text-[#2455C5] dark:text-[#7BA5FF]">
+                    {pick5(language, {
+                      en: `Linked sub-records: ${detailTarget.cascadeChildren?.length}`,
+                      hi: `जुड़े उप-रिकॉर्ड: ${detailTarget.cascadeChildren?.length}`,
+                      bho: `जुड़ल उप-रिकॉर्ड: ${detailTarget.cascadeChildren?.length}`,
+                      mai: `जुड़ल उप-रिकॉर्ड: ${detailTarget.cascadeChildren?.length}`,
+                      ne: `सम्बन्धित उप-रेकर्डहरू: ${detailTarget.cascadeChildren?.length}`,
+                    })}
+                  </p>
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = detailTarget;
+                  setDetailTarget(null);
+                  void handleRestore(target, 'check');
+                }}
+                disabled={busyRecordId !== null || getRemainingRetentionInfo(detailTarget, nowMs).isExpired}
+                className="min-h-[42px] rounded-xl neu-blue-panel text-white text-xs font-extrabold cursor-pointer disabled:opacity-45"
+              >
+                {pick5(language, {
+                  en: 'Restore',
+                  hi: 'पुनर्स्थापित करें',
+                  bho: 'वापस लाईं',
+                  mai: 'वापस आनू',
+                  ne: 'पुनर्स्थापित गर्नुहोस्',
+                })}
+              </button>
+              <button
+                type="button"
+                onClick={() => setDetailTarget(null)}
+                className="min-h-[42px] rounded-xl neu-btn text-xs font-bold text-[#18243A] dark:text-[#EFF4FB] cursor-pointer"
+              >
+                {pick5(language, {
+                  en: 'Close',
+                  hi: 'बंद करें',
+                  bho: 'बंद करीं',
+                  mai: 'बंद करू',
+                  ne: 'बन्द गर्नुहोस्',
                 })}
               </button>
             </div>

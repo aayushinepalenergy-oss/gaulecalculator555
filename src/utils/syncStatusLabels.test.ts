@@ -36,7 +36,7 @@ test('Never falsely claims synced when 0 records have synced', () => {
   assert.equal(hi.isSyncedConfirmed, false);
   assert.equal(hi.statusMessage, 'सुरक्षित रूप से सेव हो गया');
   assert.equal(en.isSyncedConfirmed, false);
-  assert.equal(en.statusMessage, 'Saved safely');
+  assert.equal(en.statusMessage, 'Saved on Phone');
 });
 
 test('Confirmed synced state uses exact Hindi synced message', () => {

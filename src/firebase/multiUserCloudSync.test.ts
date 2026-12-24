@@ -129,6 +129,7 @@ interface AuthContext {
 
 const ALLOWED_USER_MODULES = new Set([
   'profile',
+  'invoices',
   'notes',
   'history',
   'calculations',
@@ -142,12 +143,14 @@ const ALLOWED_USER_MODULES = new Set([
   'byaj',
   'byajLedger',
   'gold_silver',
+  'goldSilver',
   'shop',
   'hamroPasal',
   'bank',
   'milkManagement',
   'bankInvestment',
   'income_expense',
+  'incomeExpense',
   'tractor',
   'settings',
   'branding',
@@ -159,6 +162,12 @@ const ALLOWED_USER_MODULES = new Set([
   'photos',
   'backups',
   'recycle_bin',
+  'recycleBin',
+  'versionHistory',
+  'devices',
+  'syncMetadata',
+  'auditLogs',
+  'notifications',
 ]);
 
 class CentralFirebaseSimulator {

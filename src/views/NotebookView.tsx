@@ -62,8 +62,17 @@ import {
   deleteByajLedgerEntry,
   addByajPayment,
   toggleByajSettled,
+  toggleByajAutoAdd,
+  updateByajAutoAddTime,
+  runScheduledByajAutoAdd,
   deleteByajPayment,
 } from '../utils/storage';
+import {
+  DEFAULT_BYAJ_AUTO_TIME,
+  calculateByajEntryMetrics,
+  formatByajAutoTimeDisplay,
+  normalizeByajAutoTime,
+} from '../utils/byajAutoEngine';
 import { playSuccessSound, playTapSound } from '../utils/audio';
 import { formatCurrency, getTodayBS, formatBSDate, formatDateToBS, formatDateToBSNumeric } from '../utils/nepaliCalendar';
 import { translateUserData, localizeNumberString } from '../utils/universalTranslator';
@@ -104,6 +113,13 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
     language === 'en' ? en : language === 'hi' ? hi : language === 'bho' ? bho : language === 'mai' ? mai : ne;
   const fmtCur = (amt: number) => formatCurrency(amt, currency, language);
   const fmtNum = (val: string | number) => localizeNumberString(val, language);
+  const fmtDailyCur = (amt: number) => {
+    const rounded = Math.round((Number(amt) || 0) * 100) / 100;
+    const isWhole = Math.abs(rounded - Math.round(rounded)) < 0.005;
+    const numStr = isWhole ? Math.round(rounded).toLocaleString('en-IN') : rounded.toFixed(2);
+    const sym = currency === 'NPR' ? 'रु' : '₹';
+    return `${sym} ${fmtNum(numStr)}`;
+  };
 
   // Active Notebook Tab (Default: initialTab or pasal)
   const [activeTab, setActiveTab] = useState<NotebookTab>(initialTab);
@@ -342,7 +358,10 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
   const [principalAmount, setPrincipalAmount] = useState('50000');
   const [monthlyRatePercent, setMonthlyRatePercent] = useState('2');
   const [startDate, setStartDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [byajAutoAddDaily, setByajAutoAddDaily] = useState<boolean>(true);
+  const [byajAutoAddTime, setByajAutoAddTime] = useState<string>(DEFAULT_BYAJ_AUTO_TIME);
   const [byajNote, setByajNote] = useState('');
+  const [byajLiveNowMs, setByajLiveNowMs] = useState<number>(() => Date.now());
 
   // Payment Form States
   const [paymentDirection, setPaymentDirection] = useState<'received' | 'made'>('received');
@@ -373,7 +392,35 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
 
   const refreshByaj = () => {
     setByajEntries(getStoredByajLedger());
+    setByajLiveNowMs(Date.now());
   };
+
+  useEffect(() => {
+    const syncAccrual = () => {
+      const res = runScheduledByajAutoAdd();
+      setByajLiveNowMs(Date.now());
+      if (res.updatedCount > 0) {
+        setByajEntries(getStoredByajLedger());
+      }
+    };
+    syncAccrual();
+
+    const handleVisOrNet = () => {
+      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+        syncAccrual();
+      }
+    };
+    const timer = window.setInterval(syncAccrual, 30_000);
+    window.addEventListener('online', handleVisOrNet);
+    window.addEventListener('offline', handleVisOrNet);
+    document.addEventListener('visibilitychange', handleVisOrNet);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('online', handleVisOrNet);
+      window.removeEventListener('offline', handleVisOrNet);
+      document.removeEventListener('visibilitychange', handleVisOrNet);
+    };
+  }, [activeTab]);
 
   const handleSaveByajLoan = () => {
     if (!borrowerName.trim()) {
@@ -410,6 +457,8 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
       principal: p,
       monthlyRate: r,
       startDate,
+      autoAddDaily: byajAutoAddDaily,
+      autoAddTime: normalizeByajAutoTime(byajAutoAddTime),
       note: byajNote.trim(),
       payments: [],
       isSettled: false,
@@ -421,6 +470,8 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
     setBorrowerPhone('');
     setPrincipalAmount('50000');
     setMonthlyRatePercent('2');
+    setByajAutoAddDaily(true);
+    setByajAutoAddTime(DEFAULT_BYAJ_AUTO_TIME);
     setByajNote('');
     showToast(
       pick5(
@@ -673,43 +724,49 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
     setSelectedPaymentReceipt({ entry, payment });
   };
 
-  // Calculate Byaj Metrics
+  const handleToggleByajAuto = (id: string, nextEnabled: boolean) => {
+    playTapSound();
+    toggleByajAutoAdd(id, nextEnabled);
+    refreshByaj();
+    showToast(
+      nextEnabled
+        ? pick5(
+            'Auto daily interest enabled',
+            'रोज़ाना ऑटो ब्याज चालू हो गया',
+            'रोज़ाना ऑटो ब्याज चालू भइल',
+            'दैनिक ऑटो ब्याज चालू भेल',
+            'दैनिक स्वचालित ब्याज चालु भयो'
+          )
+        : pick5(
+            'Auto daily interest paused',
+            'रोज़ाना ऑटो ब्याज बंद किया गया',
+            'रोज़ाना ऑटो ब्याज बंद भइल',
+            'दैनिक ऑटो ब्याज बन्द भेल',
+            'दैनिक स्वचालित ब्याज बन्द गरियो'
+          )
+    );
+  };
+
+  const handleChangeByajAutoTime = (id: string, timeHHMM: string) => {
+    playTapSound();
+    const updated = updateByajAutoAddTime(id, timeHHMM);
+    refreshByaj();
+    if (updated) {
+      showToast(
+        pick5(
+          `Auto time set to ${formatByajAutoTimeDisplay(updated.autoAddTime, language)}`,
+          `ऑटो समय ${formatByajAutoTimeDisplay(updated.autoAddTime, language)} सेट हुआ`,
+          `ऑटो समय ${formatByajAutoTimeDisplay(updated.autoAddTime, language)} सेट भइल`,
+          `ऑटो समय ${formatByajAutoTimeDisplay(updated.autoAddTime, language)} सेट भेल`,
+          `स्वचालित समय ${formatByajAutoTimeDisplay(updated.autoAddTime, language)} सेट गरियो`
+        )
+      );
+    }
+  };
+
+  // Calculate Byaj Metrics (uses local calendar day + 12:01 AM cutoff & 1-day rate)
   const calculateByajMetrics = (entry: ByajLedgerEntry) => {
-    const start = new Date(entry.startDate);
-    const now = new Date();
-    const diffTime = Math.max(0, now.getTime() - start.getTime());
-    const totalDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
-    const months = Math.floor(totalDays / 30);
-    const remDays = totalDays % 30;
-
-    const monthlyInterest = (entry.principal * entry.monthlyRate) / 100;
-    const dailyInterest = monthlyInterest / 30;
-    const totalAccruedInterest = Math.round(monthlyInterest * months + dailyInterest * remDays);
-
-    const totalPaidInterest = (entry.payments || [])
-      .filter((p) => p.type === 'interest')
-      .reduce((sum, p) => sum + p.amount, 0);
-
-    const totalPaidPrincipal = (entry.payments || [])
-      .filter((p) => p.type === 'principal')
-      .reduce((sum, p) => sum + p.amount, 0);
-
-    const remainingPrincipal = Math.max(0, entry.principal - totalPaidPrincipal);
-    const remainingInterest = Math.max(0, totalAccruedInterest - totalPaidInterest);
-    const totalPayable = remainingPrincipal + remainingInterest;
-
-    return {
-      totalDays,
-      months,
-      remDays,
-      monthlyInterest,
-      totalAccruedInterest,
-      totalPaidInterest,
-      totalPaidPrincipal,
-      remainingPrincipal,
-      remainingInterest,
-      totalPayable,
-    };
+    return calculateByajEntryMetrics(entry, new Date(byajLiveNowMs));
   };
 
   const handleShareByajWhatsApp = (entry: ByajLedgerEntry) => {
@@ -1284,6 +1341,30 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                               </span>
                             </div>
 
+                            {!entry.isSettled && (
+                              <div
+                                data-testid={`byaj-auto-status-${entry.id}`}
+                                className={`flex items-center gap-1 text-[10px] font-semibold mt-0.5 ${
+                                  m.isAutoEnabled
+                                    ? 'text-[#027A48] dark:text-[#4ADE80]'
+                                    : 'text-[#68758A] dark:text-[#94A3B8]'
+                                }`}
+                              >
+                                <Clock className="w-3 h-3 shrink-0" />
+                                <span className="truncate">
+                                  {m.isAutoEnabled
+                                    ? pick5(
+                                        `Auto daily ${formatByajAutoTimeDisplay(m.scheduledTime, language)}`,
+                                        `रोज़ ${formatByajAutoTimeDisplay(m.scheduledTime, language)} ऑटो जुड़ेगा`,
+                                        `रोज़ ${formatByajAutoTimeDisplay(m.scheduledTime, language)} ऑटो जुड़ी`,
+                                        `दैनिक ${formatByajAutoTimeDisplay(m.scheduledTime, language)} ऑटो जुड़त`,
+                                        `दैनिक ${formatByajAutoTimeDisplay(m.scheduledTime, language)} स्वतः थपिन्छ`
+                                      )
+                                    : pick5('Auto interest paused', 'ऑटो ब्याज बंद', 'ऑटो ब्याज बंद', 'ऑटो ब्याज बन्द', 'स्वचालित ब्याज बन्द')}
+                                </span>
+                              </div>
+                            )}
+
                             {entry.note && (
                               <p className="text-[11px] text-[#68758A] dark:text-[#94A3B8] mt-0.5 truncate">
                                 {translateUserData(entry.note, language)}
@@ -1293,12 +1374,18 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                         </div>
 
                         {/* Top Right Highlight */}
-                        <div className="neu-inset-sm rounded-xl px-3 py-2 text-right shrink-0 min-w-[104px]">
+                        <div className="neu-inset-sm rounded-xl px-3 py-2 text-right shrink-0 min-w-[108px]">
                           <span className="text-[10px] font-semibold text-[#B91C1C] dark:text-[#FCA5A5] block">
                             {pick5('Monthly Interest', 'मासिक ब्याज', 'मासिक ब्याज', 'मासिक ब्याज', 'मासिक ब्याज')}
                           </span>
                           <span className="text-base sm:text-lg font-bold text-[#B91C1C] dark:text-[#F87171] block leading-tight mt-0.5 tabular-nums">
                             {fmtCur(m.monthlyInterest)}
+                          </span>
+                          <span
+                            data-testid={`byaj-1day-chip-${entry.id}`}
+                            className="text-[10px] font-bold text-[#027A48] dark:text-[#4ADE80] block mt-0.5 tabular-nums"
+                          >
+                            {pick5('1 Day:', '1 दिन:', '१ दिन:', '१ दिन:', '१ दिन:')} {fmtDailyCur(m.dailyInterest)}
                           </span>
                         </div>
                       </div>
@@ -1323,9 +1410,21 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                             </span>
                           </div>
 
-                          {/* Middle Financial Row */}
-                          <div className="grid grid-cols-3 divide-x divide-[var(--neu-border-subtle)] neu-inset-sm rounded-xl py-2.5 text-center">
-                            <div className="px-1.5">
+                          {/* Middle Financial Row — Includes Explicit 1-Day Interest */}
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 neu-inset-sm rounded-xl p-2.5 text-center">
+                            <div className="px-1.5 py-1 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-800/40">
+                              <span className="text-[11px] font-semibold text-[#027A48] dark:text-[#4ADE80] block mb-0.5">
+                                {pick5('1 Day Interest', '1 दिन का ब्याज', '१ दिन के ब्याज', '१ दिनक ब्याज', '१ दिनको ब्याज')}
+                              </span>
+                              <span
+                                data-testid={`byaj-1day-value-${entry.id}`}
+                                className="text-xs sm:text-sm font-bold text-[#027A48] dark:text-[#4ADE80] tabular-nums"
+                              >
+                                {fmtDailyCur(m.dailyInterest)}
+                              </span>
+                            </div>
+
+                            <div className="px-1.5 py-1">
                               <span className="text-[11px] font-medium text-[#68758A] dark:text-[#94A3B8] block mb-0.5">
                                 {pick5('Monthly', 'मासिक ब्याज', 'महीना ब्याज', 'मासिक ब्याज', 'मासिक ब्याज')}
                               </span>
@@ -1334,7 +1433,7 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                               </span>
                             </div>
 
-                            <div className="px-1.5">
+                            <div className="px-1.5 py-1">
                               <span className="text-[11px] font-medium text-[#68758A] dark:text-[#94A3B8] block mb-0.5">
                                 {pick5('Due Interest', 'बकाया ब्याज', 'बाकी ब्याज', 'बाकी ब्याज', 'बाँकी ब्याज')}
                               </span>
@@ -1343,7 +1442,7 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                               </span>
                             </div>
 
-                            <div className="px-1.5">
+                            <div className="px-1.5 py-1">
                               <span className="text-[11px] font-medium text-[#68758A] dark:text-[#94A3B8] block mb-0.5">
                                 {pick5('Receivable', 'कुल देय राशि', 'कुल मिले रकम', 'कुल देय राशि', 'पाउनुपर्ने रकम')}
                               </span>
@@ -1351,6 +1450,86 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                                 {fmtCur(m.totalPayable)}
                               </span>
                             </div>
+                          </div>
+
+                          {/* Daily 12:01 AM Auto-Accrual Control Bar (Online & Offline) */}
+                          <div
+                            data-testid={`byaj-auto-bar-${entry.id}`}
+                            className={`rounded-xl px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 border ${
+                              entry.isSettled
+                                ? 'bg-slate-50/70 dark:bg-slate-900/40 border-[var(--neu-border-subtle)]'
+                                : m.isAutoEnabled
+                                ? 'bg-emerald-50/75 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/50'
+                                : 'bg-amber-50/75 dark:bg-amber-950/25 border-amber-200 dark:border-amber-800/50'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0 flex-1">
+                              <Clock
+                                className={`w-4 h-4 shrink-0 ${
+                                  entry.isSettled
+                                    ? 'text-[#68758A]'
+                                    : m.isAutoEnabled
+                                    ? 'text-[#027A48] dark:text-[#4ADE80]'
+                                    : 'text-[#B45309] dark:text-[#FBBF24]'
+                                }`}
+                              />
+                              <div className="min-w-0">
+                                <span className="text-xs font-bold text-[#18243A] dark:text-[#EFF4FB] block leading-snug">
+                                  {entry.isSettled
+                                    ? pick5('Settled — daily accrual stopped', 'हिसाब चुकता — दैनिक ब्याज रुक गया', 'चुकता — दैनिक ब्याज रुकल', 'चुकता — दैनिक ब्याज रुकल', 'चुक्ता — दैनिक ब्याज रोकियो')
+                                    : m.isAutoEnabled
+                                    ? pick5(
+                                        `Auto-adds ${fmtDailyCur(m.dailyInterest)}/day at ${formatByajAutoTimeDisplay(m.scheduledTime, language)}`,
+                                        `रोज़ ${formatByajAutoTimeDisplay(m.scheduledTime, language)} पर ${fmtDailyCur(m.dailyInterest)}/दिन अपने आप जुड़ेगा`,
+                                        `रोज़ ${formatByajAutoTimeDisplay(m.scheduledTime, language)} पर ${fmtDailyCur(m.dailyInterest)}/दिन ऑटो जुड़ी`,
+                                        `दैनिक ${formatByajAutoTimeDisplay(m.scheduledTime, language)} पर ${fmtDailyCur(m.dailyInterest)}/दिन स्वतः जुड़त`,
+                                        `दैनिक ${formatByajAutoTimeDisplay(m.scheduledTime, language)} मा ${fmtDailyCur(m.dailyInterest)}/दिन स्वतः थपिन्छ`
+                                      )
+                                    : pick5('Daily auto-add is paused', 'रोज़ाना ऑटो ब्याज बंद है', 'रोज़ाना ऑटो ब्याज बंद बा', 'दैनिक ऑटो ब्याज बन्द अछि', 'दैनिक स्वचालित ब्याज बन्द छ')}
+                                </span>
+                                {!entry.isSettled && (
+                                  <span className="text-[10px] text-[#68758A] dark:text-[#94A3B8] block">
+                                    {pick5(
+                                      'Works both Online & Offline automatically',
+                                      'ऑनलाइन व ऑफलाइन दोनों में अपने आप काम करता है',
+                                      'ऑनलाइन आ ऑफलाइन दुनु में अपने आप काम करेला',
+                                      'ऑनलाइन आ ऑफलाइन दुनू मे स्वतः काज करैत अछि',
+                                      'अनलाइन र अफलाइन दुवैमा स्वतः काम गर्छ'
+                                    )}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            {!entry.isSettled && (
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <input
+                                  type="time"
+                                  value={m.scheduledTime}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={(e) => handleChangeByajAutoTime(entry.id, e.target.value)}
+                                  aria-label="Daily auto add time"
+                                  className="neu-inset rounded-lg px-2 py-1 text-[11px] font-bold text-[#18243A] dark:text-[#EFF4FB] outline-none tabular-nums"
+                                />
+                                <button
+                                  type="button"
+                                  data-testid={`byaj-auto-toggle-${entry.id}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleToggleByajAuto(entry.id, !m.isAutoEnabled);
+                                  }}
+                                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold cursor-pointer transition ${
+                                    m.isAutoEnabled
+                                      ? 'bg-[#027A48] dark:bg-[#059669] text-white'
+                                      : 'neu-btn text-[#68758A] dark:text-[#94A3B8]'
+                                  }`}
+                                >
+                                  {m.isAutoEnabled
+                                    ? pick5('ON', 'चालू', 'चालू', 'चालू', 'चालु')
+                                    : pick5('OFF', 'बंद', 'बंद', 'बन्द', 'बन्द')}
+                                </button>
+                              </div>
+                            )}
                           </div>
 
                           {/* Payment History Preview Strip */}
@@ -1737,10 +1916,16 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                 placeholder="2"
                 className="neu-inset w-full rounded-xl p-2.5 text-xs font-bold text-[#18243A] dark:text-[#EFF4FB] outline-none tabular-nums"
               />
-              <span className="text-[10px] text-[#68758A] dark:text-[#94A3B8] mt-1 block tabular-nums">
-                {pick5('1 Month Interest:', '1 महीने का ब्याज:', '१ महीना के ब्याज:', '१ माहक ब्याज:', '१ महिनाको ब्याज:')}{' '}
-                {fmtCur(((parseFloat(principalAmount) || 0) * (parseFloat(monthlyRatePercent) || 0)) / 100)}
-              </span>
+              <div className="flex items-center justify-between gap-2 text-[10px] mt-1.5 tabular-nums flex-wrap">
+                <span className="text-[#68758A] dark:text-[#94A3B8]">
+                  {pick5('1 Month Interest:', '1 महीने का ब्याज:', '१ महीना के ब्याज:', '१ माहक ब्याज:', '१ महिनाको ब्याज:')}{' '}
+                  <strong>{fmtCur(((parseFloat(principalAmount) || 0) * (parseFloat(monthlyRatePercent) || 0)) / 100)}</strong>
+                </span>
+                <span className="text-[#027A48] dark:text-[#4ADE80] font-bold">
+                  {pick5('1 Day Interest:', '1 दिन का ब्याज:', '१ दिन के ब्याज:', '१ दिनक ब्याज:', '१ दिनको ब्याज:')}{' '}
+                  {fmtDailyCur((((parseFloat(principalAmount) || 0) * (parseFloat(monthlyRatePercent) || 0)) / 100) / 30)}/दिन
+                </span>
+              </div>
             </div>
 
             <div>
@@ -1750,6 +1935,64 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                 onChange={(iso) => setStartDate(iso)}
                 language={language}
               />
+            </div>
+
+            {/* Daily Automatic 12:01 AM Schedule Settings */}
+            <div className="neu-inset-sm rounded-2xl p-3 space-y-2.5">
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={byajAutoAddDaily}
+                  onChange={(e) => setByajAutoAddDaily(e.target.checked)}
+                  className="w-4 h-4 accent-[#027A48] rounded"
+                />
+                <span className="text-xs font-bold text-[#18243A] dark:text-[#EFF4FB]">
+                  {pick5(
+                    'Auto-add 1-day interest daily at 12:01 AM (Online & Offline)',
+                    'रोज़ाना रात 12:01 AM पर 1 दिन का ब्याज अपने आप जोड़ें (Online & Offline)',
+                    'रोज़ रात 12:01 AM पर १ दिन के ब्याज अपने आप जोड़ीं (Online & Offline)',
+                    'दैनिक राति 12:01 AM पर १ दिनक ब्याज स्वतः जोड़ू (Online & Offline)',
+                    'दैनिक राति 12:01 AM मा १ दिनको ब्याज स्वतः थप्नुहोस् (Online & Offline)'
+                  )}
+                </span>
+              </label>
+
+              {byajAutoAddDaily && (
+                <div className="flex items-center justify-between gap-2 flex-wrap pl-6">
+                  <span className="text-[11px] font-semibold text-[#68758A] dark:text-[#94A3B8]">
+                    {pick5('Auto Time:', 'ऑटो समय:', 'ऑटो समय:', 'ऑटो समय:', 'स्वचालित समय:')}
+                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {[
+                      { val: '00:01', label: '12:01 AM' },
+                      { val: '06:00', label: '6:00 AM' },
+                      { val: '12:00', label: '12:00 PM' },
+                    ].map((preset) => (
+                      <button
+                        key={preset.val}
+                        type="button"
+                        onClick={() => {
+                          playTapSound();
+                          setByajAutoAddTime(preset.val);
+                        }}
+                        className={`px-2 py-1 rounded-lg text-[10px] font-bold cursor-pointer ${
+                          byajAutoAddTime === preset.val
+                            ? 'neu-btn-blue text-white'
+                            : 'neu-btn text-[#18243A] dark:text-[#EFF4FB]'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                    <input
+                      type="time"
+                      value={byajAutoAddTime}
+                      onChange={(e) => setByajAutoAddTime(normalizeByajAutoTime(e.target.value))}
+                      className="neu-inset rounded-lg px-2 py-1 text-[11px] font-bold text-[#18243A] dark:text-[#EFF4FB] outline-none tabular-nums"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
 
             <div>

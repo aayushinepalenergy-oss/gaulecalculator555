@@ -88,6 +88,13 @@ import {
   getEffectiveRatesForDate,
   getTodayISOLocal,
   getMissingRegularMilkDaysSummary,
+  DEFAULT_MILK_AUTO_ADD_TIME,
+  getCustomerAutoAddTime,
+  isCustomerAutoAddEnabled,
+  formatAutoAddTimeDisplay,
+  shiftIsoDate,
+  runScheduledDailyMilkAutoAdd,
+  normalizeAutoAddTime,
 } from '../../utils/milkManagementStorage';
 import {
   getTodayBS,
@@ -293,6 +300,8 @@ export const AdvancedMilkManager: React.FC<AdvancedMilkManagerProps> = ({
   const [custStatus, setCustStatus] = useState<'active' | 'stopped' | 'inactive'>('active');
   const [custOpeningBalance, setCustOpeningBalance] = useState<string>('0');
   const [autoFillNewCustomer, setAutoFillNewCustomer] = useState<boolean>(true);
+  const [custAutoAddDaily, setCustAutoAddDaily] = useState<boolean>(true);
+  const [custAutoAddTime, setCustAutoAddTime] = useState<string>(DEFAULT_MILK_AUTO_ADD_TIME);
   const [custNotes, setCustNotes] = useState<string>('');
 
   // Daily Entry Form State (for individual customer quick log & edit)
@@ -344,8 +353,16 @@ export const AdvancedMilkManager: React.FC<AdvancedMilkManagerProps> = ({
       if (uid === lastUid) return;
       lastUid = uid;
 
+      const autoRes = runScheduledDailyMilkAutoAdd();
       const notifs = reloadData();
       dispatchDailyMilkLocalNotifications(notifs);
+      if (autoRes.totalAddedDays > 0) {
+        showToast(
+          language === 'en'
+            ? `Auto-added ${autoRes.totalAddedDays} daily milk record(s) at scheduled time.`
+            : `${trNum(autoRes.totalAddedDays)} दिन का नियमित दूध और पैसा स्वतः हिसाब में जुड़ गया!`
+        );
+      }
     });
 
     const unsubData = syncEngine.onDataUpdate((cat) => {
@@ -355,8 +372,23 @@ export const AdvancedMilkManager: React.FC<AdvancedMilkManagerProps> = ({
       }
     });
 
+    // Live foreground 60-second check so crossings past 6:00 AM auto-add while screen is open
+    const autoTick = setInterval(() => {
+      if (!active) return;
+      const res = runScheduledDailyMilkAutoAdd();
+      if (res.totalAddedDays > 0) {
+        reloadData();
+        showToast(
+          language === 'en'
+            ? `Scheduled daily milk auto-added (${res.totalAddedDays} entry).`
+            : `${trNum(res.totalAddedDays)} दिन का नियमित दूध हिसाब समय पर स्वतः जुड़ गया!`
+        );
+      }
+    }, 60_000);
+
     return () => {
       active = false;
+      clearInterval(autoTick);
       unsub();
       unsubData();
     };
@@ -487,6 +519,8 @@ export const AdvancedMilkManager: React.FC<AdvancedMilkManagerProps> = ({
     setCustStatus('active');
     setCustOpeningBalance('0');
     setAutoFillNewCustomer(true);
+    setCustAutoAddDaily(true);
+    setCustAutoAddTime(DEFAULT_MILK_AUTO_ADD_TIME);
     setCustNotes('');
     setIsCustomerModalOpen(true);
   };
@@ -509,6 +543,8 @@ export const AdvancedMilkManager: React.FC<AdvancedMilkManagerProps> = ({
     setCustStatus(cust.status || 'active');
     setCustOpeningBalance(String(cust.openingBalance || 0));
     setAutoFillNewCustomer(false);
+    setCustAutoAddDaily(cust.autoAddDaily !== false);
+    setCustAutoAddTime(getCustomerAutoAddTime(cust));
     setCustNotes(cust.notes || '');
     setIsCustomerModalOpen(true);
   };
@@ -534,6 +570,12 @@ export const AdvancedMilkManager: React.FC<AdvancedMilkManagerProps> = ({
 
     const existingCust = editingCustomerId ? customers.find((c) => c.id === editingCustomerId) : undefined;
     const finalStatus = editingCustomerId ? custStatus : 'active';
+    const todayIso = getTodayISOLocal();
+    const normAutoTime = normalizeAutoAddTime(custAutoAddTime);
+    const nextAutoFromDate =
+      !editingCustomerId && !autoFillNewCustomer && custStartDateISO <= todayIso
+        ? shiftIsoDate(todayIso, 1)
+        : existingCust?.autoAddFromDate;
 
     playSuccessSound();
     const saved = saveMilkCustomer(
@@ -554,15 +596,20 @@ export const AdvancedMilkManager: React.FC<AdvancedMilkManagerProps> = ({
         openingBalance: openingBal,
         futureRate: existingCust?.futureRate,
         status: finalStatus,
+        autoAddDaily: custAutoAddDaily,
+        autoAddTime: normAutoTime,
+        ...(nextAutoFromDate ? { autoAddFromDate: nextAutoFromDate } : {}),
         notes: custNotes.trim(),
       },
       editingCustomerId || undefined
     );
 
     let autoFilledDays = 0;
-    const todayIso = getTodayISOLocal();
     if (!editingCustomerId && autoFillNewCustomer && finalStatus === 'active' && m + ev > 0 && custStartDateISO <= todayIso) {
       autoFilledDays = autoFillMissingDailyEntriesForCycle(saved, custStartDateISO, todayIso);
+    } else if (custAutoAddDaily && finalStatus === 'active' && m + ev > 0) {
+      const scheduledRes = runScheduledDailyMilkAutoAdd({ customerId: saved.id });
+      autoFilledDays = scheduledRes.totalAddedDays;
     }
 
     setIsCustomerModalOpen(false);
@@ -570,7 +617,7 @@ export const AdvancedMilkManager: React.FC<AdvancedMilkManagerProps> = ({
     showToast(
       autoFilledDays > 0
         ? `ग्राहक ${trData(saved.name)} सुरक्षित भयो (${trNum(autoFilledDays)} दिनको नियमित दूध हिसाब जोडियो)!`
-        : `ग्राहक ${trData(saved.name)} सुरक्षित भयो! (Customer Saved)`
+        : `ग्राहक ${trData(saved.name)} सुरक्षित भयो! (Auto @ ${formatAutoAddTimeDisplay(normAutoTime, language)})`
     );
   };
 
@@ -1304,34 +1351,132 @@ export const AdvancedMilkManager: React.FC<AdvancedMilkManagerProps> = ({
                       </div>
                     )}
 
-                    {/* Inline Missing Regular Milk Catch-up Bar */}
-                    {dueInfo && dueInfo.missingSummary.missingDaysCount > 0 && !isPaused && (
-                      <div className="mt-2 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
-                        <div className="text-amber-900 dark:text-amber-200 font-semibold leading-tight">
-                          <span>{trNum(dueInfo.missingSummary.missingDaysCount)} दिनको दूध रेकर्ड छुटेको छ </span>
-                          <span className="text-amber-800 dark:text-amber-300 font-bold tabular-nums">
-                            (+ रु {trNum(dueInfo.missingSummary.estimatedAmount.toLocaleString())})
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            playSuccessSound();
-                            const added = autoFillMissingDailyEntriesForCycle(
-                              cust,
-                              dueInfo.missingSummary.fromIso,
-                              dueInfo.missingSummary.toIso
+                    {/* Daily Auto-Add 6:00 AM Schedule & Catch-Up Control Bar */}
+                    {!isPaused && (cust.morningMilk + cust.eveningMilk > 0) && (() => {
+                      const autoEnabled = isCustomerAutoAddEnabled(cust);
+                      const schedTime = getCustomerAutoAddTime(cust);
+                      const schedLabel = formatAutoAddTimeDisplay(schedTime, language);
+                      const missingCnt = dueInfo?.missingSummary.missingDaysCount || 0;
+                      const missingAmt = dueInfo?.missingSummary.estimatedAmount || 0;
+
+                      const updateSchedule = (nextEnabled: boolean, nextTime = schedTime) => {
+                        playTapSound();
+                        const updated = saveMilkCustomer(
+                          {
+                            ...cust,
+                            autoAddDaily: nextEnabled,
+                            autoAddTime: normalizeAutoAddTime(nextTime),
+                            autoAddFromDate: nextEnabled ? cust.startDate : cust.autoAddFromDate,
+                          },
+                          cust.id
+                        );
+                        if (nextEnabled) {
+                          const res = runScheduledDailyMilkAutoAdd({ customerId: updated.id });
+                          reloadData();
+                          if (res.totalAddedDays > 0) {
+                            showToast(
+                              `${trData(cust.name)}: ${trNum(res.totalAddedDays)} दिन का दूध हिसाब स्वतः जुड़ गया!`
                             );
-                            reloadData();
-                            showToast(`${trData(cust.name)}: ${trNum(added)} दिनको नियमित दूध हिसाब जोडियो!`);
-                          }}
-                          className="shrink-0 min-h-[32px] bg-amber-600 hover:bg-amber-700 text-white px-2.5 py-1 rounded-lg text-[10px] font-bold transition cursor-pointer"
+                            return;
+                          }
+                        } else {
+                          reloadData();
+                        }
+                        showToast(
+                          nextEnabled
+                            ? `${trData(cust.name)}: रोज़ ${formatAutoAddTimeDisplay(nextTime, language)} स्वतः हिसाब चालू!`
+                            : `${trData(cust.name)}: दैनिक स्वतः जोड़ना बंद किया गया।`
+                        );
+                      };
+
+                      return (
+                        <div
+                          data-testid={`milk-auto-add-bar-${cust.id}`}
+                          className={`mt-2 rounded-xl px-3 py-2.5 border text-[11px] space-y-2 ${
+                            missingCnt > 0
+                              ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800/50'
+                              : autoEnabled
+                                ? 'bg-emerald-50/80 dark:bg-emerald-950/25 border-emerald-200 dark:border-emerald-800/50'
+                                : 'bg-[#F7F9FC] dark:bg-[#17243D] border-[#E4EAF2] dark:border-[#22314F]'
+                          }`}
                         >
-                          हिसाब जोड्नुहोस्
-                        </button>
-                      </div>
-                    )}
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <Clock
+                                className={`w-3.5 h-3.5 shrink-0 ${
+                                  autoEnabled
+                                    ? 'text-emerald-700 dark:text-emerald-300'
+                                    : 'text-[#667085] dark:text-[#94A3B8]'
+                                }`}
+                              />
+                              <span className="font-bold text-[#172B4D] dark:text-[#EFF4FB] truncate">
+                                {autoEnabled
+                                  ? language === 'en'
+                                    ? `Auto Daily Add: ${schedLabel}`
+                                    : `रोज़ ${schedLabel} अपने आप जुड़ेगा`
+                                  : language === 'en'
+                                    ? 'Daily Auto-Add Paused'
+                                    : 'दैनिक स्वतः हिसाब बंद है'}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <input
+                                type="time"
+                                value={schedTime}
+                                onChange={(e) => updateSchedule(true, e.target.value)}
+                                aria-label="Auto add time"
+                                className="px-1.5 py-0.5 rounded-lg border border-[#C7D7FE] dark:border-[#23417A] bg-white dark:bg-[#0D1526] text-[10px] font-bold text-[#155EEF] dark:text-[#93C5FD] tabular-nums cursor-pointer"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => updateSchedule(!autoEnabled, schedTime)}
+                                className={`px-2 py-1 rounded-lg text-[10px] font-bold transition cursor-pointer ${
+                                  autoEnabled
+                                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                                    : 'bg-[#155EEF] hover:bg-[#1249C4] text-white'
+                                }`}
+                              >
+                                {autoEnabled
+                                  ? language === 'en'
+                                    ? 'ON'
+                                    : 'चालू'
+                                  : language === 'en'
+                                    ? 'Turn ON'
+                                    : 'चालू करें'}
+                              </button>
+                            </div>
+                          </div>
+
+                          {missingCnt > 0 && (
+                            <div className="flex items-center justify-between gap-2 pt-1 border-t border-amber-200/70 dark:border-amber-800/40">
+                              <div className="text-amber-900 dark:text-amber-200 font-semibold leading-tight">
+                                <span>{trNum(missingCnt)} दिन का दूध अभी शेष है </span>
+                                <span className="text-amber-800 dark:text-amber-300 font-bold tabular-nums">
+                                  (+ रु {trNum(missingAmt.toLocaleString())})
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  playSuccessSound();
+                                  const added = autoFillMissingDailyEntriesForCycle(
+                                    cust,
+                                    dueInfo!.missingSummary.fromIso,
+                                    dueInfo!.missingSummary.toIso
+                                  );
+                                  reloadData();
+                                  showToast(`${trData(cust.name)}: ${trNum(added)} दिन का नियमित दूध हिसाब जुड़ गया!`);
+                                }}
+                                className="shrink-0 min-h-[30px] bg-amber-600 hover:bg-amber-700 text-white px-2.5 py-1 rounded-lg text-[10px] font-bold transition cursor-pointer"
+                              >
+                                अभी जोड़ें
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {/* 6 Essential Action Buttons */}
                     <div className="grid grid-cols-6 gap-1.5 mt-3 pt-3 border-t border-[#E4EAF2] dark:border-[#22314F]">
@@ -1748,19 +1893,68 @@ export const AdvancedMilkManager: React.FC<AdvancedMilkManagerProps> = ({
                 />
               </div>
 
-              {!editingCustomerId && (
-                <label className="flex items-start gap-2 bg-[#EFF4FF] dark:bg-[#162B52] p-2.5 rounded-xl border border-[#C7D7FE] dark:border-[#23417A] text-[11px] font-semibold text-[#12316B] dark:text-[#DBEAFE] cursor-pointer">
+              {/* Daily Auto-Add Schedule (Default 6:00 AM) */}
+              <div className="bg-[#EFF4FF] dark:bg-[#162B52] p-3 rounded-xl border border-[#C7D7FE] dark:border-[#23417A] space-y-2 text-[11px]">
+                <label className="flex items-start gap-2 font-bold text-[#12316B] dark:text-[#DBEAFE] cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={autoFillNewCustomer}
-                    onChange={(e) => setAutoFillNewCustomer(e.target.checked)}
+                    checked={custAutoAddDaily}
+                    onChange={(e) => setCustAutoAddDaily(e.target.checked)}
                     className="mt-0.5 rounded border-[#C7D7FE] accent-[#155EEF]"
                   />
                   <span>
-                    सुरु मितिदेखि आजसम्मको नियमित दूध रेकर्ड स्वतः जोड्नुहोस् (Auto-calculate daily milk from Start Date to Today)
+                    रोज़ाना तय समय पर दूध व पैसा अपने आप जोड़ें (Auto-Add Daily Milk & Rupees)
                   </span>
                 </label>
-              )}
+
+                {custAutoAddDaily && (
+                  <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
+                    <span className="font-semibold text-[#155EEF] dark:text-[#93C5FD]">
+                      दैनिक समय (Auto Time):
+                    </span>
+                    <div className="flex items-center gap-1 flex-wrap">
+                      {[
+                        { time: '06:00', label: '6:00 AM' },
+                        { time: '07:00', label: '7:00 AM' },
+                        { time: '18:00', label: '6:00 PM' },
+                      ].map((preset) => (
+                        <button
+                          key={preset.time}
+                          type="button"
+                          onClick={() => setCustAutoAddTime(preset.time)}
+                          className={`px-2 py-1 rounded-lg text-[10px] font-bold border cursor-pointer transition ${
+                            custAutoAddTime === preset.time
+                              ? 'bg-[#155EEF] text-white border-[#155EEF]'
+                              : 'bg-white dark:bg-[#0D1526] text-[#172B4D] dark:text-[#EFF4FB] border-[#C7D7FE] dark:border-[#23417A]'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                      <input
+                        type="time"
+                        value={custAutoAddTime}
+                        onChange={(e) => setCustAutoAddTime(e.target.value)}
+                        className="px-2 py-1 rounded-lg border border-[#C7D7FE] dark:border-[#23417A] bg-white dark:bg-[#0D1526] text-[10px] font-bold text-[#155EEF] dark:text-[#93C5FD] tabular-nums"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {!editingCustomerId && (
+                  <label className="flex items-start gap-2 pt-1.5 border-t border-[#C7D7FE]/70 dark:border-[#23417A] font-semibold text-[#12316B] dark:text-[#DBEAFE] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={autoFillNewCustomer}
+                      onChange={(e) => setAutoFillNewCustomer(e.target.checked)}
+                      className="mt-0.5 rounded border-[#C7D7FE] accent-[#155EEF]"
+                    />
+                    <span>
+                      सुरु मितिदेखि आजसम्मको नियमित दूध रेकर्ड तुरुन्तै जोड्नुहोस् (Auto-fill Start Date to Today)
+                    </span>
+                  </label>
+                )}
+              </div>
 
               {/* Optional Notes */}
               <div>

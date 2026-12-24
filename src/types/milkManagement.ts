@@ -37,6 +37,9 @@ export interface MilkCustomer {
   openingBalance?: number; // अघिल्लो / पुरानो बाँकी रकम (Opening Previous Pending)
   finalBillGenerated?: boolean;
   finalBillDateBS?: string;
+  autoAddDaily?: boolean; // default true: daily milk & money auto-adds every day at autoAddTime
+  autoAddTime?: string; // 24-hour "HH:mm" local schedule (default "06:00" = 6:00 AM)
+  autoAddFromDate?: string; // optional "YYYY-MM-DD" earliest date for automatic daily additions
   createdAt: number;
   updatedAt: number;
 }

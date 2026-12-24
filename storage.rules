@@ -83,6 +83,20 @@ service firebase.storage {
       allow delete: if isOwner(userId);
     }
 
+    // Strict per-UID Invoices namespace: users/{uid}/invoices/...
+    match /users/{userId}/invoices/{allPaths=**} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isAllowedAttachmentUpload();
+      allow delete: if isOwner(userId);
+    }
+
+    // Strict per-UID Scanned Documents namespace: users/{uid}/scanned/...
+    match /users/{userId}/scanned/{allPaths=**} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isAllowedAttachmentUpload();
+      allow delete: if isOwner(userId);
+    }
+
     // Strict per-UID Encrypted Backups namespace: users/{uid}/backups/...
     match /users/{userId}/backups/{allPaths=**} {
       allow read: if isOwner(userId);

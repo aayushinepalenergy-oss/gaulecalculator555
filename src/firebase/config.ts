@@ -17,6 +17,7 @@ import {
   disableNetwork,
 } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
+import { getFunctions } from 'firebase/functions';
 
 import firebaseAppletConfig from '../../firebase-applet-config.json';
 import {
@@ -70,7 +71,7 @@ function getSafeFirestoreInstance() {
   }
 
   const allowPersistentCache =
-    (globalThis as any).__GHAULE_ENABLE_LIVE_CONNECTION_TEST__ === true &&
+    !(globalThis as any).__GHAULE_OFFLINE_TEST__ &&
     window.location.hostname !== 'appassets.androidplatform.net';
 
   if (allowPersistentCache && !isInIframe && typeof indexedDB !== 'undefined') {
@@ -118,6 +119,7 @@ function getSafeFirestoreInstance() {
 
 export const db = getSafeFirestoreInstance();
 export const storage = getStorage(app);
+export const functions = getFunctions(app, 'asia-south1');
 
 // Google Auth Provider: ONLY identity/login scopes (`profile` + `email`).
 // Zero Google Drive / Docs / Activity scopes requested at login or sync.
@@ -238,7 +240,6 @@ export async function checkFirestoreDatabaseAvailability(
   if (
     typeof window === 'undefined' ||
     (globalThis as any).__GHAULE_OFFLINE_TEST__ ||
-    (globalThis as any).__GHAULE_ENABLE_LIVE_CONNECTION_TEST__ !== true ||
     window.location.hostname === 'appassets.androidplatform.net'
   ) {
     return fallbackReady;

@@ -47,6 +47,7 @@ import { superAdminAuth } from './superAdminAuth';
 import { connectionMonitor } from '../firebase/connectionMonitor';
 import { dairyBranding, DEFAULT_DAIRY_PROFILE, isDemoPlaceholderMobile } from './dairyBranding';
 import { offlineRoomDb } from './offlineRoomDb';
+import { runSafeMdmSchemaMigration } from './schemaMigration';
 import { isMeaningfulName, preloadUserPhotoForCanvas } from './userIdentityHelper';
 import { uidMigrationAuditor } from './uidMigrationAuditor';
 import { securityAuditLogger } from './securityAuditLogger';
@@ -776,6 +777,23 @@ class AuthManager {
             superAdminAuth.syncSessionFromRoleManager();
           }
           await syncEngine.syncUserProfile(this.activeUser || activeRef);
+          const reg = offlineRoomDb.getOrCreateDeviceRegistration(activeRef.uid);
+          if (reg) {
+            await syncEngine.registerActiveDevice?.(activeRef.uid, reg);
+          }
+          // Auto-resume any offline Delete All My Data request before pulling cloud data back
+          const pendingDel = offlineRoomDb.getAccountDeletionRequest(activeRef.uid);
+          if (
+            pendingDel &&
+            (pendingDel.state === 'Waiting for Internet' ||
+              pendingDel.state === 'Request Submitted' ||
+              pendingDel.state === 'Deletion in Progress' ||
+              pendingDel.state === 'Partial Failure')
+          ) {
+            const { resumePendingAccountDeletion } = await import('./accountDataDeletion');
+            await resumePendingAccountDeletion(activeRef.uid);
+            return;
+          }
           await this.applyOperationalHeartbeat(this.activeUser || activeRef);
           await this.syncUserDataFromCloud(activeRef.uid);
           syncEngine.startLiveMultiDeviceSync(activeRef.uid);
@@ -960,6 +978,8 @@ class AuthManager {
         user.email,
         user.emailVerified !== false
       );
+      runSafeMdmSchemaMigration(user.uid);
+      offlineRoomDb.getOrCreateDeviceRegistration(user.uid);
     }
 
     this.activeUser = user;

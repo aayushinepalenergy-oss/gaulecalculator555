@@ -73,14 +73,14 @@ export function getUserSyncPresentation(
           `अफलाइन (${pendingTotal})`
         ),
         statusMessage: p(
-          'No internet connection',
+          'Waiting for Internet',
           'इंटरनेट उपलब्ध नहीं है',
           'इंटरनेट उपलब्ध नइखे',
           'इंटरनेट उपलब्ध नहि अछि',
           'इन्टरनेट उपलब्ध छैन'
         ),
         detailMessage: p(
-          'Will sync automatically when internet is available',
+          'Saved on Phone — will sync automatically when internet returns.',
           'इंटरनेट आने पर अपने आप सिंक होगा',
           'इंटरनेट अइला पर अपने आप सिंक होई',
           'इंटरनेट एला पर अपने आप सिंक होयत',
@@ -94,16 +94,16 @@ export function getUserSyncPresentation(
 
     return {
       state: 'offline_saved',
-      badgeLabel: p('No Internet', 'ऑफलाइन', 'ऑफलाइन', 'ऑफलाइन', 'अफलाइन'),
+      badgeLabel: p('Saved on Phone', 'ऑफलाइन', 'ऑफलाइन', 'ऑफलाइन', 'अफलाइन'),
       statusMessage: p(
-        'No internet connection',
+        'Saved on Phone',
         'इंटरनेट उपलब्ध नहीं है',
         'इंटरनेट उपलब्ध नइखे',
         'इंटरनेट उपलब्ध नहि अछि',
         'इन्टरनेट उपलब्ध छैन'
       ),
       detailMessage: p(
-        'Saved safely on this device. Will sync automatically when internet is available.',
+        'Saved on Phone. Waiting for Internet to sync automatically.',
         'सुरक्षित रूप से सेव हो गया — इंटरनेट आने पर अपने आप सिंक होगा',
         'सुरक्षित रूप से सेव हो गइल — इंटरनेट अइला पर अपने आप सिंक होई',
         'सुरक्षित रूप सँ सेव भऽ गेल — इंटरनेट एला पर अपने आप सिंक होयत',
@@ -118,9 +118,9 @@ export function getUserSyncPresentation(
   if (isSyncing) {
     return {
       state: 'syncing',
-      badgeLabel: p('Syncing...', 'सिंक हो रहा है', 'सिंक हो रहल बा', 'सिंक भऽ रहल अछि', 'सिङ्क हुँदैछ'),
+      badgeLabel: p('Syncing', 'सिंक हो रहा है', 'सिंक हो रहल बा', 'सिंक भऽ रहल अछि', 'सिङ्क हुँदैछ'),
       statusMessage: p(
-        'Syncing with your Google Account',
+        'Syncing',
         'Google Account में सिंक हो रहा है',
         'Google Account में सिंक हो रहल बा',
         'Google Account मे सिंक भऽ रहल अछि',
@@ -143,21 +143,21 @@ export function getUserSyncPresentation(
     return {
       state: 'failed',
       badgeLabel: p(
-        `Retrying (${failed})`,
+        `Sync Failed (${failed})`,
         `पुनः प्रयास (${failed})`,
         `फेर कोशिश (${failed})`,
         `पुनः प्रयास (${failed})`,
         `पुनः प्रयास (${failed})`
       ),
       statusMessage: p(
-        'Sync did not complete, retrying automatically',
+        'Sync Failed',
         'सिंक पूरा नहीं हुआ, दोबारा प्रयास जारी है',
         'सिंक पूरा नइखे भइल, दोबारा कोशिश जारी बा',
         'सिंक पूरा नहि भेल, दोबारा प्रयास जारी अछि',
         'सिङ्क पूरा भएन, पुनः प्रयास जारी छ'
       ),
       detailMessage: p(
-        'Your records are saved safely and will sync with your Google Account automatically.',
+        'Saved on Phone — retrying cloud sync automatically.',
         'सुरक्षित रूप से सेव हो गया — इंटरनेट स्थिर होते ही अपने आप सिंक होगा।',
         'सुरक्षित रूप से सेव हो गइल — इंटरनेट ठीक होते अपने आप सिंक होई।',
         'सुरक्षित रूप सँ सेव भऽ गेल — इंटरनेट ठीक होइते अपने आप सिंक होयत।',
@@ -173,14 +173,14 @@ export function getUserSyncPresentation(
     return {
       state: 'pending_online',
       badgeLabel: p(
-        `Syncing (${pending})`,
+        `Waiting for Internet (${pending})`,
         `सिंक बाकी (${pending})`,
         `सिंक बाकी (${pending})`,
         `सिंक बाकी (${pending})`,
         `सिङ्क बाँकी (${pending})`
       ),
       statusMessage: p(
-        'Saved safely',
+        'Saved on Phone',
         'सुरक्षित रूप से सेव हो गया',
         'सुरक्षित रूप से सेव हो गइल',
         'सुरक्षित रूप सँ सेव भऽ गेल',
@@ -202,9 +202,9 @@ export function getUserSyncPresentation(
   if (synced > 0) {
     return {
       state: 'synced',
-      badgeLabel: p('Synced', 'सिंक हो गया', 'सिंक हो गइल', 'सिंक भऽ गेल', 'सिङ्क भयो'),
+      badgeLabel: p('Synced to Cloud', 'सिंक हो गया', 'सिंक हो गइल', 'सिंक भऽ गेल', 'सिङ्क भयो'),
       statusMessage: p(
-        'Your data is synced with your Google Account',
+        'Synced to Cloud',
         'आपका डेटा सिंक हो गया है',
         'राउर डेटा सिंक हो गइल बा',
         'अहाँक डेटा सिंक भऽ गेल अछि',
@@ -223,12 +223,12 @@ export function getUserSyncPresentation(
     };
   }
 
-  // Online with 0 synced records yet — never falsely claim "Synced"!
+  // Online with 0 synced records yet — never falsely claim "Synced to Cloud"!
   return {
     state: 'saved_safely',
-    badgeLabel: p('Saved', 'सुरक्षित', 'सुरक्षित', 'सुरक्षित', 'सुरक्षित'),
+    badgeLabel: p('Saved on Phone', 'सुरक्षित', 'सुरक्षित', 'सुरक्षित', 'सुरक्षित'),
     statusMessage: p(
-      'Saved safely',
+      'Saved on Phone',
       'सुरक्षित रूप से सेव हो गया',
       'सुरक्षित रूप से सेव हो गइल',
       'सुरक्षित रूप सँ सेव भऽ गेल',

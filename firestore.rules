@@ -42,6 +42,7 @@ service cloud.firestore {
     function isAllowedUserModule(mod) {
       return mod in [
         'profile',
+        'invoices',
         'notes',
         'history',
         'calculations',
@@ -55,12 +56,14 @@ service cloud.firestore {
         'byaj',
         'byajLedger',
         'gold_silver',
+        'goldSilver',
         'shop',
         'hamroPasal',
         'bank',
         'milkManagement',
         'bankInvestment',
         'income_expense',
+        'incomeExpense',
         'tractor',
         'settings',
         'branding',
@@ -71,7 +74,13 @@ service cloud.firestore {
         'documents',
         'photos',
         'backups',
-        'recycle_bin'
+        'recycle_bin',
+        'recycleBin',
+        'versionHistory',
+        'devices',
+        'syncMetadata',
+        'auditLogs',
+        'notifications'
       ];
     }
 
@@ -326,37 +335,49 @@ service cloud.firestore {
     // Structured per-UID data record `/users/{userId}/{module}/{recordId}`
     function isValidUserDataRecord(data, userId, module, recordId) {
       return (
-        module != 'recycle_bin' ? data.keys().hasOnly([
+        (module != 'recycle_bin' && module != 'recycleBin') ? data.keys().hasOnly([
           'id',
+          'recordId',
           'ownerUid',
           'module',
+          'moduleName',
           'action',
           'deleted',
           'version',
+          'createdAt',
           'updatedAt',
           'syncedAt',
+          'syncStatus',
+          'deletionStatus',
+          'operationId',
+          'deletionGeneration',
+          'serverUpdatedAt',
           'data'
         ]) : (
           data.keys().hasOnly([
             'id',
+            'recordId',
             'ownerUid',
             'module',
+            'moduleName',
             'action',
             'deleted',
             'version',
+            'createdAt',
             'updatedAt',
             'syncedAt',
-            'data',
-            'recordId',
+            'syncStatus',
             'deletionStatus',
+            'operationId',
+            'deletionGeneration',
+            'serverUpdatedAt',
+            'data',
             'expiresAtMs',
             'serverDeletedAt',
             'serverExpiresAt',
             'deletedAt',
             'expiresAt'
           ]) &&
-          (!('recordId' in data) || (data.recordId is string && data.recordId == recordId)) &&
-          (!('deletionStatus' in data) || data.deletionStatus in ['active', 'restored', 'permanently_deleted', 'expired']) &&
           (!('expiresAtMs' in data) || data.expiresAtMs == null || (data.expiresAtMs is number && data.expiresAtMs >= 0)) &&
           (!('serverDeletedAt' in data) || data.serverDeletedAt == null || data.serverDeletedAt is timestamp) &&
           (!('serverExpiresAt' in data) || data.serverExpiresAt == null || data.serverExpiresAt is timestamp) &&
@@ -385,8 +406,130 @@ service cloud.firestore {
       data.version >= 1 &&
       data.updatedAt is number &&
       data.updatedAt >= 0 &&
+      (!('recordId' in data) || (data.recordId is string && data.recordId == recordId)) &&
+      (!('moduleName' in data) || (data.moduleName is string && data.moduleName.size() <= 64)) &&
+      (!('createdAt' in data) || data.createdAt == null || (data.createdAt is number && data.createdAt >= 0) || data.createdAt is timestamp) &&
       (!('syncedAt' in data) || data.syncedAt == null || data.syncedAt is number) &&
+      (!('syncStatus' in data) || (data.syncStatus is string && data.syncStatus.size() <= 64)) &&
+      (!('deletionStatus' in data) || (data.deletionStatus is string && data.deletionStatus.size() <= 40)) &&
+      (!('operationId' in data) || (data.operationId is string && data.operationId.size() <= 128)) &&
+      (!('deletionGeneration' in data) || (data.deletionGeneration is number && data.deletionGeneration >= 0)) &&
+      (!('serverUpdatedAt' in data) || data.serverUpdatedAt == null || data.serverUpdatedAt is timestamp || data.serverUpdatedAt is number) &&
       (!('data' in data) || data.data == null || data.data is map);
+    }
+
+    function isValidVersionHistoryPayload(data, userId, versionId) {
+      return data.keys().hasOnly([
+        'versionId',
+        'ownerUid',
+        'moduleName',
+        'recordId',
+        'recordName',
+        'version',
+        'operationType',
+        'operationId',
+        'deletionGeneration',
+        'createdAt',
+        'previousValues',
+        'updatedValues',
+        'restoredFromVersionId',
+        'snapshot'
+      ]) &&
+      data.keys().hasAll([
+        'versionId',
+        'ownerUid',
+        'moduleName',
+        'recordId',
+        'version',
+        'createdAt'
+      ]) &&
+      data.versionId is string &&
+      data.versionId == versionId &&
+      data.ownerUid is string &&
+      data.ownerUid == userId &&
+      data.moduleName is string &&
+      data.moduleName.size() > 0 &&
+      data.moduleName.size() <= 64 &&
+      data.recordId is string &&
+      data.recordId.size() > 0 &&
+      data.recordId.size() <= 160 &&
+      data.version is number &&
+      data.version >= 1 &&
+      data.createdAt is number &&
+      data.createdAt >= 0 &&
+      (!('recordName' in data) || (data.recordName is string && data.recordName.size() <= 200)) &&
+      (!('operationType' in data) || (data.operationType is string && data.operationType in ['CREATE', 'UPDATE', 'SOFT_DELETE', 'RESTORE', 'VERSION_RESTORE'])) &&
+      (!('operationId' in data) || (data.operationId is string && data.operationId.size() <= 128)) &&
+      (!('deletionGeneration' in data) || (data.deletionGeneration is number && data.deletionGeneration >= 0)) &&
+      (!('previousValues' in data) || data.previousValues == null || data.previousValues is map) &&
+      (!('updatedValues' in data) || data.updatedValues == null || data.updatedValues is map) &&
+      (!('restoredFromVersionId' in data) || data.restoredFromVersionId == null || (data.restoredFromVersionId is string && data.restoredFromVersionId.size() <= 160)) &&
+      (!('snapshot' in data) || data.snapshot == null || data.snapshot is map);
+    }
+
+    function isValidUserDevicePayload(data, userId, deviceId) {
+      return data.keys().hasOnly([
+        'deviceId',
+        'ownerUid',
+        'platform',
+        'deviceLabel',
+        'deviceName',
+        'appVersion',
+        'registeredAt',
+        'lastActiveAt',
+        'lastSuccessfulSyncAt',
+        'authorized',
+        'deviceStatus',
+        'revokedAt',
+        'updatedAt',
+        'deletionGeneration'
+      ]) &&
+      data.keys().hasAll(['deviceId', 'ownerUid', 'platform', 'authorized']) &&
+      data.deviceId is string &&
+      data.deviceId == deviceId &&
+      data.ownerUid is string &&
+      data.ownerUid == userId &&
+      data.platform is string &&
+      data.platform.size() <= 32 &&
+      data.authorized is bool &&
+      (!('deviceLabel' in data) || (data.deviceLabel is string && data.deviceLabel.size() <= 120)) &&
+      (!('deviceName' in data) || (data.deviceName is string && data.deviceName.size() <= 120)) &&
+      (!('appVersion' in data) || (data.appVersion is string && data.appVersion.size() <= 32)) &&
+      (!('registeredAt' in data) || (data.registeredAt is number && data.registeredAt >= 0)) &&
+      (!('lastActiveAt' in data) || (data.lastActiveAt is number && data.lastActiveAt >= 0)) &&
+      (!('lastSuccessfulSyncAt' in data) || data.lastSuccessfulSyncAt == null || (data.lastSuccessfulSyncAt is number && data.lastSuccessfulSyncAt >= 0)) &&
+      (!('deviceStatus' in data) || (data.deviceStatus is string && data.deviceStatus in ['active', 'revoked'])) &&
+      (!('revokedAt' in data) || data.revokedAt == null || (data.revokedAt is number && data.revokedAt >= 0)) &&
+      (!('updatedAt' in data) || (data.updatedAt is number && data.updatedAt >= 0)) &&
+      (!('deletionGeneration' in data) || (data.deletionGeneration is number && data.deletionGeneration >= 0));
+    }
+
+    function isValidUserSyncMetadataPayload(data, userId) {
+      return data.keys().hasOnly([
+        'ownerUid',
+        'lastSyncedAt',
+        'deletionGeneration',
+        'pendingCount',
+        'failedCount',
+        'syncedCount',
+        'lastDeviceId',
+        'updatedAt',
+        'lastServerSyncAt',
+        'operationCount'
+      ]) &&
+      data.keys().hasAll(['ownerUid', 'deletionGeneration']) &&
+      data.ownerUid is string &&
+      data.ownerUid == userId &&
+      data.deletionGeneration is number &&
+      data.deletionGeneration >= 0 &&
+      (!('lastSyncedAt' in data) || (data.lastSyncedAt is number && data.lastSyncedAt >= 0)) &&
+      (!('lastServerSyncAt' in data) || (data.lastServerSyncAt is number && data.lastServerSyncAt >= 0)) &&
+      (!('pendingCount' in data) || (data.pendingCount is number && data.pendingCount >= 0)) &&
+      (!('failedCount' in data) || (data.failedCount is number && data.failedCount >= 0)) &&
+      (!('syncedCount' in data) || (data.syncedCount is number && data.syncedCount >= 0)) &&
+      (!('lastDeviceId' in data) || (data.lastDeviceId is string && data.lastDeviceId.size() <= 160)) &&
+      (!('updatedAt' in data) || (data.updatedAt is number && data.updatedAt >= 0)) &&
+      (!('operationCount' in data) || (data.operationCount is number && data.operationCount >= 0));
     }
 
     function isValidAppConfigPayload(data) {
@@ -1035,6 +1178,55 @@ service cloud.firestore {
           resource.data.ownerUid == request.auth.uid;
       }
 
+      // Per-UID append-only version history snapshots (deleted with record or full wipe)
+      match /versionHistory/{versionId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(versionId) && request.auth.uid == userId && (resource == null || resource.data.ownerUid == request.auth.uid);
+        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+        allow create: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(versionId) &&
+          request.auth.uid == userId &&
+          isValidVersionHistoryPayload(incoming(), userId, versionId);
+        allow update: if false;
+        allow delete: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(versionId) &&
+          request.auth.uid == userId &&
+          resource.data.ownerUid == request.auth.uid;
+      }
+
+      // Per-UID registered devices
+      match /devices/{deviceId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(deviceId) && request.auth.uid == userId && (resource == null || resource.data.ownerUid == request.auth.uid);
+        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+        allow create, update: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(deviceId) &&
+          request.auth.uid == userId &&
+          isValidUserDevicePayload(incoming(), userId, deviceId);
+        allow delete: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(deviceId) &&
+          request.auth.uid == userId &&
+          resource.data.ownerUid == request.auth.uid;
+      }
+
+      // Per-UID sync status metadata
+      match /syncMetadata/{metaId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(metaId) && request.auth.uid == userId && (resource == null || resource.data.ownerUid == request.auth.uid);
+        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+        allow create, update: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(metaId) &&
+          request.auth.uid == userId &&
+          isValidUserSyncMetadataPayload(incoming(), userId);
+        allow delete: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(metaId) &&
+          request.auth.uid == userId &&
+          resource.data.ownerUid == request.auth.uid;
+      }
+
       match /{module}/{recordId} {
         allow get: if isSignedIn() &&
           isValidId(userId) &&
@@ -1070,6 +1262,36 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------
+    // PRIVATE SERVER-MANAGED MDM REGISTRIES (NO CLIENT WRITES)
+    // - Mutated exclusively by trusted Cloud Functions / Admin SDK.
+    // - Owners may read only their own UID status where needed for sync checks.
+    // -------------------------------------------------------------
+    match /permanentDeletionRegistry/{userId}/records/{recordId} {
+      allow get, list: if isSignedIn() && isValidId(userId) && isValidId(recordId) && request.auth.uid == userId;
+      allow write: if false;
+    }
+
+    match /accountDeletionRequests/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list, write: if false;
+    }
+
+    match /writeLocks/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list, write: if false;
+    }
+
+    match /deviceAuthorizations/{userId}/devices/{deviceId} {
+      allow get, list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow write: if false;
+    }
+
+    match /backupValidation/{userId}/records/{backupId} {
+      allow get, list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow write: if false;
+    }
+
+    // -------------------------------------------------------------
     // AUTHORIZED ADMINISTRATORS ONLY
     // -------------------------------------------------------------
     match /admins/{adminId} {
@@ -1087,7 +1309,7 @@ service cloud.firestore {
     // -------------------------------------------------------------
     // PROTECTED ADMOB ADS CONFIG (/app_config/admob)
     // - Non-sensitive public ad unit IDs & feature flags readable by Android APK clients
-    // - Writes strictly locked to verified Super Admin custom claim (`role == 'super_admin'`)
+    // - Writes strictly locked to verified Admin (`gaulecalculator@gmail.com`)
     // - Note: AdMob App ID is build-time only in AndroidManifest.xml (never stored here)
     // -------------------------------------------------------------
     match /app_config/admob {

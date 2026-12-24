@@ -55,7 +55,10 @@ const KEYS = {
   RATE_HISTORY: 'ghaule_milk_rate_history_v2',
   FINAL_BILLS: 'ghaule_milk_final_bills_v2',
   SYNC_TIMESTAMP: 'ghaule_milk_last_sync_v2',
+  SKIPPED_AUTO_DATES: 'ghaule_milk_skipped_auto_dates_v1',
 };
+
+export const DEFAULT_MILK_AUTO_ADD_TIME = '06:00';
 
 function getStorageKey(base: string): string {
   const user = authManager.getCurrentUser();
@@ -457,6 +460,7 @@ export function saveDailyMilkRecord(
 
   records.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
   localStorage.setItem(getStorageKey(KEYS.DAILY_RECORDS), JSON.stringify(records));
+  clearAutoDateSkipped(data.customerId, data.date);
 
   // Record Audit Log for edits or new daily entries
   if (wasEdit && prevRecord && !data.isNoMilk) {
@@ -583,6 +587,7 @@ export function autoFillMissingDailyEntriesForCycle(
         updatedAt: now,
       });
       added++;
+      clearAutoDateSkipped(customer.id, iso);
     }
     cur = new Date(cur.getTime() + 24 * 60 * 60 * 1000);
     steps++;
@@ -603,6 +608,276 @@ export function autoFillMissingDailyEntriesForCycle(
   }
 
   return added;
+}
+
+function getSkippedAutoDatesMap(): Record<string, string[]> {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(getStorageKey(KEYS.SKIPPED_AUTO_DATES));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveSkippedAutoDatesMap(map: Record<string, string[]>): void {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(getStorageKey(KEYS.SKIPPED_AUTO_DATES), JSON.stringify(map));
+  } catch {}
+}
+
+export function markAutoDateSkipped(customerId: string, dateIso: string): void {
+  if (!customerId || !dateIso) return;
+  const map = getSkippedAutoDatesMap();
+  const list = Array.isArray(map[customerId]) ? map[customerId] : [];
+  if (!list.includes(dateIso)) {
+    map[customerId] = [...list, dateIso].slice(-400);
+    saveSkippedAutoDatesMap(map);
+  }
+}
+
+export function clearAutoDateSkipped(customerId: string, dateIso: string): void {
+  if (!customerId || !dateIso) return;
+  const map = getSkippedAutoDatesMap();
+  const list = map[customerId];
+  if (!Array.isArray(list) || !list.includes(dateIso)) return;
+  const next = list.filter((d) => d !== dateIso);
+  if (next.length === 0) {
+    delete map[customerId];
+  } else {
+    map[customerId] = next;
+  }
+  saveSkippedAutoDatesMap(map);
+}
+
+export function normalizeAutoAddTime(raw?: string): string {
+  const clean = String(raw || '').trim();
+  const match = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(clean);
+  if (!match) return DEFAULT_MILK_AUTO_ADD_TIME;
+  return `${match[1].padStart(2, '0')}:${match[2]}`;
+}
+
+export function getCustomerAutoAddTime(customer: MilkCustomer): string {
+  return normalizeAutoAddTime(customer.autoAddTime);
+}
+
+export function isCustomerAutoAddEnabled(customer: MilkCustomer): boolean {
+  const dailyLtr = (customer.morningMilk || 0) + (customer.eveningMilk || 0);
+  return customer.status === 'active' && dailyLtr > 0 && customer.autoAddDaily !== false;
+}
+
+export function formatAutoAddTimeDisplay(hhmm?: string, language = 'hi'): string {
+  const norm = normalizeAutoAddTime(hhmm);
+  const [hStr, mStr] = norm.split(':');
+  const h = Number(hStr);
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  const isPm = h >= 12;
+  if (language === 'en') {
+    return `${h12}:${mStr} ${isPm ? 'PM' : 'AM'}`;
+  }
+  const period =
+    language === 'ne'
+      ? isPm
+        ? h >= 16
+          ? 'बेलुका'
+          : 'दिउँसो'
+        : 'बिहान'
+      : isPm
+        ? h >= 16
+          ? 'शाम'
+          : 'दोपहर'
+        : 'सुबह';
+  return `${period} ${h12}:${mStr}`;
+}
+
+export function shiftIsoDate(iso: string, deltaDays: number): string {
+  const base = new Date(`${iso}T00:00:00Z`);
+  if (isNaN(base.getTime())) return iso;
+  base.setUTCDate(base.getUTCDate() + deltaDays);
+  return base.toISOString().split('T')[0];
+}
+
+export function computeAutoAddCutoffIso(
+  now = new Date(),
+  scheduledHHMM = DEFAULT_MILK_AUTO_ADD_TIME,
+  todayIsoOverride?: string
+): {
+  todayIso: string;
+  yesterdayIso: string;
+  currentHHMM: string;
+  scheduledHHMM: string;
+  todayDue: boolean;
+  targetMaxIso: string;
+} {
+  const todayIso = todayIsoOverride || getTodayISOLocal();
+  const yesterdayIso = shiftIsoDate(todayIso, -1);
+  const currentHHMM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  const normSched = normalizeAutoAddTime(scheduledHHMM);
+  const todayDue = currentHHMM >= normSched;
+  return {
+    todayIso,
+    yesterdayIso,
+    currentHHMM,
+    scheduledHHMM: normSched,
+    todayDue,
+    targetMaxIso: todayDue ? todayIso : yesterdayIso,
+  };
+}
+
+let isRunningScheduledAutoAdd = false;
+
+export interface AutoDailyMilkRunResult {
+  totalAddedDays: number;
+  customersUpdated: number;
+  addedDetails: Array<{
+    customerId: string;
+    customerName: string;
+    addedDays: number;
+    addedAmount: number;
+  }>;
+}
+
+/**
+ * Automatically adds missing regular daily milk entries & exact daily rupees
+ * for every active customer with daily auto-add enabled once their daily schedule
+ * time (default 06:00 / 6:00 AM) has been reached.
+ * - Never overwrites existing daily entries or No-Milk days.
+ * - Never resurrects single days explicitly deleted by the user.
+ */
+export function runScheduledDailyMilkAutoAdd(options?: {
+  now?: Date;
+  todayIso?: string;
+  customerId?: string;
+}): AutoDailyMilkRunResult {
+  const emptyResult: AutoDailyMilkRunResult = {
+    totalAddedDays: 0,
+    customersUpdated: 0,
+    addedDetails: [],
+  };
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return emptyResult;
+  if (isRunningScheduledAutoAdd) return emptyResult;
+
+  isRunningScheduledAutoAdd = true;
+  try {
+    const customers = getStoredMilkCustomers();
+    if (customers.length === 0) return emptyResult;
+
+    const allRecords = getStoredDailyMilkRecords();
+    const allNoMilk = getStoredNoMilkDays();
+    const skippedMap = getSkippedAutoDatesMap();
+    const user = authManager.getCurrentUser();
+    const ownerUid = user?.uid || 'guest_local';
+    const nowDate = options?.now || new Date();
+    const nowMs = nowDate.getTime();
+
+    const addedDetails: AutoDailyMilkRunResult['addedDetails'] = [];
+    let totalAddedDays = 0;
+
+    for (const customer of customers) {
+      if (options?.customerId && customer.id !== options.customerId) continue;
+      if (!isCustomerAutoAddEnabled(customer)) continue;
+
+      const scheduledHHMM = getCustomerAutoAddTime(customer);
+      const cutoff = computeAutoAddCutoffIso(nowDate, scheduledHHMM, options?.todayIso);
+      const fromIso =
+        customer.autoAddFromDate && customer.autoAddFromDate > customer.startDate
+          ? customer.autoAddFromDate
+          : customer.startDate;
+
+      if (!fromIso || fromIso > cutoff.targetMaxIso) continue;
+
+      const existingDates = new Set(
+        allRecords.filter((r) => r.customerId === customer.id).map((r) => r.date)
+      );
+      const noMilkDates = new Set(
+        allNoMilk.filter((n) => n.customerId === customer.id).map((n) => n.isoDate)
+      );
+      const skippedDates = new Set(skippedMap[customer.id] || []);
+
+      let custAdded = 0;
+      let custAddedAmount = 0;
+      let cur = new Date(`${fromIso}T00:00:00Z`);
+      const end = new Date(`${cutoff.targetMaxIso}T00:00:00Z`);
+      let steps = 0;
+
+      while (cur <= end && steps < 400) {
+        const iso = cur.toISOString().split('T')[0];
+        if (!existingDates.has(iso) && !noMilkDates.has(iso) && !skippedDates.has(iso)) {
+          const bs = adToBs(cur);
+          const bsStr = `${bs.year}-${String(bs.month).padStart(2, '0')}-${String(bs.day).padStart(2, '0')}`;
+          const rates = getEffectiveRatesForDate(customer, iso);
+          const m = customer.morningMilk || 0;
+          const e = customer.eveningMilk || 0;
+          const totalMilk = Math.round((m + e) * 100) / 100;
+          const totalAmount = Math.round(m * rates.morningRate + e * rates.eveningRate);
+
+          allRecords.unshift({
+            id: `mrec_${nowMs}_auto_${steps}_${Math.random().toString(36).substring(2, 6)}`,
+            ownerUid,
+            customerId: customer.id,
+            customerName: customer.name,
+            date: iso,
+            bsDate: bsStr,
+            bsYear: bs.year,
+            bsMonth: bs.month,
+            bsDay: bs.day,
+            morningMilk: m,
+            eveningMilk: e,
+            totalMilk,
+            ratePerLtr: rates.morningRate,
+            eveningRatePerLtr: rates.eveningRate,
+            totalAmount,
+            isNoMilk: false,
+            note: `रोज़ाना स्वचालित हिसाब (Auto @ ${scheduledHHMM})`,
+            createdAt: nowMs,
+            updatedAt: nowMs,
+          });
+          existingDates.add(iso);
+          custAdded += 1;
+          custAddedAmount += totalAmount;
+        }
+        cur = new Date(cur.getTime() + 24 * 60 * 60 * 1000);
+        steps += 1;
+      }
+
+      if (custAdded > 0) {
+        totalAddedDays += custAdded;
+        addedDetails.push({
+          customerId: customer.id,
+          customerName: customer.name,
+          addedDays: custAdded,
+          addedAmount: custAddedAmount,
+        });
+      }
+    }
+
+    if (totalAddedDays > 0) {
+      allRecords.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+      localStorage.setItem(getStorageKey(KEYS.DAILY_RECORDS), JSON.stringify(allRecords));
+      for (const item of addedDetails) {
+        saveAuditLog({
+          customerId: item.customerId,
+          customerName: item.customerName,
+          action: 'daily_entry',
+          description: `स्वचालित दैनिक दूध प्रविष्टि: ${item.addedDays} दिन (रु ${item.addedAmount.toLocaleString()}) स्वतः हिसाबमा जोडियो`,
+          newData: item,
+        });
+      }
+      triggerBackgroundCloudSync();
+      syncEngine.notifyDataUpdate('milkManagement');
+    }
+
+    return {
+      totalAddedDays,
+      customersUpdated: addedDetails.length,
+      addedDetails,
+    };
+  } finally {
+    isRunningScheduledAutoAdd = false;
+  }
 }
 
 export function saveBatchDailyMilkRecords(
@@ -670,6 +945,7 @@ export function deleteDailyMilkRecord(id: string): void {
   const records = all.filter((r) => r.id !== id);
   localStorage.setItem(getStorageKey(KEYS.DAILY_RECORDS), JSON.stringify(records));
   if (target) {
+    markAutoDateSkipped(target.customerId, target.date);
     saveAuditLog({
       customerId: target.customerId,
       customerName: target.customerName,
@@ -2310,22 +2586,65 @@ export function importMilkBackupJSON(jsonString: string): { success: boolean; me
       return { success: false, message: 'अमान्य ब्याकअप फाइल ढाँचा!' };
     }
 
-    localStorage.setItem(getStorageKey(KEYS.CUSTOMERS), JSON.stringify(parsed.customers));
+    const activeUser = authManager.getCurrentUser();
+    const uid = activeUser?.uid || '';
+    const enforceTombstone = Boolean(uid && !uid.startsWith('guest_'));
+
+    const filterMilkList = (list: any[], subType: string) =>
+      list.filter((item: any) => {
+        if (!item || typeof item !== 'object' || !item.id) return true;
+        const id = String(item.id);
+        const ts = Number(item.updatedAt || item.createdAt || item.generatedAt || 0);
+        if (enforceTombstone) {
+          if (item.ownerUid && item.ownerUid !== uid) return false;
+          if (
+            offlineRoomDb.hasTombstone(uid, 'milkManagement', id) ||
+            isPermanentlyDeletedTombstone(uid, 'milkManagement', id) ||
+            isPermanentlyDeletedTombstone(uid, subType, id)
+          ) {
+            return false;
+          }
+          if (
+            isRecordActiveInRecycleBin(uid, 'milkManagement', id, ts) ||
+            isRecordActiveInRecycleBin(uid, subType, id, ts)
+          ) {
+            return false;
+          }
+        }
+        return true;
+      });
+
+    localStorage.setItem(
+      getStorageKey(KEYS.CUSTOMERS),
+      JSON.stringify(filterMilkList(parsed.customers, 'milk_customer'))
+    );
 
     if (Array.isArray(parsed.dailyRecords)) {
-      localStorage.setItem(getStorageKey(KEYS.DAILY_RECORDS), JSON.stringify(parsed.dailyRecords));
+      localStorage.setItem(
+        getStorageKey(KEYS.DAILY_RECORDS),
+        JSON.stringify(filterMilkList(parsed.dailyRecords, 'milk_daily'))
+      );
     }
 
     if (Array.isArray(parsed.payments)) {
-      localStorage.setItem(getStorageKey(KEYS.PAYMENTS), JSON.stringify(parsed.payments));
+      localStorage.setItem(
+        getStorageKey(KEYS.PAYMENTS),
+        JSON.stringify(filterMilkList(parsed.payments, 'milk_payment'))
+      );
     }
 
     if (Array.isArray(parsed.paymentAllocations)) {
-      localStorage.setItem(getStorageKey(KEYS.PAYMENT_ALLOCATIONS), JSON.stringify(parsed.paymentAllocations));
+      localStorage.setItem(
+        getStorageKey(KEYS.PAYMENT_ALLOCATIONS),
+        JSON.stringify(filterMilkList(parsed.paymentAllocations, 'milk_allocation'))
+      );
     }
 
     if (Array.isArray(parsed.noMilkDays)) {
-      localStorage.setItem(getStorageKey(KEYS.NO_MILK_DAYS), JSON.stringify(parsed.noMilkDays));
+      localStorage.setItem(
+        getStorageKey(KEYS.NO_MILK_DAYS),
+        JSON.stringify(filterMilkList(parsed.noMilkDays, 'milk_no_milk'))
+      );
     }
 
     if (Array.isArray(parsed.auditLogs)) {
@@ -2333,11 +2652,17 @@ export function importMilkBackupJSON(jsonString: string): { success: boolean; me
     }
 
     if (Array.isArray(parsed.rateHistory)) {
-      localStorage.setItem(getStorageKey(KEYS.RATE_HISTORY), JSON.stringify(parsed.rateHistory));
+      localStorage.setItem(
+        getStorageKey(KEYS.RATE_HISTORY),
+        JSON.stringify(filterMilkList(parsed.rateHistory, 'milk_rate_history'))
+      );
     }
 
     if (Array.isArray(parsed.finalBills)) {
-      localStorage.setItem(getStorageKey(KEYS.FINAL_BILLS), JSON.stringify(parsed.finalBills));
+      localStorage.setItem(
+        getStorageKey(KEYS.FINAL_BILLS),
+        JSON.stringify(filterMilkList(parsed.finalBills, 'milk_final_bill'))
+      );
     }
 
     triggerBackgroundCloudSync();
@@ -2510,11 +2835,6 @@ function applyRemoteMilkBundle(uid: string, remote: Record<string, any>): boolea
 }
 
 export async function pullMilkDataFromCloud(prePulledPayload?: Record<string, any> | null): Promise<boolean> {
-  const hasTestHook = Boolean(
-    (globalThis as any).__GHAULE_TEST_FIRESTORE_TRANSPORT__ ||
-      (globalThis as any).__GHAULE_TEST_AUTH_UID__
-  );
-  if (!hasTestHook) return false;
   if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
   if ((globalThis as any).__GHAULE_OFFLINE_TEST__) return false;
   const user = authManager.getCurrentUser();
@@ -2552,13 +2872,6 @@ export async function pullMilkDataFromCloud(prePulledPayload?: Record<string, an
 export async function syncMilkDataWithCloud(options?: {
   skipRoomMarkFailed?: boolean;
 }): Promise<'synced' | 'offline' | 'error'> {
-  const hasTestHook = Boolean(
-    (globalThis as any).__GHAULE_TEST_FIRESTORE_TRANSPORT__ ||
-      (globalThis as any).__GHAULE_TEST_AUTH_UID__
-  );
-  if (!hasTestHook) {
-    return 'offline';
-  }
   if ((globalThis as any).__GHAULE_OFFLINE_TEST__ || (typeof navigator !== 'undefined' && !navigator.onLine)) {
     return 'offline';
   }

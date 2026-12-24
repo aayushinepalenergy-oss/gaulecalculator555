@@ -75,10 +75,16 @@ import {
 import {
   applyRemoteRecycleBinEnvelope,
   autoPurgeExpiredRecycleBin,
+  getRecycleBinItems,
   isPermanentlyDeletedTombstone,
   isRecordActiveInRecycleBin,
   retryPendingStorageCleanup,
 } from '../utils/recycleBinEngine';
+import { DataManagerDashboardMetrics, VersionHistoryEntry } from '../utils/mdmTypes';
+import { isCurrentDeviceRevoked, MAX_ACTIVE_DEVICES_PER_ACCOUNT } from '../utils/deviceManager';
+import { cloudBackupManager } from '../utils/cloudBackupManager';
+import { getCurrentMdmSchemaVersion, getLatestMigrationReport } from '../utils/schemaMigration';
+import { getCachedStorageReport } from '../utils/storageMonitor';
 
 export type DataUpdateCategory =
   | 'notes'
@@ -162,6 +168,8 @@ const LAST_BACKUP_PREFIX = 'ghaule_firebase_last_backup_v1_';
 
 const USER_SYNC_MODULES = [
   'recycle_bin',
+  'recycleBin',
+  'invoices',
   'notes',
   'history',
   'calculations',
@@ -175,9 +183,11 @@ const USER_SYNC_MODULES = [
   'byaj',
   'byajLedger',
   'gold_silver',
+  'goldSilver',
   'shop',
   'bank',
   'income_expense',
+  'incomeExpense',
   'tractor',
   'documents',
   'hamroPasal',
@@ -264,7 +274,7 @@ class SyncEngine {
             const uid = this.activeSyncUid || this.getAuthenticatedUid();
             if (uid && !uid.startsWith('guest_')) {
               this.reconcileFromNativeRoom(uid);
-              if (this.hasTestSyncHook() && this.isOnline()) {
+              if (this.isOnline()) {
                 void this.flushPendingQueue(uid);
               }
             }
@@ -277,7 +287,6 @@ class SyncEngine {
         const counts = offlineRoomDb.getCounts(uid);
         if (health.state === 'connected' && this.currentStatus !== 'syncing') {
           if (
-            this.hasTestSyncHook() &&
             uid &&
             counts.pending + counts.failed > 0 &&
             this.isAuthorizedFirebaseUser(uid)
@@ -351,10 +360,10 @@ class SyncEngine {
     if (getTestTransport()) return true;
     const testUid = (globalThis as any).__GHAULE_TEST_AUTH_UID__;
     if (typeof testUid === 'string' && testUid === uid) return true;
-    return false;
+    return Boolean(auth.currentUser?.uid === uid && !auth.currentUser?.isAnonymous);
   }
 
-  private isOnline(): boolean {
+  public isOnline(): boolean {
     if ((globalThis as any).__GHAULE_OFFLINE_TEST__) return false;
     if (this.nativeOnlineOverride !== null) return this.nativeOnlineOverride;
     if (typeof window !== 'undefined') {
@@ -412,12 +421,23 @@ class SyncEngine {
       this.currentStatus = 'synced';
     }
     this.notifyListeners();
-    if (this.hasTestSyncHook()) {
-      connectionMonitor.scheduleReconnect(0);
-      if (uid && !uid.startsWith('guest_')) {
-        void this.flushPendingQueue(uid);
-        this.startLiveMultiDeviceSync(uid);
+    connectionMonitor.scheduleReconnect(0);
+    if (uid && !uid.startsWith('guest_')) {
+      const pendingDel = offlineRoomDb.getAccountDeletionRequest(uid);
+      if (
+        pendingDel &&
+        (pendingDel.state === 'Waiting for Internet' ||
+          pendingDel.state === 'Request Submitted' ||
+          pendingDel.state === 'Deletion in Progress' ||
+          pendingDel.state === 'Partial Failure')
+      ) {
+        void import('../utils/accountDataDeletion')
+          .then((m) => m.resumePendingAccountDeletion(uid))
+          .catch(() => {});
+        return;
       }
+      void this.flushPendingQueue(uid);
+      this.startLiveMultiDeviceSync(uid);
     }
   }
 
@@ -1002,10 +1022,6 @@ class SyncEngine {
   public startLiveMultiDeviceSync(uid: string) {
     if (!uid || uid.startsWith('guest_') || typeof window === 'undefined') return;
     this.reconcileFromNativeRoom(uid);
-    if (!this.hasTestSyncHook()) {
-      this.activeSyncUid = uid;
-      return;
-    }
 
     try {
       window.AndroidSync?.notifyUserChanged?.(uid);
@@ -1060,6 +1076,9 @@ class SyncEngine {
                         }
                       : baseD;
                   if (d?.ownerUid && d.ownerUid !== uid) return;
+                  if (!isDel && (raw.deletionStatus === 'permanently_deleted' || offlineRoomDb.hasTombstone(uid, mod, recId))) {
+                    return;
+                  }
                   if (offlineRoomDb.hasUnsyncedLocalRecord(uid, mod, recId)) return;
                   const updatedAt = Number(raw.updatedAt || d?.updatedAt || Date.now());
                   const version = Number(raw.version || d?._version || 1);
@@ -1074,7 +1093,7 @@ class SyncEngine {
                     action: isDel ? 'delete' : 'set',
                     deleted: isDel,
                   });
-                  if (!merged && mod !== 'recycle_bin') return;
+                  if (!merged && mod !== 'recycle_bin' && mod !== 'recycleBin') return;
                   anyApplied = true;
                   void this.applyRemoteModuleEnvelopeToStores(uid, mod, recId, d, isDel);
                 });
@@ -2004,6 +2023,71 @@ class SyncEngine {
     }
   }
 
+  public async checkWriteLock(uid: string): Promise<boolean> {
+    if (!uid || uid.startsWith('guest_') || !this.isOnline() || !this.canUseWebFirestoreSdk(uid)) {
+      return false;
+    }
+    if (getTestTransport()) return false;
+    try {
+      const lockSnap = await getDoc(doc(db, 'writeLocks', uid));
+      return Boolean(lockSnap.exists() && lockSnap.data()?.locked === true);
+    } catch {
+      return false;
+    }
+  }
+
+  public async registerActiveDevice(uid: string, reg: any): Promise<void> {
+    if (!uid || uid.startsWith('guest_') || !reg?.deviceId) return;
+    if (!this.isOnline() || !this.canUseWebFirestoreSdk(uid)) return;
+    if (getTestTransport()) return;
+    try {
+      const availability = await checkFirestoreDatabaseAvailability();
+      if (!availability.firestoreAvailable) return;
+      await setDoc(
+        doc(db, 'users', uid, 'devices', sanitizeRecordId(reg.deviceId)),
+        sanitizeForFirestore({
+          deviceId: reg.deviceId,
+          ownerUid: uid,
+          platform: reg.platform || 'web',
+          deviceLabel: reg.deviceLabel || 'Web Device',
+          appVersion: reg.appVersion || CURRENT_APP_VERSION,
+          registeredAt: reg.registeredAt || Date.now(),
+          lastActiveAt: Date.now(),
+          authorized: reg.authorized !== false,
+          deletionGeneration: offlineRoomDb.getDeletionGeneration(uid),
+        }),
+        { merge: true }
+      );
+    } catch {
+      // ignore non-blocking device metadata sync errors
+    }
+  }
+
+  public async updateCloudSyncMetadata(uid: string): Promise<void> {
+    if (!uid || uid.startsWith('guest_') || !this.isOnline() || !this.canUseWebFirestoreSdk(uid)) return;
+    if (getTestTransport()) return;
+    try {
+      const counts = offlineRoomDb.getCounts(uid);
+      const reg = offlineRoomDb.getOrCreateDeviceRegistration(uid);
+      await setDoc(
+        doc(db, 'users', uid, 'syncMetadata', 'status'),
+        sanitizeForFirestore({
+          ownerUid: uid,
+          lastSyncedAt: Date.now(),
+          deletionGeneration: offlineRoomDb.getDeletionGeneration(uid),
+          pendingCount: counts.pending,
+          failedCount: counts.failed,
+          syncedCount: counts.synced,
+          lastDeviceId: reg?.deviceId || '',
+          updatedAt: Date.now(),
+        }),
+        { merge: true }
+      );
+    } catch {
+      // ignore non-blocking syncMetadata write errors
+    }
+  }
+
   private async uploadSingleRoomRecord(uid: string, rec: OfflineRoomRecord): Promise<void> {
     if (!this.isAuthorizedFirebaseUser(uid) || rec.ownerUid !== uid) {
       void securityAuditLogger.record(
@@ -2041,19 +2125,33 @@ class SyncEngine {
       const isPermanentDelete = Boolean(
         rec.payload && typeof rec.payload === 'object' && rec.payload.permanentlyDeleted === true
       );
+      if (!isPermanentDelete && offlineRoomDb.hasTombstone(uid, modName, rec.recordId)) {
+        return;
+      }
       await this.deleteEnvelopeFromFirestore(uid, modName, safeId, {
         permanentlyDeleted: isPermanentDelete,
         updatedAt: rec.updatedAt,
         version: rec.version,
       });
+      if (isPermanentDelete && rec.operationId) {
+        offlineRoomDb.updateQueueOperationStatus(uid, rec.operationId, 'completed');
+      }
       if (typeof window !== 'undefined') {
         localStorage.removeItem(`ghaule_synced_v_${uid}_${rec.module}_${rec.recordId}`);
       }
       return;
     }
 
+    // Never upload a stale CREATE/UPDATE over a permanent deletion tombstone
+    if (offlineRoomDb.hasTombstone(uid, modName, rec.recordId)) {
+      if (rec.operationId) {
+        offlineRoomDb.updateQueueOperationStatus(uid, rec.operationId, 'cancelled', 'Permanently deleted');
+      }
+      return;
+    }
+
     const now = Date.now();
-    const isRecycleBin = modName === 'recycle_bin';
+    const isRecycleBin = modName === 'recycle_bin' || modName === 'recycleBin';
 
     const rawPayload = isRecycleBin
       ? rec.payload && typeof rec.payload === 'object'
@@ -2078,10 +2176,14 @@ class SyncEngine {
       recordId: rec.recordId,
       payload: rawPayload,
       version: rec.version,
+      createdAt: rec.createdAt,
       updatedAt: rec.updatedAt,
       syncedAt: now,
       action: 'set',
       deleted: false,
+      operationId: rec.operationId,
+      deletionGeneration: rec.deletionGeneration ?? offlineRoomDb.getDeletionGeneration(uid),
+      syncStatus: 'Synced to Cloud',
       deletedAtSentinel: isRecycleBin
         ? getTestTransport()
           ? coerceFiniteTimestamp(rawPayload?.deletedAt, now)
@@ -2090,6 +2192,36 @@ class SyncEngine {
     });
 
     await this.writeEnvelopeToFirestore(uid, modName, safeId, envelope);
+    if (rec.operationId) {
+      offlineRoomDb.updateQueueOperationStatus(uid, rec.operationId, 'completed');
+    }
+    if (!isRecycleBin && modName !== 'settings' && modName !== 'syncMetadata' && !getTestTransport()) {
+      const matchedVh = offlineRoomDb
+        .getVersionHistory(uid, modName, rec.recordId)
+        .find((v) => v.operationId === rec.operationId || v.version === (rec.version || 1));
+      const versionId = matchedVh?.versionId || `vh_${safeId}_v${rec.version || 1}_${now}`;
+      void setDoc(
+        doc(db, 'users', uid, 'versionHistory', versionId),
+        sanitizeForFirestore({
+          versionId,
+          ownerUid: uid,
+          moduleName: modName,
+          recordId: rec.recordId,
+          recordName: matchedVh?.recordName || `${modName} #${rec.recordId.slice(0, 12)}`,
+          version: rec.version || 1,
+          operationType: matchedVh?.operationType || 'UPDATE',
+          operationId: rec.operationId || '',
+          deletionGeneration: rec.deletionGeneration ?? offlineRoomDb.getDeletionGeneration(uid),
+          createdAt: matchedVh?.createdAt || now,
+          previousValues: matchedVh?.previousValues ?? null,
+          updatedValues: matchedVh?.updatedValues ?? rawPayload,
+          snapshot: rawPayload,
+          ...(matchedVh?.restoredFromVersionId
+            ? { restoredFromVersionId: matchedVh.restoredFromVersionId }
+            : {}),
+        })
+      ).catch(() => {});
+    }
   }
 
   private scheduleAutoRetry(uid: string, attempt: number) {
@@ -2162,6 +2294,19 @@ class SyncEngine {
     }
 
     const run = async () => {
+      if (isCurrentDeviceRevoked(currentUid)) {
+        this.lastErrorMessage = 'This device authorization was revoked. Cloud sync is paused.';
+        this.currentStatus = 'error';
+        this.notifyListeners();
+        return;
+      }
+
+      if (await this.checkWriteLock(currentUid)) {
+        this.lastErrorMessage = 'Sync paused while account deletion is in progress.';
+        this.currentStatus = 'pending';
+        this.notifyListeners();
+        return;
+      }
 
       // Migrate legacy-only queue items into Room mirror
       const legacyQueue = this.getLegacyPendingQueue(currentUid);
@@ -2298,7 +2443,9 @@ class SyncEngine {
       }
 
       if (this.isOnline() && this.isAuthorizedFirebaseUser(currentUid)) {
+        offlineRoomDb.touchCurrentDeviceSync(currentUid, Date.now());
         void retryPendingStorageCleanup(currentUid).catch(() => {});
+        void this.updateCloudSyncMetadata(currentUid);
       }
 
       this.notifyListeners();
@@ -2548,6 +2695,10 @@ class SyncEngine {
         const version = Number(raw.version || d._version || 1);
         maxRemoteTs = Math.max(maxRemoteTs, updatedAt);
 
+        if (!isDelete && (raw.deletionStatus === 'permanently_deleted' || offlineRoomDb.hasTombstone(uid, mod, recId))) {
+          continue;
+        }
+
         offlineRoomDb.upsertRemoteSynced({
           ownerUid: uid,
           module: mod,
@@ -2562,7 +2713,7 @@ class SyncEngine {
 
         result.pulledCount += 1;
 
-        if (mod === 'recycle_bin') {
+        if (mod === 'recycle_bin' || mod === 'recycleBin') {
           result.recycleBin!.push({ recordId: recId, data: d, isDelete });
           applyRemoteRecycleBinEnvelope(uid, recId, d, isDelete);
           continue;
@@ -2575,7 +2726,8 @@ class SyncEngine {
 
         if (
           isPermanentlyDeletedTombstone(uid, mod, recId) ||
-          isRecordActiveInRecycleBin(uid, mod, recId, updatedAt)
+          isRecordActiveInRecycleBin(uid, mod, recId, updatedAt) ||
+          offlineRoomDb.hasTombstone(uid, mod, recId)
         ) {
           continue;
         }
@@ -2670,6 +2822,11 @@ class SyncEngine {
 
       if (maxRemoteTs > modifiedAfterMs) {
         this.setLastPullTimestamp(uid, maxRemoteTs);
+      }
+
+      // Sync Version History snapshots across devices when using live Cloud Firestore
+      if (!testTransport && !this.isOfflineModeSafe() && auth.currentUser?.uid === uid) {
+        await this.pullVersionHistoryFromCloud(uid).catch(() => 0);
       }
 
       const counts = offlineRoomDb.getCounts(uid);
@@ -2832,15 +2989,25 @@ class SyncEngine {
     this.cancelAndIsolateForAccountSwitch(uid);
 
     let deletedDocs = 0;
-    const allModulesToPurge = [
-      ...USER_SYNC_MODULES,
-      'sharedHisabIndex',
-      'savedSharedHisab',
-      'photos',
-      'backups',
-      'securityAuditLogs',
-      'profile',
-    ];
+    const allModulesToPurge = Array.from(
+      new Set([
+        ...USER_SYNC_MODULES,
+        'sharedHisabIndex',
+        'savedSharedHisab',
+        'photos',
+        'backups',
+        'securityAuditLogs',
+        'auditLogs',
+        'versionHistory',
+        'devices',
+        'syncMetadata',
+        'recycleBin',
+        'invoices',
+        'incomeExpense',
+        'goldSilver',
+        'profile',
+      ])
+    );
     const testTransport = getTestTransport();
 
     if (this.isOnline()) {
@@ -2925,6 +3092,135 @@ class SyncEngine {
     this.notifyListeners();
 
     return { deletedDocs, deletedFiles };
+  }
+
+  /**
+   * Pulls Version History entries from `users/{uid}/versionHistory` safely,
+   * respecting Permanent Deletion tombstones.
+   */
+  public async pullVersionHistoryFromCloud(uid: string): Promise<number> {
+    if (!uid || uid.startsWith('guest_') || !this.isOnline() || !this.isAuthorizedFirebaseUser(uid)) {
+      return 0;
+    }
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'users', uid, 'versionHistory'), orderBy('createdAt', 'desc'), limit(200))
+      );
+      if (snap.empty) return 0;
+      const remoteEntries: VersionHistoryEntry[] = [];
+      snap.forEach((d) => {
+        const v = d.data() || {};
+        if (!v.recordId || !v.moduleName) return;
+        if (v.ownerUid && v.ownerUid !== uid) return;
+        remoteEntries.push({
+          versionId: String(v.versionId || d.id),
+          ownerUid: uid,
+          recordId: String(v.recordId),
+          recordName: typeof v.recordName === 'string' ? v.recordName : undefined,
+          moduleName: String(v.moduleName),
+          version: Number(v.version || 1),
+          operationType: (v.operationType || 'UPDATE') as VersionHistoryEntry['operationType'],
+          operationId: String(v.operationId || d.id),
+          deletionGeneration: typeof v.deletionGeneration === 'number' ? v.deletionGeneration : undefined,
+          previousValues: v.previousValues ?? null,
+          updatedValues: v.updatedValues ?? v.snapshot,
+          snapshot: v.snapshot ?? v.updatedValues,
+          createdAt: Number(v.createdAt || Date.now()),
+          ...(v.restoredFromVersionId ? { restoredFromVersionId: String(v.restoredFromVersionId) } : {}),
+        });
+      });
+      return offlineRoomDb.upsertRemoteVersionHistory(uid, remoteEntries);
+    } catch {
+      return 0;
+    }
+  }
+
+  private isOfflineModeSafe(): boolean {
+    return (
+      Boolean((globalThis as any).__GHAULE_OFFLINE_TEST__) ||
+      (typeof navigator !== 'undefined' && navigator.onLine === false)
+    );
+  }
+
+  /**
+   * Computes live 13-KPI metrics for the Data Manager Dashboard without fabricated numbers.
+   */
+  public getDataManagerDashboardMetrics(uid: string): DataManagerDashboardMetrics {
+    const cleanUid = String(uid || '').trim();
+    const isGuest = !cleanUid || cleanUid.startsWith('guest_');
+    const isOnline = this.isOnline();
+    const roomRecords = isGuest
+      ? offlineRoomDb.getGuestLocalRecords(cleanUid)
+      : offlineRoomDb.getRecordsForUid(cleanUid);
+    const activeLocal = roomRecords.filter((r) => !r.deleted && r.module !== 'recycle_bin');
+    const queue = isGuest ? [] : offlineRoomDb.getSyncQueue(cleanUid);
+    const counts = offlineRoomDb.getCounts(isGuest ? null : cleanUid);
+    const pendingUploadsCount = Math.max(
+      counts.pending,
+      queue.filter((q) => q.status === 'pending' || q.status === 'processing').length
+    );
+    const failedOperationsCount = Math.max(
+      counts.failed,
+      queue.filter((q) => q.status === 'failed').length
+    );
+    const recycleBinItemsCount = getRecycleBinItems({ uid: cleanUid || 'guest_local' }).length;
+    const versionHistoryCount = isGuest ? 0 : offlineRoomDb.getVersionHistory(cleanUid).length;
+    const devices = isGuest ? [] : offlineRoomDb.getDeviceListForUid(cleanUid);
+    const activeDevices = devices.filter(
+      (d) => d.authorized !== false && d.deviceStatus !== 'revoked'
+    );
+    const cachedStorage = cleanUid ? getCachedStorageReport(cleanUid) : null;
+    const migrationReport = cleanUid ? getLatestMigrationReport(cleanUid) : null;
+    const schemaVersion = cleanUid ? getCurrentMdmSchemaVersion(cleanUid) : 3;
+
+    let localDatabaseSizeBytes = cachedStorage?.local.totalBytes || 0;
+    if (!cachedStorage && typeof localStorage !== 'undefined' && cleanUid) {
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const k = localStorage.key(i);
+        if (!k) continue;
+        const belongs = isGuest
+          ? k.startsWith('ghaule_gst_') || k.startsWith('ghaule_guest_')
+          : k.startsWith(`ghaule_u_${cleanUid}_`) || k.includes(`_${cleanUid}`);
+        if (belongs) {
+          localDatabaseSizeBytes += (k.length + (localStorage.getItem(k)?.length || 0)) * 2;
+        }
+      }
+    }
+
+    const totalCloudRecords =
+      cachedStorage?.cloud.recordCount ??
+      roomRecords.filter((r) => !r.deleted && r.syncState === 'SYNCED').length;
+    const cloudStorageUsedBytes = cachedStorage?.cloud.totalBytes || 0;
+    const lastBackupTimestamp = isGuest ? null : this.getLastBackupTimestamp(cleanUid);
+
+    let accountMigrationStatus: DataManagerDashboardMetrics['accountMigrationStatus'] = 'Up to Date';
+    if (migrationReport?.status === 'needs_attention' || migrationReport?.status === 'failed') {
+      accountMigrationStatus = 'Needs Attention';
+    } else if (migrationReport?.status === 'completed' && migrationReport.migratedCount > 0) {
+      accountMigrationStatus = 'Migrated';
+    } else if (!migrationReport && !isGuest) {
+      accountMigrationStatus = 'Pending';
+    }
+
+    return {
+      ownerUid: cleanUid || 'guest',
+      isOnline,
+      totalLocalRecords: activeLocal.length,
+      totalCloudRecords,
+      pendingUploadsCount,
+      failedOperationsCount,
+      recycleBinItemsCount,
+      versionHistoryCount,
+      registeredDevicesCount: activeDevices.length,
+      maxDevicesAllowed: MAX_ACTIVE_DEVICES_PER_ACCOUNT,
+      lastSuccessfulSyncAt: this.lastSyncedTime || null,
+      lastBackupTimestamp,
+      localDatabaseSizeBytes,
+      cloudStorageUsedBytes,
+      cloudStorageIsEstimated: true,
+      accountMigrationStatus,
+      schemaVersion,
+    };
   }
 
   /** Backward-compatible alias */

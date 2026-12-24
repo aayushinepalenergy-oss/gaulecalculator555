@@ -4,17 +4,30 @@
  * and Node unit tests (no Firebase Admin runtime side effects).
  */
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.ALLOWED_CLOUD_MODULES = exports.SUPER_ADMIN_ROLE_CLAIM = exports.PRIMARY_SUPER_ADMIN_EMAIL = void 0;
+exports.MAX_ACTIVE_DEVICES_PER_UID = exports.ALLOWED_SYNC_OPERATION_TYPES = exports.ALLOWED_CLOUD_MODULES = exports.SUPER_ADMIN_ROLE_CLAIM = exports.PRIMARY_SUPER_ADMIN_EMAIL = void 0;
 exports.inspectSuperAdminAuthCaller = inspectSuperAdminAuthCaller;
 exports.isAuthorizedSuperAdminCaller = isAuthorizedSuperAdminCaller;
 exports.validateGovernanceUpdatePayload = validateGovernanceUpdatePayload;
 exports.validateVerificationUpdatePayload = validateVerificationUpdatePayload;
 exports.getKathmanduDateKeyServer = getKathmanduDateKeyServer;
 exports.validateRecordOwnership = validateRecordOwnership;
+exports.validateSyncOperationPayload = validateSyncOperationPayload;
+exports.evaluateDeviceRegistrationLimit = evaluateDeviceRegistrationLimit;
+exports.haveMeaningfulBusinessFieldsChanged = haveMeaningfulBusinessFieldsChanged;
+exports.validateBackupMetadataPayload = validateBackupMetadataPayload;
 exports.PRIMARY_SUPER_ADMIN_EMAIL = 'gaulecalculator@gmail.com';
-exports.SUPER_ADMIN_ROLE_CLAIM = 'super_admin';
+exports.SUPER_ADMIN_ROLE_CLAIM = 'admin';
 exports.ALLOWED_CLOUD_MODULES = new Set([
     'profile',
+    'invoices',
+    'incomeExpense',
+    'goldSilver',
+    'recycleBin',
+    'versionHistory',
+    'devices',
+    'syncMetadata',
+    'auditLogs',
+    'notifications',
     'notes',
     'history',
     'calculations',
@@ -50,47 +63,45 @@ function inspectSuperAdminAuthCaller(auth) {
     const uid = String(auth?.uid || '').trim();
     const email = String(auth?.token?.email || '').trim().toLowerCase();
     const emailVerified = auth?.token?.email_verified === true;
-    const hasSuperAdminClaim = auth?.token?.role === exports.SUPER_ADMIN_ROLE_CLAIM;
+    const hasAdminClaim = auth?.token?.role === exports.SUPER_ADMIN_ROLE_CLAIM;
     if (!auth || !uid || uid.startsWith('guest_')) {
         return {
             authorized: false,
             status: 'unauthenticated',
             uid,
             email,
-            hasSuperAdminClaim,
-            reason: 'Authenticated non-guest Super Admin session required.',
+            hasSuperAdminClaim: hasAdminClaim,
+            reason: 'Authenticated non-guest Admin session required.',
         };
     }
-    if (hasSuperAdminClaim && email !== exports.PRIMARY_SUPER_ADMIN_EMAIL) {
+    if (hasAdminClaim && email !== exports.PRIMARY_SUPER_ADMIN_EMAIL) {
         return {
             authorized: false,
             status: 'email_mismatch',
             uid,
             email,
             hasSuperAdminClaim: true,
-            reason: `Security alert: role=super_admin claim detected on unauthorized email (${email || 'missing'}).`,
+            reason: `Security alert: role=admin claim detected on unauthorized email (${email || 'missing'}).`,
         };
     }
     if (!emailVerified) {
         return {
             authorized: false,
-            status: hasSuperAdminClaim ? 'email_mismatch' : 'unverified_email',
+            status: hasAdminClaim ? 'email_mismatch' : 'unverified_email',
             uid,
             email,
-            hasSuperAdminClaim,
-            reason: 'Verified Google email required for Super Admin authorization.',
+            hasSuperAdminClaim: hasAdminClaim,
+            reason: 'Verified Google email required for Admin authorization.',
         };
     }
-    if (email !== exports.PRIMARY_SUPER_ADMIN_EMAIL || !hasSuperAdminClaim) {
+    if (email !== exports.PRIMARY_SUPER_ADMIN_EMAIL) {
         return {
             authorized: false,
             status: 'missing_claim',
             uid,
             email,
-            hasSuperAdminClaim,
-            reason: email === exports.PRIMARY_SUPER_ADMIN_EMAIL
-                ? 'Super Admin custom claim (role=super_admin) is missing from ID token.'
-                : 'Caller is not the authorized Super Admin account.',
+            hasSuperAdminClaim: false,
+            reason: 'Caller is not the authorized Admin account.',
         };
     }
     return {
@@ -99,7 +110,7 @@ function inspectSuperAdminAuthCaller(auth) {
         uid,
         email,
         hasSuperAdminClaim: true,
-        reason: 'Verified Super Admin caller.',
+        reason: 'Verified Admin caller.',
     };
 }
 function isAuthorizedSuperAdminCaller(auth) {
@@ -216,5 +227,177 @@ function validateRecordOwnership(callerUid, input) {
         return { ok: false, error: 'Payload ownerUid spoofing rejected.' };
     }
     return { ok: true };
+}
+exports.ALLOWED_SYNC_OPERATION_TYPES = new Set([
+    'CREATE',
+    'UPDATE',
+    'SOFT_DELETE',
+    'RESTORE',
+    'PERMANENT_DELETE',
+    'VERSION_RESTORE',
+    'ACCOUNT_DELETE',
+]);
+function validateSyncOperationPayload(callerUid, input) {
+    const base = validateRecordOwnership(callerUid, input);
+    if (!base.ok)
+        return base;
+    const body = input;
+    const operationType = typeof body.operationType === 'string' ? body.operationType.trim() : 'UPDATE';
+    if (!exports.ALLOWED_SYNC_OPERATION_TYPES.has(operationType)) {
+        return { ok: false, error: `Unsupported operationType: ${operationType}` };
+    }
+    const operationId = typeof body.operationId === 'string' ? body.operationId.trim() : '';
+    if (operationId && !/^[a-zA-Z0-9_.\-:]{4,160}$/.test(operationId)) {
+        return { ok: false, error: 'Invalid operationId.' };
+    }
+    if (body.deletionGeneration !== undefined && Number(body.deletionGeneration) < 0) {
+        return { ok: false, error: 'Invalid deletionGeneration.' };
+    }
+    return { ok: true };
+}
+exports.MAX_ACTIVE_DEVICES_PER_UID = 5;
+function evaluateDeviceRegistrationLimit(existingDevices, incoming) {
+    const deviceId = String(incoming.deviceId || '').trim();
+    const activeDevices = existingDevices.filter((d) => d && d.deviceId && d.authorized !== false && d.deviceStatus !== 'revoked');
+    const existingTarget = existingDevices.find((d) => d && d.deviceId === deviceId);
+    if (existingTarget) {
+        if (existingTarget.authorized === false || existingTarget.deviceStatus === 'revoked') {
+            return {
+                allowed: false,
+                limitReached: false,
+                alreadyRegistered: true,
+                revoked: true,
+                maxDevices: exports.MAX_ACTIVE_DEVICES_PER_UID,
+                activeDevices,
+                error: 'This device was revoked.',
+            };
+        }
+        return {
+            allowed: true,
+            limitReached: false,
+            alreadyRegistered: true,
+            revoked: false,
+            maxDevices: exports.MAX_ACTIVE_DEVICES_PER_UID,
+            activeDevices,
+        };
+    }
+    if (activeDevices.length < exports.MAX_ACTIVE_DEVICES_PER_UID) {
+        return {
+            allowed: true,
+            limitReached: false,
+            alreadyRegistered: false,
+            revoked: false,
+            maxDevices: exports.MAX_ACTIVE_DEVICES_PER_UID,
+            activeDevices,
+        };
+    }
+    const replaceId = String(incoming.replaceDeviceId || '').trim();
+    const confirmReplace = Boolean(incoming.confirmReplace);
+    if (replaceId && confirmReplace) {
+        const candidate = activeDevices.find((d) => d.deviceId === replaceId);
+        if (candidate) {
+            return {
+                allowed: true,
+                limitReached: false,
+                alreadyRegistered: false,
+                revoked: false,
+                maxDevices: exports.MAX_ACTIVE_DEVICES_PER_UID,
+                revokeDeviceId: candidate.deviceId,
+                activeDevices,
+            };
+        }
+    }
+    return {
+        allowed: false,
+        limitReached: true,
+        alreadyRegistered: false,
+        revoked: false,
+        maxDevices: exports.MAX_ACTIVE_DEVICES_PER_UID,
+        activeDevices,
+        error: `Maximum ${exports.MAX_ACTIVE_DEVICES_PER_UID} active phones reached. Please choose an existing device to revoke.`,
+    };
+}
+const VOLATILE_DIFF_KEYS = new Set([
+    'updatedAt',
+    'syncedAt',
+    'serverUpdatedAt',
+    'createdAt',
+    '_version',
+    'version',
+    'operationId',
+    'syncStatus',
+    'deletionGeneration',
+    'lastEditedAt',
+    'lastSyncAt',
+]);
+function canonicalizeBusinessValue(val) {
+    if (val === null || val === undefined)
+        return null;
+    if (typeof val !== 'object')
+        return val;
+    if (Array.isArray(val))
+        return val.map(canonicalizeBusinessValue);
+    const obj = val;
+    const out = {};
+    for (const key of Object.keys(obj).sort()) {
+        if (VOLATILE_DIFF_KEYS.has(key))
+            continue;
+        const v = obj[key];
+        if (v === undefined)
+            continue;
+        out[key] = canonicalizeBusinessValue(v);
+    }
+    return out;
+}
+function haveMeaningfulBusinessFieldsChanged(prevObj, nextObj) {
+    if (!prevObj && !nextObj)
+        return false;
+    if (!prevObj || !nextObj)
+        return true;
+    return (JSON.stringify(canonicalizeBusinessValue(prevObj)) !==
+        JSON.stringify(canonicalizeBusinessValue(nextObj)));
+}
+function validateBackupMetadataPayload(callerUid, input) {
+    if (!callerUid || callerUid.startsWith('guest_')) {
+        return { ok: false, error: 'Authenticated non-guest owner account required.' };
+    }
+    if (!input || typeof input !== 'object') {
+        return { ok: false, error: 'Backup metadata payload is required.' };
+    }
+    const body = input;
+    const ownerUid = typeof body.ownerUid === 'string' && body.ownerUid.trim() ? body.ownerUid.trim() : callerUid;
+    if (ownerUid !== callerUid) {
+        return { ok: false, error: 'Backup ownership mismatch rejected.' };
+    }
+    const backupId = typeof body.backupId === 'string' ? body.backupId.trim() : '';
+    if (!backupId || !/^[a-zA-Z0-9_.\-:]{3,160}$/.test(backupId)) {
+        return { ok: false, error: 'Invalid backupId.' };
+    }
+    const checksum = typeof body.checksum === 'string' ? body.checksum.trim() : '';
+    if (!checksum || !/^[a-zA-Z0-9_\-:]{8,128}$/.test(checksum)) {
+        return { ok: false, error: 'Valid backup checksum is required.' };
+    }
+    const storagePath = typeof body.storagePath === 'string' ? body.storagePath.trim() : '';
+    if (!storagePath.startsWith(`users/${callerUid}/backups/`)) {
+        return { ok: false, error: 'Invalid backup storagePath namespace.' };
+    }
+    const sizeBytes = Math.max(0, Number(body.sizeBytes || 0));
+    const recordCount = Math.max(0, Number(body.recordCount || 0));
+    const rawTrigger = String(body.triggerType || 'manual');
+    const triggerType = (['manual', 'auto_24h', 'pre_migration', 'major_change'].includes(rawTrigger)
+        ? rawTrigger
+        : 'manual');
+    return {
+        ok: true,
+        sanitized: {
+            backupId,
+            ownerUid,
+            checksum,
+            sizeBytes,
+            recordCount,
+            storagePath,
+            triggerType,
+        },
+    };
 }
 //# sourceMappingURL=validation.js.map

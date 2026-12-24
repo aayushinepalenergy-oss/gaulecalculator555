@@ -595,7 +595,15 @@ async function blobToBase64(blob: Blob): Promise<string> {
 }
 
 function triggerBrowserBlobDownload(blob: Blob, filename: string): void {
-  if (typeof document === 'undefined') return;
+  if (
+    typeof document === 'undefined' ||
+    typeof document.createElement !== 'function' ||
+    !document.body ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    return;
+  }
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;

@@ -43,8 +43,6 @@ class GauleApplication : Application() {
         }
 
         val appContext = applicationContext
-        val fromGoogleServices = false
-        val hasFirebaseApp = false
 
         startupExecutor.execute {
             runCatching {
@@ -53,7 +51,56 @@ class GauleApplication : Application() {
                 GauleErrorManager.recordPrivateDiagnostic(appContext, "app_startup_room", t)
             }
 
+            val fromGoogleServices = FirebaseApp.getApps(appContext).isNotEmpty()
+            val hasFirebaseApp = if (fromGoogleServices) {
+                true
+            } else if (
+                BuildConfig.FIREBASE_API_KEY.isNotBlank() &&
+                BuildConfig.FIREBASE_APP_ID.isNotBlank() &&
+                BuildConfig.FIREBASE_PROJECT_ID.isNotBlank()
+            ) {
+                runCatching {
+                    val options = FirebaseOptions.Builder()
+                        .setApiKey(BuildConfig.FIREBASE_API_KEY)
+                        .setApplicationId(BuildConfig.FIREBASE_APP_ID)
+                        .setProjectId(BuildConfig.FIREBASE_PROJECT_ID)
+                        .apply {
+                            if (BuildConfig.FIREBASE_STORAGE_BUCKET.isNotBlank()) {
+                                setStorageBucket(BuildConfig.FIREBASE_STORAGE_BUCKET)
+                            }
+                            if (BuildConfig.FIREBASE_SENDER_ID.isNotBlank()) {
+                                setGcmSenderId(BuildConfig.FIREBASE_SENDER_ID)
+                            }
+                        }
+                        .build()
+                    FirebaseApp.initializeApp(appContext, options)
+                    true
+                }.onFailure { t ->
+                    GauleErrorManager.recordPrivateDiagnostic(appContext, "firebase_init_fallback", t)
+                }.getOrDefault(false)
+            } else {
+                false
+            }
+
             if (hasFirebaseApp) {
+                runCatching {
+                    val firestore = GauleFirebaseProvider.getFirestore()
+                    val cacheSettings = PersistentCacheSettings.newBuilder()
+                        .setSizeBytes(FirebaseFirestoreSettings.CACHE_SIZE_UNLIMITED)
+                        .build()
+                    firestore.firestoreSettings = FirebaseFirestoreSettings.Builder()
+                        .setLocalCacheSettings(cacheSettings)
+                        .build()
+                }.onFailure { t ->
+                    GauleErrorManager.recordPrivateDiagnostic(appContext, "firestore_cache_settings", t)
+                }
+
+                runCatching {
+                    OfflineCloudSyncWorker.schedulePeriodicSync(appContext)
+                }.onFailure { t ->
+                    GauleErrorManager.recordPrivateDiagnostic(appContext, "workmanager_schedule", t)
+                }
+
                 if (fromGoogleServices && !BuildConfig.DEBUG) {
                     runCatching {
                         val appCheck = FirebaseAppCheck.getInstance()

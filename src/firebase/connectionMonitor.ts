@@ -51,7 +51,7 @@ class FirebaseConnectionMonitor {
       this.state = 'offline';
     }
     this.initListeners();
-    if ((globalThis as any).__GHAULE_ENABLE_LIVE_CONNECTION_TEST__ === true) {
+    if (typeof window !== 'undefined' && !(globalThis as any).__GHAULE_OFFLINE_TEST__) {
       this.startHeartbeat();
     }
   }
@@ -82,10 +82,8 @@ class FirebaseConnectionMonitor {
       this.retryAttempt = 0;
       this.state = 'connected';
       this.notify();
-      if ((globalThis as any).__GHAULE_ENABLE_LIVE_CONNECTION_TEST__ === true) {
-        enableFirestoreNetwork().catch(() => {});
-        this.scheduleReconnect(200);
-      }
+      enableFirestoreNetwork().catch(() => {});
+      this.scheduleReconnect(200);
     }
   }
 
@@ -97,10 +95,8 @@ class FirebaseConnectionMonitor {
       this.retryAttempt = 0;
       this.state = 'connected';
       this.notify();
-      if ((globalThis as any).__GHAULE_ENABLE_LIVE_CONNECTION_TEST__ === true) {
-        enableFirestoreNetwork().catch(() => {});
-        this.scheduleReconnect(200);
-      }
+      enableFirestoreNetwork().catch(() => {});
+      this.scheduleReconnect(200);
     });
 
     window.addEventListener('offline', () => {
@@ -157,11 +153,8 @@ class FirebaseConnectionMonitor {
    * Probe Firestore connectivity with latency measurement
    */
   public async probeConnection(forceRefresh = false): Promise<boolean> {
-    if ((globalThis as any).__GHAULE_ENABLE_LIVE_CONNECTION_TEST__ !== true) {
-      this.state = 'offline';
-      this.latencyMs = null;
-      this.notify();
-      return false;
+    if (typeof window === 'undefined') {
+      return this.isEffectivelyOnline();
     }
 
     if (!this.isEffectivelyOnline()) {

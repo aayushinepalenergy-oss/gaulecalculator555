@@ -18,6 +18,7 @@ import {
   LogIn,
   LogOut,
   Megaphone,
+  Database,
 } from 'lucide-react';
 import { Language, Currency, UserProfile } from '../types';
 import { ALL_CALCULATORS } from '../data/calculatorList';
@@ -243,6 +244,27 @@ export const NavigationDrawer: React.FC<NavigationDrawerProps> = ({
             ) : (
               <ChevronRight className="w-4 h-4 text-[#68758A] dark:text-[#94A3B8] shrink-0" />
             )}
+          </button>
+
+          <button
+            type="button"
+            data-testid="drawer-data-manager-btn"
+            onClick={() => handleNav('data_manager_dashboard')}
+            className={navLinkClass(currentView === 'data_manager_dashboard')}
+          >
+            <span className="flex items-center gap-3 min-w-0">
+              <Database className="w-4.5 h-4.5 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" />
+              <span className="truncate">
+                {pick5(language, {
+                  en: 'Data Manager',
+                  hi: 'डेटा मैनेजर',
+                  bho: 'डेटा मैनेजर',
+                  mai: 'डेटा मैनेजर',
+                  ne: 'डेटा प्रबन्धक',
+                })}
+              </span>
+            </span>
+            <ChevronRight className="w-4 h-4 text-[#68758A] dark:text-[#94A3B8] shrink-0" />
           </button>
 
           <button type="button" onClick={() => handleNav('settings')} className={navLinkClass(currentView === 'settings')}>

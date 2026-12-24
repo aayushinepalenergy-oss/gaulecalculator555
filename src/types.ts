@@ -93,6 +93,13 @@ export interface ByajLedgerEntry {
   note?: string;
   payments: ByajPayment[];
   isSettled?: boolean;
+  settledDate?: string; // YYYY-MM-DD when settled
+  autoAddDaily?: boolean; // Default true: auto-add daily interest at 12:01 AM
+  autoAddTime?: string; // HH:mm in 24h local time, default '00:01' (12:01 AM)
+  lastAutoAccrualDate?: string; // YYYY-MM-DD of latest accrued date
+  autoAccruedDays?: number;
+  autoAccruedInterest?: number;
+  pausedAtDate?: string; // YYYY-MM-DD when auto-add was paused
   createdAt: number;
   updatedAt: number;
 }

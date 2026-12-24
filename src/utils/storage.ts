@@ -3,8 +3,19 @@ import { authManager } from './authManager';
 import { syncEngine } from '../firebase/syncEngine';
 import { formatDateToBS } from './nepaliCalendar';
 import { getActiveUserSlipIdentity } from './userIdentityHelper';
-import { moveToRecycleBin } from './recycleBinEngine';
+import {
+  moveToRecycleBin,
+  isPermanentlyDeletedTombstone,
+  isRecordActiveInRecycleBin,
+} from './recycleBinEngine';
 import { offlineRoomDb } from './offlineRoomDb';
+import {
+  DEFAULT_BYAJ_AUTO_TIME,
+  calculateByajEntryMetrics,
+  computeByajCutoffIso,
+  getLocalTodayIso,
+  normalizeByajAutoTime,
+} from './byajAutoEngine';
 
 function persistRecordForActiveUser(
   module: string,
@@ -389,24 +400,45 @@ export function saveByajLedgerEntry(
 ): ByajLedgerEntry {
   const entries = getStoredByajLedger();
   const now = Date.now();
+  const nowDate = new Date(now);
+  const autoAddDaily = entry.autoAddDaily ?? true;
+  const autoAddTime = normalizeByajAutoTime(entry.autoAddTime);
   let updatedEntry: ByajLedgerEntry;
 
   if (id) {
     const existing = entries.find((e) => e.id === id);
-    updatedEntry = {
+    const draft: ByajLedgerEntry = {
       ...entry,
+      autoAddDaily,
+      autoAddTime,
       id,
       createdAt: existing ? existing.createdAt : now,
       updatedAt: now,
     };
+    const m = calculateByajEntryMetrics(draft, nowDate);
+    updatedEntry = {
+      ...draft,
+      lastAutoAccrualDate: m.cutoffIso,
+      autoAccruedDays: m.totalDays,
+      autoAccruedInterest: m.totalAccruedInterest,
+    };
     const updated = entries.map((e) => (e.id === id ? updatedEntry : e));
     localStorage.setItem(getKey(BASE_KEYS.BYAJ_LEDGER), JSON.stringify(updated));
   } else {
-    updatedEntry = {
+    const draft: ByajLedgerEntry = {
       ...entry,
+      autoAddDaily,
+      autoAddTime,
       id: `byaj_${now}_${Math.random().toString(36).substr(2, 5)}`,
       createdAt: now,
       updatedAt: now,
+    };
+    const m = calculateByajEntryMetrics(draft, nowDate);
+    updatedEntry = {
+      ...draft,
+      lastAutoAccrualDate: m.cutoffIso,
+      autoAccruedDays: m.totalDays,
+      autoAccruedInterest: m.totalAccruedInterest,
     };
     const updated = [updatedEntry, ...entries];
     localStorage.setItem(getKey(BASE_KEYS.BYAJ_LEDGER), JSON.stringify(updated));
@@ -488,10 +520,16 @@ export function toggleByajSettled(entryId: string): ByajLedgerEntry | null {
   const target = entries.find((e) => e.id === entryId);
   if (!target) return null;
 
+  const nowDate = new Date();
+  const nextSettled = !target.isSettled;
+  const currentMetrics = calculateByajEntryMetrics(target, nowDate);
   const updatedEntry: ByajLedgerEntry = {
     ...target,
-    isSettled: !target.isSettled,
-    updatedAt: Date.now(),
+    isSettled: nextSettled,
+    settledDate: nextSettled ? currentMetrics.cutoffIso || getLocalTodayIso(nowDate) : undefined,
+    autoAccruedDays: currentMetrics.totalDays,
+    autoAccruedInterest: currentMetrics.totalAccruedInterest,
+    updatedAt: nowDate.getTime(),
   };
 
   const updated = entries.map((e) => (e.id === entryId ? updatedEntry : e));
@@ -500,6 +538,143 @@ export function toggleByajSettled(entryId: string): ByajLedgerEntry | null {
   persistRecordForActiveUser('savedRecords', updatedEntry.id, updatedEntry, 'set');
 
   return updatedEntry;
+}
+
+export function toggleByajAutoAdd(
+  entryId: string,
+  enabled: boolean,
+  now: Date = new Date()
+): ByajLedgerEntry | null {
+  const entries = getStoredByajLedger();
+  const target = entries.find((e) => e.id === entryId);
+  if (!target) return null;
+
+  const scheduledTime = normalizeByajAutoTime(target.autoAddTime || DEFAULT_BYAJ_AUTO_TIME);
+  const currentMetrics = calculateByajEntryMetrics(target, now);
+  const draft: ByajLedgerEntry = {
+    ...target,
+    autoAddDaily: enabled,
+    autoAddTime: scheduledTime,
+    pausedAtDate: enabled ? undefined : currentMetrics.cutoffIso,
+    updatedAt: now.getTime(),
+  };
+  const nextMetrics = calculateByajEntryMetrics(draft, now);
+  const updatedEntry: ByajLedgerEntry = {
+    ...draft,
+    lastAutoAccrualDate: nextMetrics.cutoffIso,
+    autoAccruedDays: nextMetrics.totalDays,
+    autoAccruedInterest: nextMetrics.totalAccruedInterest,
+  };
+
+  const updated = entries.map((e) => (e.id === entryId ? updatedEntry : e));
+  localStorage.setItem(getKey(BASE_KEYS.BYAJ_LEDGER), JSON.stringify(updated));
+  persistRecordForActiveUser('savedRecords', updatedEntry.id, updatedEntry, 'set');
+  return updatedEntry;
+}
+
+export function updateByajAutoAddTime(
+  entryId: string,
+  timeHHMM: string,
+  now: Date = new Date()
+): ByajLedgerEntry | null {
+  const entries = getStoredByajLedger();
+  const target = entries.find((e) => e.id === entryId);
+  if (!target) return null;
+
+  const normalizedTime = normalizeByajAutoTime(timeHHMM);
+  const draft: ByajLedgerEntry = {
+    ...target,
+    autoAddTime: normalizedTime,
+    updatedAt: now.getTime(),
+  };
+  const metrics = calculateByajEntryMetrics(draft, now);
+  const updatedEntry: ByajLedgerEntry = {
+    ...draft,
+    lastAutoAccrualDate: metrics.cutoffIso,
+    autoAccruedDays: metrics.totalDays,
+    autoAccruedInterest: metrics.totalAccruedInterest,
+  };
+
+  const updated = entries.map((e) => (e.id === entryId ? updatedEntry : e));
+  localStorage.setItem(getKey(BASE_KEYS.BYAJ_LEDGER), JSON.stringify(updated));
+  persistRecordForActiveUser('savedRecords', updatedEntry.id, updatedEntry, 'set');
+  return updatedEntry;
+}
+
+let isRunningByajAutoAdd = false;
+
+/**
+ * Runs automatic daily 12:01 AM (00:01) interest accrual across all active
+ * non-settled Byaj ledger entries for the active profile.
+ * Works 100% offline (localStorage + offlineRoomDb) and queues/syncs to Firebase when online.
+ * Idempotent: only persists entries when their accrual cutoff date or accrued amount changes.
+ */
+export function runScheduledByajAutoAdd(now: Date = new Date()): {
+  updatedCount: number;
+  updatedIds: string[];
+} {
+  if (typeof window === 'undefined' || isRunningByajAutoAdd) {
+    return { updatedCount: 0, updatedIds: [] };
+  }
+  isRunningByajAutoAdd = true;
+  try {
+    const entries = getStoredByajLedger();
+    if (entries.length === 0) {
+      return { updatedCount: 0, updatedIds: [] };
+    }
+
+    const updatedIds: string[] = [];
+    const changedEntries: ByajLedgerEntry[] = [];
+    const nextList = entries.map((entry) => {
+      if (entry.isSettled || entry.autoAddDaily === false) {
+        return entry;
+      }
+      const scheduledTime = normalizeByajAutoTime(entry.autoAddTime || DEFAULT_BYAJ_AUTO_TIME);
+      const cutoffIso = computeByajCutoffIso(scheduledTime, now);
+      const metrics = calculateByajEntryMetrics(
+        { ...entry, autoAddDaily: true, autoAddTime: scheduledTime },
+        now
+      );
+
+      const alreadySynced =
+        entry.lastAutoAccrualDate === cutoffIso &&
+        entry.autoAccruedDays === metrics.totalDays &&
+        entry.autoAccruedInterest === metrics.totalAccruedInterest &&
+        entry.autoAddTime === scheduledTime;
+
+      if (alreadySynced) {
+        return entry;
+      }
+
+      const nextEntry: ByajLedgerEntry = {
+        ...entry,
+        autoAddDaily: true,
+        autoAddTime: scheduledTime,
+        lastAutoAccrualDate: cutoffIso,
+        autoAccruedDays: metrics.totalDays,
+        autoAccruedInterest: metrics.totalAccruedInterest,
+        updatedAt: now.getTime(),
+      };
+      updatedIds.push(entry.id);
+      changedEntries.push(nextEntry);
+      return nextEntry;
+    });
+
+    if (changedEntries.length > 0) {
+      localStorage.setItem(getKey(BASE_KEYS.BYAJ_LEDGER), JSON.stringify(nextList));
+      changedEntries.forEach((changed) => {
+        persistRecordForActiveUser('savedRecords', changed.id, changed, 'set');
+      });
+      syncEngine.notifyDataUpdate('byaj');
+    }
+
+    return {
+      updatedCount: changedEntries.length,
+      updatedIds,
+    };
+  } finally {
+    isRunningByajAutoAdd = false;
+  }
 }
 
 export function deleteByajPayment(entryId: string, paymentId: string): ByajLedgerEntry | null {
@@ -559,12 +734,65 @@ export function exportAppData(): string {
 export function importAppData(jsonString: string): boolean {
   try {
     const data = JSON.parse(jsonString);
+    const activeUser = authManager.getCurrentUser();
+    const uid = activeUser?.uid || '';
+    const canFilterUid = Boolean(uid && !uid.startsWith('guest_'));
+
+    const filterList = <T extends { id?: string; updatedAt?: number; timestamp?: number }>(
+      arr: any,
+      cloudModule: string,
+      subType?: string
+    ): T[] => {
+      if (!Array.isArray(arr)) return [];
+      return arr.filter((item: any) => {
+        if (!item || !item.id) return true;
+        const id = String(item.id);
+        const ts = Number(item.updatedAt || item.timestamp || 0);
+        if (canFilterUid) {
+          if (item.ownerUid && item.ownerUid !== uid) return false;
+          if (
+            offlineRoomDb.hasTombstone(uid, cloudModule, id) ||
+            isPermanentlyDeletedTombstone(uid, cloudModule, id) ||
+            (subType ? isPermanentlyDeletedTombstone(uid, subType, id) : false)
+          ) {
+            return false;
+          }
+          if (
+            isRecordActiveInRecycleBin(uid, cloudModule, id, ts) ||
+            (subType ? isRecordActiveInRecycleBin(uid, subType, id, ts) : false)
+          ) {
+            return false;
+          }
+        }
+        return true;
+      });
+    };
+
     if (data.pinned) setStoredPinnedTools(data.pinned);
-    if (data.history) localStorage.setItem(getKey(BASE_KEYS.HISTORY), JSON.stringify(data.history));
-    if (data.notes) localStorage.setItem(getKey(BASE_KEYS.NOTES), JSON.stringify(data.notes));
-    if (data.customers) localStorage.setItem(getKey(BASE_KEYS.CUSTOMERS), JSON.stringify(data.customers));
-    if (data.milkDiary) localStorage.setItem(getKey(BASE_KEYS.MILK_DIARY), JSON.stringify(data.milkDiary));
-    if (data.byajLedger) localStorage.setItem(getKey(BASE_KEYS.BYAJ_LEDGER), JSON.stringify(data.byajLedger));
+    if (Array.isArray(data.history)) {
+      const safeHistory = filterList(data.history, 'history');
+      localStorage.setItem(getKey(BASE_KEYS.HISTORY), JSON.stringify(safeHistory));
+    }
+    if (Array.isArray(data.notes)) {
+      const safeNotes = filterList(data.notes, 'notes');
+      localStorage.setItem(getKey(BASE_KEYS.NOTES), JSON.stringify(safeNotes));
+      safeNotes.forEach((n: any) => n?.id && persistRecordForActiveUser('notes', n.id, n, 'set'));
+    }
+    if (Array.isArray(data.customers)) {
+      const safeCustomers = filterList(data.customers, 'savedRecords', 'customer');
+      localStorage.setItem(getKey(BASE_KEYS.CUSTOMERS), JSON.stringify(safeCustomers));
+      safeCustomers.forEach((c: any) => c?.id && persistRecordForActiveUser('savedRecords', c.id, c, 'set'));
+    }
+    if (Array.isArray(data.milkDiary)) {
+      const safeDiary = filterList(data.milkDiary, 'savedRecords', 'milk_diary');
+      localStorage.setItem(getKey(BASE_KEYS.MILK_DIARY), JSON.stringify(safeDiary));
+      safeDiary.forEach((m: any) => m?.id && persistRecordForActiveUser('savedRecords', m.id, m, 'set'));
+    }
+    if (Array.isArray(data.byajLedger)) {
+      const safeByaj = filterList(data.byajLedger, 'savedRecords', 'byaj_ledger');
+      localStorage.setItem(getKey(BASE_KEYS.BYAJ_LEDGER), JSON.stringify(safeByaj));
+      safeByaj.forEach((b: any) => b?.id && persistRecordForActiveUser('savedRecords', b.id, b, 'set'));
+    }
     if (data.language) setStoredLanguage(data.language);
     if (data.currency) setStoredCurrency(data.currency);
     return true;

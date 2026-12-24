@@ -82,7 +82,9 @@ class OfflineSyncRepository(context: Context) {
     companion object {
         private val SYNC_MODULES = listOf(
             "recycle_bin",
+            "recycleBin",
             "profile",
+            "invoices",
             "notes",
             "history",
             "calculations",
@@ -96,12 +98,14 @@ class OfflineSyncRepository(context: Context) {
             "byaj",
             "byajLedger",
             "gold_silver",
+            "goldSilver",
             "shop",
             "hamroPasal",
             "bank",
             "milkManagement",
             "bankInvestment",
             "income_expense",
+            "incomeExpense",
             "tractor",
             "ramNaamJaap",
             "sharedHisabIndex",
@@ -117,6 +121,9 @@ class OfflineSyncRepository(context: Context) {
 
         private fun sanitizePathPart(v: String): String =
             v.ifBlank { "item" }.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(128)
+
+        private fun newOperationId(uid: String, module: String, recordId: String): String =
+            "op_${uid.take(6)}_${sanitizePathPart(module).take(16)}_${sanitizePathPart(recordId).take(16)}_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(6)}"
     }
 
     suspend fun saveRecordOffline(
@@ -132,18 +139,74 @@ class OfflineSyncRepository(context: Context) {
         val isGuestUid = uid.startsWith("guest_")
 
         return try {
+            val now = if (updatedAt > 0L) updatedAt else System.currentTimeMillis()
+            val payloadObj = parseJsonObjectSafe(payloadJson)
+            val isPermanentDelete = action == RecordAction.DELETE &&
+                (payloadObj.optBoolean("permanentlyDeleted", false) ||
+                    payloadObj.optString("deletionStatus") == "permanently_deleted" ||
+                    payloadObj.optString("deletionStatus") == "expired")
+
+            // Never resurrect a permanently deleted record (except explicit permanent delete ops)
+            if (!isPermanentDelete && dao.hasTombstoneForRecord(uid, recordId) > 0) {
+                return null
+            }
+
+            val cp = dao.getCheckpoint(uid)
+            val currentGen = cp?.deletionGeneration ?: 0
+            val opId = payloadObj.optString("operationId").ifBlank { newOperationId(uid, module, recordId) }
+            val deletionStatus = when {
+                isPermanentDelete -> "permanently_deleted"
+                action == RecordAction.DELETE -> "recycle_bin"
+                else -> payloadObj.optString("deletionStatus").ifBlank { "active" }
+            }
+
             val localKey = makeLocalKey(uid, module, recordId)
             val existing = dao.getByLocalKey(localKey)
-            val now = if (updatedAt > 0L) updatedAt else System.currentTimeMillis()
             val nextVersion = (existing?.version ?: 0) + 1
-
             val resolvedPath = if (collectionPath.isBlank() || collectionPath.startsWith("drive://")) {
                 "users/$uid/$module/$recordId"
             } else {
                 collectionPath
             }
 
-            val securedPayload = crypto.encryptRoomPayloadIfPossible(ensureOwnerUidInJson(payloadJson, uid))
+            payloadObj.put("recordId", recordId)
+            payloadObj.put("ownerUid", uid)
+            payloadObj.put("moduleName", module)
+            payloadObj.put("createdAt", existing?.createdAt ?: now)
+            payloadObj.put("updatedAt", now)
+            payloadObj.put("version", nextVersion)
+            payloadObj.put("operationId", opId)
+            payloadObj.put("deletionGeneration", currentGen)
+            payloadObj.put("deletionStatus", deletionStatus)
+
+            val securedPayload = crypto.encryptRoomPayloadIfPossible(payloadObj.toString())
+
+            if (isPermanentDelete) {
+                val nextGen = currentGen + 1
+                dao.upsertCheckpoint(
+                    SyncCheckpointEntity(
+                        ownerUid = uid,
+                        lastPullAt = cp?.lastPullAt ?: 0L,
+                        lastPushAt = cp?.lastPushAt ?: 0L,
+                        deletionGeneration = nextGen
+                    )
+                )
+                dao.upsertTombstone(
+                    DeletionTombstoneEntity(
+                        tombstoneKey = "$uid:$module:$recordId",
+                        ownerUid = uid,
+                        moduleName = module,
+                        recordId = recordId,
+                        operationId = opId,
+                        deletionGeneration = nextGen,
+                        deletionStatus = "permanently_deleted",
+                        deletedAt = now,
+                        cloudConfirmed = false
+                    )
+                )
+                dao.purgeVersionHistoryForRecord(uid, recordId)
+                dao.deleteByLocalKey(uid, localKey)
+            }
 
             val entity = SyncRecordEntity(
                 localKey = localKey,
@@ -160,9 +223,54 @@ class OfflineSyncRepository(context: Context) {
                 updatedAt = now,
                 syncedAt = existing?.syncedAt,
                 version = nextVersion,
-                deletedTombstone = (action == RecordAction.DELETE)
+                deletedTombstone = (action == RecordAction.DELETE),
+                moduleName = module,
+                syncStatus = if (isGuestUid) "Saved on Phone" else "Waiting for Internet",
+                deletionStatus = deletionStatus,
+                operationId = opId,
+                deletionGeneration = if (isPermanentDelete) currentGen + 1 else currentGen
             )
-            dao.upsertRecord(entity)
+
+            if (!isPermanentDelete) {
+                dao.upsertRecord(entity)
+                dao.upsertVersionSnapshot(
+                    VersionHistoryEntity(
+                        versionId = "${sanitizePathPart(recordId)}_v${nextVersion}_$now",
+                        ownerUid = uid,
+                        moduleName = module,
+                        recordId = recordId,
+                        version = nextVersion,
+                        operationId = opId,
+                        snapshotJson = securedPayload,
+                        createdAt = now
+                    )
+                )
+            }
+
+            if (!isGuestUid) {
+                val opType = when {
+                    isPermanentDelete -> SyncOperationType.PERMANENT_DELETE
+                    action == RecordAction.DELETE -> SyncOperationType.SOFT_DELETE
+                    existing == null -> SyncOperationType.CREATE
+                    else -> SyncOperationType.UPDATE
+                }
+                dao.enqueueOperation(
+                    SyncQueueEntity(
+                        operationId = opId,
+                        ownerUid = uid,
+                        recordId = recordId,
+                        moduleName = module,
+                        operationType = opType,
+                        recordVersion = nextVersion,
+                        deletionGeneration = if (isPermanentDelete) currentGen + 1 else currentGen,
+                        createdAt = now,
+                        retryCount = 0,
+                        status = "PENDING",
+                        lastError = null,
+                        payloadJson = securedPayload
+                    )
+                )
+            }
             entity
         } catch (t: Throwable) {
             GauleErrorManager.recordPrivateDiagnostic(appContext, "room_save_offline", t)
@@ -175,6 +283,9 @@ class OfflineSyncRepository(context: Context) {
         val localKey = makeLocalKey(uid, module, recordId)
         val existing = dao.getByLocalKey(localKey) ?: return
         dao.markSynced(uid, localKey, syncedAt, existing.payloadJson)
+        if (existing.operationId.isNotBlank()) {
+            dao.removeQueueOperation(uid, existing.operationId)
+        }
     }
 
     /**
@@ -184,6 +295,10 @@ class OfflineSyncRepository(context: Context) {
     suspend fun purgeUserLocalData(uid: String) {
         if (uid.isBlank()) return
         dao.deleteAllForUid(uid)
+        dao.deleteQueueForUid(uid)
+        dao.deleteVersionHistoryForUid(uid)
+        dao.deleteTombstonesForUid(uid)
+        dao.deleteDevicesForUid(uid)
         dao.deleteCheckpointForUid(uid)
         jaapDao.deleteAllSessionsForUid(uid)
         jaapDao.deleteSummaryForUid(uid)
@@ -292,6 +407,14 @@ class OfflineSyncRepository(context: Context) {
         dao.recoverStuckSyncingRecords(currentUid)
         val firestore = GauleFirebaseProvider.getFirestore()
         val storage = FirebaseStorage.getInstance()
+
+        // Check server-side write lock before uploading any offline operations
+        val writeLockDoc = runCatching {
+            firestore.collection("writeLocks").document(currentUid).get().await()
+        }.getOrNull()
+        if (writeLockDoc != null && writeLockDoc.exists() && writeLockDoc.getBoolean("locked") == true) {
+            return SyncRunOutcome.PAUSED_AUTH
+        }
 
         val pendingList = dao.getPendingAndFailedForUid(currentUid)
         if (pendingList.isEmpty()) {
@@ -445,17 +568,29 @@ class OfflineSyncRepository(context: Context) {
 
                                 withStorageUrls.put("ownerUid", currentUid)
                                 withStorageUrls.put("_syncedAt", nowSynced)
+                                withStorageUrls.put("recordId", record.recordId)
+                                withStorageUrls.put("moduleName", record.moduleName.ifBlank { record.module })
+                                withStorageUrls.put("operationId", record.operationId.ifBlank { newOperationId(currentUid, record.module, record.recordId) })
+                                withStorageUrls.put("deletionGeneration", record.deletionGeneration)
+                                withStorageUrls.put("syncStatus", "Synced to Cloud")
 
-                                val isRecycleBin = record.module == "recycle_bin"
+                                val isRecycleBin = record.module == "recycle_bin" || record.module == "recycleBin"
                                 val envelope = hashMapOf<String, Any?>(
                                     "id" to safeId,
+                                    "recordId" to record.recordId,
                                     "ownerUid" to currentUid,
                                     "module" to record.module,
+                                    "moduleName" to record.moduleName.ifBlank { record.module },
                                     "action" to "set",
                                     "deleted" to false,
                                     "version" to record.version.coerceAtLeast(1),
+                                    "createdAt" to record.createdAt,
                                     "updatedAt" to record.updatedAt,
                                     "syncedAt" to nowSynced,
+                                    "syncStatus" to "Synced to Cloud",
+                                    "deletionStatus" to record.deletionStatus.ifBlank { "active" },
+                                    "operationId" to (withStorageUrls.optString("operationId")),
+                                    "deletionGeneration" to record.deletionGeneration,
                                     "data" to jsonObjectToMap(withStorageUrls)
                                 )
                                 if (isRecycleBin) {
@@ -474,6 +609,9 @@ class OfflineSyncRepository(context: Context) {
                                     nowSynced,
                                     crypto.encryptRoomPayloadIfPossible(withStorageUrls.toString())
                                 )
+                                if (record.operationId.isNotBlank()) {
+                                    dao.removeQueueOperation(currentUid, record.operationId)
+                                }
                             }
                             SyncRunOutcome.SYNCED
                         } catch (t: Throwable) {
@@ -591,6 +729,10 @@ class OfflineSyncRepository(context: Context) {
                             continue
                         }
                         val remoteVersion = (doc.getLong("version") ?: 1L).toInt().coerceAtLeast(1)
+
+                        if (!isDelete && dao.hasTombstoneForRecord(uid, recordId) > 0) {
+                            continue
+                        }
 
                         val localKey = makeLocalKey(uid, moduleName, recordId)
                         val existing = dao.getByLocalKey(localKey)

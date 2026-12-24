@@ -51,6 +51,23 @@ import { disableSensitiveProductionLogs } from './utils/securityHardening';
 import { appLockManager } from './utils/appLockManager';
 import { ownerSecurity } from './utils/ownerSecurity';
 import { autoPurgeExpiredRecycleBin } from './utils/recycleBinEngine';
+import { runScheduledDailyMilkAutoAdd } from './utils/milkManagementStorage';
+import { runScheduledByajAutoAdd } from './utils/storage';
+import { DeviceLimitConflictState, NewPhoneRestoreState } from './utils/mdmTypes';
+import {
+  clearPendingDeviceLimitConflict,
+  getPendingDeviceLimitConflict,
+  registerCurrentDeviceWithServer,
+  subscribeDeviceChanges,
+} from './utils/deviceManager';
+import {
+  detectNewPhoneRestoreOpportunity,
+  getNewPhoneRestoreState,
+  subscribeNewPhoneRestore,
+} from './utils/newPhoneRestoreWizard';
+import { cloudBackupManager } from './utils/cloudBackupManager';
+import { runSafeMdmSchemaMigration } from './utils/schemaMigration';
+import { syncEngine } from './firebase/syncEngine';
 import './utils/androidBridge';
 
 // Core tab & top calculator loaders (idle-preloaded after splash for instant first-tap opening)
@@ -69,6 +86,12 @@ const NotebookView = lazyWithRetry(loadNotebookView);
 const HistoryView = lazyWithRetry(loadHistoryView);
 const SettingsView = lazyWithRetry(loadSettingsView);
 const RecycleBinView = lazyWithRetry(() => import('./views/RecycleBinView').then((m) => ({ default: m.RecycleBinView })));
+const DataManagerDashboardView = lazyWithRetry(() => import('./views/DataManagerDashboardView').then((m) => ({ default: m.DataManagerDashboardView })));
+const VersionHistoryView = lazyWithRetry(() => import('./views/VersionHistoryView').then((m) => ({ default: m.VersionHistoryView })));
+const ConnectedDevicesView = lazyWithRetry(() => import('./views/ConnectedDevicesView').then((m) => ({ default: m.ConnectedDevicesView })));
+const StorageMonitorView = lazyWithRetry(() => import('./views/StorageMonitorView').then((m) => ({ default: m.StorageMonitorView })));
+const BackupRestoreView = lazyWithRetry(() => import('./views/BackupRestoreView').then((m) => ({ default: m.BackupRestoreView })));
+const DataMigrationView = lazyWithRetry(() => import('./views/DataMigrationView').then((m) => ({ default: m.DataMigrationView })));
 const DoodhCalculator = lazyWithRetry(loadDoodhCalculator);
 const ByajCalculator = lazyWithRetry(loadByajCalculator);
 const PriceWeightCalculator = lazyWithRetry(loadPriceWeightCalculator);
@@ -79,7 +102,6 @@ const CarBookingManager = lazyWithRetry(() => import('./components/tools/CarBook
 const QrGeneratorTool = lazyWithRetry(() => import('./components/tools/QrGeneratorTool').then((m) => ({ default: m.QrGeneratorTool })));
 const QrScannerTool = lazyWithRetry(() => import('./components/tools/QrScannerTool').then((m) => ({ default: m.QrScannerTool })));
 const GeneralCalculator = lazyWithRetry(() => import('./components/tools/GeneralCalculator').then((m) => ({ default: m.GeneralCalculator })));
-const PasalMainView = lazyWithRetry(() => import('./hamroPasal/views/PasalMainView').then((m) => ({ default: m.PasalMainView })));
 const StartupAnimationModal = lazyWithRetry(() => import('./components/StartupAnimationModal').then((m) => ({ default: m.StartupAnimationModal })));
 const ApkInstallModal = lazyWithRetry(() => import('./components/ApkInstallModal').then((m) => ({ default: m.ApkInstallModal })));
 const RemindersModal = lazyWithRetry(() => import('./components/RemindersModal').then((m) => ({ default: m.RemindersModal })));
@@ -89,6 +111,10 @@ const LoginModal = lazyWithRetry(() => import('./components/auth/LoginModal').th
 const PrivacyPolicyModal = lazyWithRetry(() => import('./components/privacy/PrivacyPolicyModal').then((m) => ({ default: m.PrivacyPolicyModal })));
 const DirectAdRequestModal = lazyWithRetry(() => import('./components/ads/DirectAdRequestModal').then((m) => ({ default: m.DirectAdRequestModal })));
 const AdminPanelView = lazyWithRetry(() => import('./views/AdminPanelView').then((m) => ({ default: m.AdminPanelView })));
+const SyncStatusModal = lazyWithRetry(() => import('./components/SyncStatusModal').then((m) => ({ default: m.SyncStatusModal })));
+const DeviceLimitModal = lazyWithRetry(() => import('./components/DeviceLimitModal').then((m) => ({ default: m.DeviceLimitModal })));
+const NewPhoneRestoreModal = lazyWithRetry(() => import('./components/NewPhoneRestoreModal').then((m) => ({ default: m.NewPhoneRestoreModal })));
+const PasalMainView = lazyWithRetry(() => import('./hamroPasal/views/PasalMainView').then((m) => ({ default: m.PasalMainView })));
 
 export default function App() {
   const allowAdminPlatform = isAdminAccessEnabledInCurrentPlatform();
@@ -131,6 +157,13 @@ export default function App() {
   const [is3DModalOpen, setIs3DModalOpen] = useState<boolean>(false);
   const [isDrawerOpen, setIsDrawerOpen] = useState<boolean>(false);
   const [isRemindersOpen, setIsRemindersOpen] = useState<boolean>(false);
+  const [isSyncStatusOpen, setIsSyncStatusOpen] = useState<boolean>(false);
+  const [deviceLimitConflict, setDeviceLimitConflict] = useState<DeviceLimitConflictState | null>(() =>
+    initialUser && !initialUser.isGuest ? getPendingDeviceLimitConflict(initialUser.uid) : null
+  );
+  const [newPhoneRestoreState, setNewPhoneRestoreState] = useState<NewPhoneRestoreState | null>(() =>
+    initialUser && !initialUser.isGuest ? getNewPhoneRestoreState(initialUser.uid) : null
+  );
   const [showWelcomeSplash, setShowWelcomeSplash] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     try {
@@ -194,9 +227,31 @@ export default function App() {
         }
       };
 
+      const runPart2Maintenance = async (targetUser: UserProfile | null, triggerSync = false) => {
+        if (!targetUser?.uid) return;
+        runSafeMdmSchemaMigration(targetUser.uid);
+        runScheduledDailyMilkAutoAdd();
+        runScheduledByajAutoAdd();
+        void autoPurgeExpiredRecycleBin(targetUser.uid);
+        if (!targetUser.isGuest) {
+          const devRes = await registerCurrentDeviceWithServer(targetUser.uid).catch(() => null);
+          if (devRes?.limitReached && devRes.conflict) {
+            setDeviceLimitConflict(devRes.conflict);
+          }
+          const restoreOpp = await detectNewPhoneRestoreOpportunity(targetUser.uid).catch(() => null);
+          if (restoreOpp && !restoreOpp.dismissed && restoreOpp.step !== 'completed') {
+            setNewPhoneRestoreState(restoreOpp);
+          }
+          if (triggerSync) {
+            void syncEngine.flushPendingQueue(targetUser.uid).catch(() => {});
+          }
+          void cloudBackupManager.maybeRunAutomaticBackup(targetUser.uid, 'auto_24h').catch(() => {});
+        }
+      };
+
       const runPurge = () => {
         const current = authManager.getCurrentUser();
-        void autoPurgeExpiredRecycleBin(current?.uid);
+        void runPart2Maintenance(current, false);
       };
       if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
         (window as unknown as { requestIdleCallback: (cb: () => void) => void }).requestIdleCallback(() => {
@@ -230,12 +285,57 @@ export default function App() {
         setCurrency(getStoredCurrency());
         setLanguage(getStoredLanguage());
         setAccountEpoch(Date.now());
+        setDeviceLimitConflict(
+          resolvedUser && !resolvedUser.isGuest ? getPendingDeviceLimitConflict(resolvedUser.uid) : null
+        );
+        setNewPhoneRestoreState(
+          resolvedUser && !resolvedUser.isGuest ? getNewPhoneRestoreState(resolvedUser.uid) : null
+        );
 
         if (resolvedUser) {
+          runSafeMdmSchemaMigration(resolvedUser.uid);
+          runScheduledDailyMilkAutoAdd();
+          runScheduledByajAutoAdd();
           void autoPurgeExpiredRecycleBin(resolvedUser.uid);
+          if (!resolvedUser.isGuest) {
+            void registerCurrentDeviceWithServer(resolvedUser.uid).then((devRes) => {
+              if (devRes.limitReached && devRes.conflict) {
+                setDeviceLimitConflict(devRes.conflict);
+              }
+            });
+            void detectNewPhoneRestoreOpportunity(resolvedUser.uid).then((opp) => {
+              if (opp && !opp.dismissed && opp.step !== 'completed') {
+                setNewPhoneRestoreState(opp);
+              }
+            });
+            void cloudBackupManager.maybeRunAutomaticBackup(resolvedUser.uid, 'auto_24h').catch(() => {});
+          }
         }
       }
     });
+
+    const unsubDeviceChanges = subscribeDeviceChanges(() => {
+      const current = authManager.getCurrentUser();
+      if (current && !current.isGuest) {
+        setDeviceLimitConflict(getPendingDeviceLimitConflict(current.uid));
+      }
+    });
+
+    const unsubRestoreWizard = subscribeNewPhoneRestore(() => {
+      const current = authManager.getCurrentUser();
+      if (current && !current.isGuest) {
+        setNewPhoneRestoreState(getNewPhoneRestoreState(current.uid));
+      }
+    });
+
+    const handleOnlineRecovery = () => {
+      const current = authManager.getCurrentUser();
+      if (current && !current.isGuest) {
+        void syncEngine.flushPendingQueue(current.uid).catch(() => {});
+        void cloudBackupManager.maybeRunAutomaticBackup(current.uid, 'auto_24h').catch(() => {});
+      }
+    };
+    window.addEventListener('online', handleOnlineRecovery);
 
     const unsubRole = adminRoleManager.subscribe(() => {
       setIsAdminVerified(superAdminAuth.isSessionValid());
@@ -245,7 +345,14 @@ export default function App() {
       if (document.visibilityState === 'hidden') {
         hiddenAtRef.current = Date.now();
       } else if (document.visibilityState === 'visible') {
-        void autoPurgeExpiredRecycleBin(authManager.getCurrentUser()?.uid);
+        const current = authManager.getCurrentUser();
+        runScheduledDailyMilkAutoAdd();
+        runScheduledByajAutoAdd();
+        void autoPurgeExpiredRecycleBin(current?.uid);
+        if (current && !current.isGuest && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+          void syncEngine.flushPendingQueue(current.uid).catch(() => {});
+          void cloudBackupManager.maybeRunAutomaticBackup(current.uid, 'auto_24h').catch(() => {});
+        }
         void appConfigManager.refreshFromCloud();
         void goldSilverRateManager.refreshFromCloud();
         void admobConfigManager.refreshFromCloud(false);
@@ -264,12 +371,20 @@ export default function App() {
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    const milkAutoAddInterval = setInterval(() => {
+      runScheduledDailyMilkAutoAdd();
+      runScheduledByajAutoAdd();
+    }, 30_000);
 
     return () => {
       clearTimeout(startupTimer);
+      clearInterval(milkAutoAddInterval);
+      window.removeEventListener('online', handleOnlineRecovery);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       unsubConfig();
       unsubAuth();
+      unsubDeviceChanges();
+      unsubRestoreWizard();
       unsubRole();
     };
   }, []);
@@ -396,6 +511,7 @@ export default function App() {
       }
       if (isPrivacyModalOpen) { setIsPrivacyModalOpen(false); return true; }
       if (isDirectAdModalOpen) { setIsDirectAdModalOpen(false); return true; }
+      if (isSyncStatusOpen) { setIsSyncStatusOpen(false); return true; }
       if (isProfileModalOpen) { setIsProfileModalOpen(false); return true; }
       if (isRemindersOpen) { setIsRemindersOpen(false); return true; }
       if (isApkModalOpen) { setIsApkModalOpen(false); return true; }
@@ -663,6 +779,18 @@ export default function App() {
                 })
               : currentView === 'recycle_bin'
               ? 'RECYCLE BIN'
+              : currentView === 'data_manager_dashboard'
+              ? 'DATA MANAGER'
+              : currentView === 'version_history'
+              ? 'VERSION HISTORY'
+              : currentView === 'connected_devices'
+              ? 'CONNECTED DEVICES'
+              : currentView === 'storage_monitor'
+              ? 'STORAGE MONITOR'
+              : currentView === 'backup_restore'
+              ? 'BACKUP & RESTORE'
+              : currentView === 'data_migration'
+              ? 'DATA MIGRATION'
               : currentView === 'notebook_dudh'
               ? language === 'en'
                 ? 'Milk Hisab'
@@ -883,6 +1011,70 @@ export default function App() {
               />
             )}
 
+            {currentView === 'data_manager_dashboard' && (
+              <DataManagerDashboardView
+                key={`dm_dash_${accountEpoch}`}
+                language={language}
+                user={user}
+                onNavigate={navigateTo}
+                onOpenSyncStatus={() => setIsSyncStatusOpen(true)}
+                onBack={handleBack}
+                showToast={showToast}
+              />
+            )}
+
+            {currentView === 'version_history' && (
+              <VersionHistoryView
+                key={`vh_${accountEpoch}`}
+                language={language}
+                user={user}
+                onBack={handleBack}
+                showToast={showToast}
+              />
+            )}
+
+            {currentView === 'connected_devices' && (
+              <ConnectedDevicesView
+                key={`devices_${accountEpoch}`}
+                language={language}
+                user={user}
+                onDeviceLimitConflict={(c) => setDeviceLimitConflict(c)}
+                onBack={handleBack}
+                showToast={showToast}
+              />
+            )}
+
+            {currentView === 'storage_monitor' && (
+              <StorageMonitorView
+                key={`storage_${accountEpoch}`}
+                language={language}
+                user={user}
+                onBack={handleBack}
+                showToast={showToast}
+              />
+            )}
+
+            {currentView === 'backup_restore' && (
+              <BackupRestoreView
+                key={`backup_${accountEpoch}`}
+                language={language}
+                user={user}
+                onOpenNewPhoneWizard={(st) => setNewPhoneRestoreState(st)}
+                onBack={handleBack}
+                showToast={showToast}
+              />
+            )}
+
+            {currentView === 'data_migration' && (
+              <DataMigrationView
+                key={`migration_${accountEpoch}`}
+                language={language}
+                user={user}
+                onBack={handleBack}
+                showToast={showToast}
+              />
+            )}
+
             {currentView === 'settings' && (
               <SettingsView
                 key={`settings_${accountEpoch}`}
@@ -897,6 +1089,8 @@ export default function App() {
                 onOpenLoginModal={() => setIsLoginModalOpen(true)}
                 onLogout={handleLogout}
                 onOpenRecycleBin={() => navigateTo('recycle_bin')}
+                onOpenSyncStatus={() => setIsSyncStatusOpen(true)}
+                onNavigate={navigateTo}
                 onOpenAdminPanel={isAuthorizedAdminUser ? openAdminPanel : undefined}
                 showToast={showToast}
               />
@@ -1306,6 +1500,46 @@ export default function App() {
               language={language}
               user={user}
               onOpenLoginModal={() => setIsLoginModalOpen(true)}
+              showToast={showToast}
+            />
+          )}
+
+          {/* Sync Status Modal */}
+          {isSyncStatusOpen && (
+            <SyncStatusModal
+              isOpen={isSyncStatusOpen}
+              onClose={() => setIsSyncStatusOpen(false)}
+              language={language}
+              user={user}
+              onOpenLoginModal={() => {
+                setIsSyncStatusOpen(false);
+                setIsLoginModalOpen(true);
+              }}
+            />
+          )}
+
+          {/* 6th-Device Limit & Explicit Revocation Modal */}
+          {deviceLimitConflict && deviceLimitConflict.limitReached && (
+            <DeviceLimitModal
+              conflict={deviceLimitConflict}
+              language={language}
+              onClose={() => {
+                clearPendingDeviceLimitConflict(deviceLimitConflict.ownerUid);
+                setDeviceLimitConflict(null);
+              }}
+              onResolved={() => {
+                setDeviceLimitConflict(null);
+              }}
+              showToast={showToast}
+            />
+          )}
+
+          {/* Automatic New-Phone Restore Wizard Modal */}
+          {newPhoneRestoreState && !newPhoneRestoreState.dismissed && (
+            <NewPhoneRestoreModal
+              restoreState={newPhoneRestoreState}
+              language={language}
+              onStateChange={(next) => setNewPhoneRestoreState(next)}
               showToast={showToast}
             />
           )}

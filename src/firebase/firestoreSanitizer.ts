@@ -10,6 +10,7 @@
 
 export const ALLOWED_USER_MODULES = [
   'profile',
+  'invoices',
   'notes',
   'history',
   'calculations',
@@ -23,12 +24,14 @@ export const ALLOWED_USER_MODULES = [
   'byaj',
   'byajLedger',
   'gold_silver',
+  'goldSilver',
   'shop',
   'hamroPasal',
   'bank',
   'milkManagement',
   'bankInvestment',
   'income_expense',
+  'incomeExpense',
   'tractor',
   'settings',
   'branding',
@@ -40,6 +43,10 @@ export const ALLOWED_USER_MODULES = [
   'photos',
   'backups',
   'recycle_bin',
+  'recycleBin',
+  'versionHistory',
+  'devices',
+  'syncMetadata',
 ] as const;
 
 const ALLOWED_USER_MODULE_SET = new Set<string>(ALLOWED_USER_MODULES);
@@ -351,11 +358,15 @@ export function buildSanitizedUserRecordEnvelope(params: {
   recordId: string;
   payload: any;
   version?: unknown;
+  createdAt?: unknown;
   updatedAt?: unknown;
   syncedAt?: unknown;
   action?: 'set' | 'delete';
   deleted?: boolean;
   deletedAtSentinel?: unknown;
+  operationId?: string;
+  deletionGeneration?: number;
+  syncStatus?: string;
 }): Record<string, any> {
   const now = Date.now();
   const modName = normalizeSyncModuleName(params.module, params.recordId, params.payload);
@@ -375,29 +386,48 @@ export function buildSanitizedUserRecordEnvelope(params: {
       dataMap = {
         ...sanitizedPayload,
         id: sanitizedPayload.id ? String(sanitizedPayload.id) : params.recordId,
+        recordId: sanitizedPayload.recordId ? String(sanitizedPayload.recordId) : safeId,
         ownerUid: params.uid,
       };
     } else {
       dataMap = {
         value: sanitizedPayload,
         id: params.recordId,
+        recordId: safeId,
         ownerUid: params.uid,
       };
     }
   }
 
+  const createdAtMs = coerceFiniteTimestamp(params.createdAt ?? dataMap?.createdAt, now);
+  const updatedAtMs = coerceFiniteTimestamp(params.updatedAt, now);
+  const deletionGen = Number.isFinite(Number(params.deletionGeneration ?? dataMap?.deletionGeneration))
+    ? Math.max(0, Math.floor(Number(params.deletionGeneration ?? dataMap?.deletionGeneration ?? 0)))
+    : 0;
+  const rawDelStatus = String(
+    dataMap?.deletionStatus || (deleted ? 'recycle_bin' : 'active')
+  );
+  const operationId = String(params.operationId || dataMap?.operationId || '').slice(0, 128);
+
   const envelope: Record<string, any> = {
     id: safeId,
+    recordId: safeId,
     ownerUid: params.uid,
     module: modName,
+    moduleName: modName,
     action,
     deleted,
     version: coercePositiveVersion(params.version, 1),
-    updatedAt: coerceFiniteTimestamp(params.updatedAt, now),
+    createdAt: createdAtMs,
+    updatedAt: updatedAtMs,
     syncedAt:
       params.syncedAt === null
         ? null
         : coerceFiniteTimestamp(params.syncedAt, now),
+    syncStatus: params.syncStatus || (params.syncedAt ? 'Synced to Cloud' : 'Waiting for Internet'),
+    deletionStatus: rawDelStatus,
+    operationId,
+    deletionGeneration: deletionGen,
     data: dataMap,
   };
 

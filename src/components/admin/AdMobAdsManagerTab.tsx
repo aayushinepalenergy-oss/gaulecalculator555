@@ -291,7 +291,7 @@ export const AdMobAdsManagerTab: React.FC<AdMobAdsManagerTabProps> = ({ showToas
               <span>AdMob Ads Manager</span>
             </h3>
             <p className="text-[11px] text-[#68758A] dark:text-[#94A3B8] mt-0.5 leading-snug">
-              Firestore path: <span className="font-mono font-bold">/app_config/admob</span> • Version{' '}
+              Cloud path: <span className="font-mono font-bold">/app_config/admob</span> • Version{' '}
               <span className="font-bold">v{savedConfig.config_version}</span>
             </p>
           </div>

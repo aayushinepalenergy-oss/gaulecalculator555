@@ -26,7 +26,8 @@ import {
   ref,
   uploadString,
 } from 'firebase/storage';
-import { auth, db, storage } from '../firebase/config';
+import { httpsCallable } from 'firebase/functions';
+import { auth, db, functions, storage } from '../firebase/config';
 import { syncEngine } from '../firebase/syncEngine';
 import { offlineRoomDb, isUnsyncedState } from './offlineRoomDb';
 import { getTodayBS } from './nepaliCalendar';
@@ -34,6 +35,7 @@ import { downloadTextFile } from './androidBridge';
 import { userDriveCrypto, EncryptedDriveEnvelope } from '../security/userDriveCrypto';
 import { securityAuditLogger } from './securityAuditLogger';
 import { filterBackupAgainstTombstonesAndExpiry } from './recycleBinEngine';
+import { AutoBackupSettings } from './mdmTypes';
 
 export interface BackupSummary {
   customerCount: number;
@@ -77,6 +79,8 @@ export interface ConnectedDriveUser {
 const APP_VERSION = '2.0.0';
 const BACKUP_PREFIX = 'ghaule_backup_';
 const MAX_VERIFIED_BACKUPS = 10;
+export const AUTO_BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const AUTO_BACKUP_CFG_PREFIX = 'ghaule_auto_backup_cfg_v1_';
 
 const EXCLUDED_KEY_PREFIXES = [
   'ghaule_vault_dek_v2_',
@@ -87,6 +91,22 @@ const EXCLUDED_KEY_PREFIXES = [
   'ghaule_room_records_v1_',
   'ghaule_synced_v_',
   'ghaule_gst_',
+  'ghaule_auto_backup_cfg_v1_',
+  'ghaule_firebase_last_backup_v1_',
+  'ghaule_firebase_last_pull_v1_',
+  'ghaule_sync_queue_v1_',
+  'ghaule_devices_v1_',
+  'ghaule_devices_list_v1_',
+  'ghaule_storage_',
+  'ghaule_new_phone_restore_',
+  'ghaule_migration_report_',
+  'ghaule_pre_migration_snapshot_',
+  'ghaule_mdm_schema_ver_',
+  'ghaule_version_history_v1_',
+  'ghaule_perm_tombstones_v1_',
+  'ghaule_acct_del_req_v1_',
+  'ghaule_del_gen_v1_',
+  'ghaule_security_audit_',
 ];
 
 const EXCLUDED_EXACT_KEYS = new Set([
@@ -359,12 +379,14 @@ class CloudBackupManager {
     const fileName = `${BACKUP_PREFIX}${todayBs.year}_${todayBs.month}_${todayBs.day}_${timestamp}.json`;
     const storagePath = `users/${user.uid}/backups/${fileName}`;
 
+    const versionHistory = offlineRoomDb.getVersionHistory(user.uid);
     const rawBackupObj = {
       ownerUid: user.uid,
       userEmail: user.email,
       createdAt: new Date(timestamp).toISOString(),
       bsDate: bsDateStr,
       storageDump: data,
+      versionHistory,
     };
 
     if (onProgress) onProgress('Securing and preparing your Google Account backup...', 45);
@@ -419,6 +441,29 @@ class CloudBackupManager {
       })
     );
 
+    if (auth?.currentUser?.uid === user.uid && functions) {
+      try {
+        const validateCallable = httpsCallable(functions, 'validateBackupRecord');
+        await validateCallable({
+          backupId,
+          ownerUid: user.uid,
+          checksum,
+          sizeBytes: uploadPayloadStr.length,
+          recordCount:
+            summary.customerCount +
+            summary.dailyRecordCount +
+            summary.paymentCount +
+            summary.billsCount +
+            summary.pasalOrderCount +
+            summary.notesCount,
+          storagePath,
+          triggerType: 'manual',
+        });
+      } catch {
+        // Non-fatal if offline or callable temporarily unavailable
+      }
+    }
+
     if (onProgress) onProgress('Maintaining latest 10 backup versions...', 90);
     await this.pruneOldBackups().catch(() => {});
     syncEngine.recordBackupCreated(user.uid, timestamp);
@@ -464,6 +509,7 @@ class CloudBackupManager {
     const tag = `${todayBs.year}_${todayBs.month}_${todayBs.day}_${timestamp}`;
     const fileName = `Ghaule_Encrypted_Backup_${tag}.ghaulebak.json`;
 
+    const versionHistory = offlineRoomDb.getVersionHistory(uid);
     const plainPayload = {
       schema: 'ghaule_pending_backup_v1',
       ownerUid: uid,
@@ -473,6 +519,7 @@ class CloudBackupManager {
       bsDate,
       summary,
       roomRecords,
+      versionHistory,
       storageDump: data,
     };
 
@@ -610,6 +657,9 @@ class CloudBackupManager {
     if (Array.isArray(sanitizedRoomRecords)) {
       for (const rec of sanitizedRoomRecords) {
         if (!rec || rec.ownerUid !== uid || !rec.recordId || !rec.module) continue;
+        if (rec.action !== 'delete' && offlineRoomDb.hasTombstone(uid, String(rec.module), String(rec.recordId))) {
+          continue;
+        }
         const collectionPath =
           rec.collectionPath || syncEngine.resolveCloudPath(uid, String(rec.module), String(rec.recordId));
         if (isUnsyncedState(rec.syncState)) {
@@ -639,6 +689,10 @@ class CloudBackupManager {
         }
         roomRecordsRestored += 1;
       }
+    }
+
+    if (Array.isArray(decrypted.versionHistory)) {
+      offlineRoomDb.upsertRemoteVersionHistory(uid, decrypted.versionHistory);
     }
 
     syncEngine.recordBackupCreated(uid, Date.now());
@@ -764,6 +818,10 @@ class CloudBackupManager {
       throw new Error('Failed to restore data into local storage.');
     }
 
+    if (Array.isArray(parsed.versionHistory)) {
+      offlineRoomDb.upsertRemoteVersionHistory(user.uid, parsed.versionHistory);
+    }
+
     void securityAuditLogger.record(
       user.uid,
       'BACKUP_RESTORED',
@@ -777,6 +835,138 @@ class CloudBackupManager {
       keysRestored,
       metadata: meta,
     };
+  }
+
+  public getAutoBackupSettings(uid: string): AutoBackupSettings {
+    const defaults: AutoBackupSettings = {
+      enabled: true,
+      intervalHours: 24,
+      lastAutoBackupAt: null,
+      lastBackupContentHash: null,
+      lastBackupId: null,
+      lastBackupStatus: 'idle',
+      lastError: null,
+    };
+    if (!uid || uid.startsWith('guest_') || typeof localStorage === 'undefined') return defaults;
+    try {
+      const raw = localStorage.getItem(`${AUTO_BACKUP_CFG_PREFIX}${uid}`);
+      if (!raw) return defaults;
+      return { ...defaults, ...JSON.parse(raw) };
+    } catch {
+      return defaults;
+    }
+  }
+
+  public setAutoBackupSettings(uid: string, patch: Partial<AutoBackupSettings>): AutoBackupSettings {
+    const next = { ...this.getAutoBackupSettings(uid), ...patch };
+    if (uid && !uid.startsWith('guest_') && typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem(`${AUTO_BACKUP_CFG_PREFIX}${uid}`, JSON.stringify(next));
+      } catch {}
+    }
+    this.notify();
+    return next;
+  }
+
+  public async computeBackupContentHash(uid: string): Promise<string> {
+    const { data } = this.collectAllAppData(uid);
+    const vh = offlineRoomDb.getVersionHistory(uid);
+    const sortedKeys = Object.keys(data).sort();
+    const canonical: Record<string, string> = {};
+    for (const k of sortedKeys) canonical[k] = data[k];
+    return computeSha256Hex(
+      JSON.stringify({
+        uid,
+        data: canonical,
+        vhCount: vh.length,
+        latestVhId: vh[0]?.versionId || null,
+      })
+    );
+  }
+
+  public async maybeRunAutomaticBackup(
+    uid: string,
+    triggerType: 'auto_24h' | 'pre_migration' | 'major_change' = 'auto_24h',
+    options?: { force?: boolean; nowMs?: number }
+  ): Promise<{
+    ran: boolean;
+    skippedReason?: 'guest' | 'disabled' | 'offline' | 'write_locked' | 'not_due' | 'unchanged' | 'no_data';
+    backupId?: string;
+    error?: string;
+  }> {
+    if (!uid || uid.startsWith('guest_')) {
+      return { ran: false, skippedReason: 'guest' };
+    }
+    const cfg = this.getAutoBackupSettings(uid);
+    if (!cfg.enabled && !options?.force) {
+      return { ran: false, skippedReason: 'disabled' };
+    }
+    const isOffline =
+      Boolean((globalThis as any).__GHAULE_OFFLINE_TEST__) ||
+      (typeof navigator !== 'undefined' && navigator.onLine === false);
+    if (isOffline) {
+      return { ran: false, skippedReason: 'offline' };
+    }
+
+    const activeDelReq = offlineRoomDb.getAccountDeletionRequest(uid);
+    if (activeDelReq && activeDelReq.state !== 'Not Started') {
+      return { ran: false, skippedReason: 'write_locked' };
+    }
+
+    const now = options?.nowMs ?? Date.now();
+    const intervalMs = Math.max(1, Number(cfg.intervalHours || 24)) * 60 * 60 * 1000;
+    if (
+      triggerType === 'auto_24h' &&
+      !options?.force &&
+      cfg.lastAutoBackupAt &&
+      now - cfg.lastAutoBackupAt < intervalMs
+    ) {
+      return { ran: false, skippedReason: 'not_due' };
+    }
+
+    const { data } = this.collectAllAppData(uid);
+    if (Object.keys(data).length === 0) {
+      return { ran: false, skippedReason: 'no_data' };
+    }
+
+    const contentHash = await this.computeBackupContentHash(uid);
+    if (!options?.force && cfg.lastBackupContentHash && cfg.lastBackupContentHash === contentHash) {
+      this.setAutoBackupSettings(uid, {
+        lastAutoBackupAt: now,
+        lastBackupStatus: 'skipped_unchanged',
+      });
+      return { ran: false, skippedReason: 'unchanged' };
+    }
+
+    this.setAutoBackupSettings(uid, { lastBackupStatus: 'running', lastError: null });
+    try {
+      const testRunner = (globalThis as any).__GHAULE_TEST_AUTO_BACKUP_UPLOADER__;
+      let backupId = `GHAULE_AUTO_${now}`;
+      if (typeof testRunner === 'function') {
+        const res = await testRunner(uid, { triggerType, contentHash });
+        backupId = String(res?.backupId || backupId);
+      } else {
+        const meta = await this.uploadBackup();
+        backupId = meta.backupId;
+      }
+
+      this.setAutoBackupSettings(uid, {
+        lastAutoBackupAt: now,
+        lastBackupContentHash: contentHash,
+        lastBackupId: backupId,
+        lastBackupStatus: 'completed',
+        lastError: null,
+      });
+      syncEngine.recordBackupCreated(uid, now);
+      return { ran: true, backupId };
+    } catch (err: any) {
+      const msg = err?.message || 'Automatic backup failed.';
+      this.setAutoBackupSettings(uid, {
+        lastBackupStatus: 'failed',
+        lastError: msg,
+      });
+      return { ran: false, error: msg };
+    }
   }
 
   public async pruneOldBackups(maxKeep = MAX_VERIFIED_BACKUPS): Promise<number> {

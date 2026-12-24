@@ -32,7 +32,9 @@ export type UserSecurityEventType =
   | 'RECORD_MOVED_TO_RECYCLE_BIN'
   | 'RECYCLE_BIN_RESTORED'
   | 'RECYCLE_BIN_PERMANENT_DELETE'
-  | 'RECYCLE_BIN_EXPIRED_PURGE';
+  | 'RECYCLE_BIN_EXPIRED_PURGE'
+  | 'DEVICE_REVOKED'
+  | 'NEW_PHONE_RESTORE_COMPLETED';
 
 export type SecuritySeverity = 'info' | 'warning' | 'critical';
 

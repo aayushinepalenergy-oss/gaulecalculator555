@@ -112,7 +112,8 @@ test('normalizeSyncModuleName maps legacy aliases strictly into firestore.rules 
   assert.equal(normalizeSyncModuleName('universalBills', 'bill_1'), 'savedRecords');
   assert.equal(normalizeSyncModuleName('calendarReminders', 'rem_1'), 'savedRecords');
   assert.equal(normalizeSyncModuleName('milk_diary', 'md_1'), 'milkDiary');
-  assert.equal(normalizeSyncModuleName('recycleBin', 'rb_1'), 'recycle_bin');
+  assert.equal(normalizeSyncModuleName('recycleBin', 'rb_1'), 'recycleBin');
+  assert.equal(normalizeSyncModuleName('recycle_bin', 'rb_1'), 'recycle_bin');
   assert.equal(normalizeSyncModuleName('unknown_custom_mod', 'milk_management'), 'milkManagement');
   assert.ok(allowSet.has(normalizeSyncModuleName('anything_else', 'x_1')));
 });

@@ -17,6 +17,7 @@
 
 import { authManager } from './authManager';
 import { offlineRoomDb, makeRoomLocalKey } from './offlineRoomDb';
+import { generateOperationId } from './mdmTypes';
 import { syncEngine, DataUpdateCategory } from '../firebase/syncEngine';
 import { securityAuditLogger } from './securityAuditLogger';
 import {
@@ -239,7 +240,7 @@ export function isPermanentlyDeletedTombstone(
   if (docId) {
     if (map[makeTombstoneKey(collectionOrDocId, docId)]) return true;
   }
-  return Object.values(map).some((t) => {
+  const inRecycleMap = Object.values(map).some((t) => {
     if (docId) {
       return (
         t.originalDocumentId === docId &&
@@ -247,6 +248,19 @@ export function isPermanentlyDeletedTombstone(
       );
     }
     return t.originalDocumentId === collectionOrDocId;
+  });
+  if (inRecycleMap) return true;
+
+  const roomTombstones = offlineRoomDb.getTombstonesForUid(uid);
+  return roomTombstones.some((t) => {
+    if (docId) {
+      const idMatch = t.originalDocumentId === docId || t.recordId === docId;
+      const colMatch =
+        t.moduleName === collectionOrDocId ||
+        t.originalCollection === collectionOrDocId;
+      return idMatch && colMatch;
+    }
+    return t.originalDocumentId === collectionOrDocId || t.recordId === collectionOrDocId;
   });
 }
 
@@ -659,6 +673,16 @@ export async function restoreFromRecycleBin(
     return { ok: false, reason: `Cannot restore record with status "${target.deletionStatus}".` };
   }
 
+  if (
+    isPermanentlyDeletedTombstone(uid, target.originalCollection, target.originalDocumentId) ||
+    offlineRoomDb.hasTombstone(uid, target.originalCollection, target.originalDocumentId)
+  ) {
+    return {
+      ok: false,
+      reason: 'This record was permanently deleted and can no longer be restored.',
+    };
+  }
+
   const retention = getRemainingRetentionInfo(target, now);
   if (retention.isExpired) {
     return {
@@ -831,6 +855,25 @@ export async function restoreFromRecycleBin(
   writeRecycleBinArray(nextItems, uid);
 
   if (isAuthUid) {
+    const restoreOpId = generateOperationId('restore');
+    offlineRoomDb.enqueueSyncOperation({
+      operationId: restoreOpId,
+      ownerUid: uid,
+      recordId: restoredId,
+      moduleName: target.originalCollection,
+      operationType: 'RESTORE',
+      version: Math.max(2, Number(target.originalData?._version || 1) + 1),
+      deletionGeneration: offlineRoomDb.getDeletionGeneration(uid),
+      payloadSnapshot: {
+        ...target.originalData,
+        id: restoredId,
+        recordId: restoredId,
+        ownerUid: uid,
+        deleted: false,
+        deletionStatus: 'restored',
+        restoredAt: now,
+      },
+    });
     syncEngine.enqueuePendingSync(uid, {
       id: recordId,
       action: 'delete',
@@ -843,6 +886,7 @@ export async function restoreFromRecycleBin(
         originalDocumentId: target.originalDocumentId,
         deletionStatus: 'restored',
         restoredAt: now,
+        operationId: restoreOpId,
         deleted: true,
         updatedAt: now,
       },
@@ -943,6 +987,8 @@ export async function deleteForeverFromRecycleBin(
   const finalStatus: 'permanently_deleted' | 'expired' = options?.expired
     ? 'expired'
     : 'permanently_deleted';
+  const permDeleteOpId = generateOperationId('perm_del');
+  const nextDeletionGen = isAuthUid ? offlineRoomDb.incrementDeletionGeneration(uid) : 0;
 
   // Record anti-resurrection tombstones for primary record and cascade children
   recordPermanentTombstone(
@@ -956,6 +1002,47 @@ export async function deleteForeverFromRecycleBin(
     },
     uid
   );
+  if (isAuthUid) {
+    offlineRoomDb.upsertTombstone({
+      recordId: target.originalDocumentId,
+      ownerUid: uid,
+      moduleName: target.originalCollection,
+      originalCollection: target.originalCollection,
+      originalDocumentId: target.originalDocumentId,
+      deletionGeneration: nextDeletionGen,
+      deletedAt: now,
+      operationId: permDeleteOpId,
+      storagePathsDeleted: deletedStoragePaths,
+      serverConfirmed: false,
+    });
+    offlineRoomDb.purgeVersionHistoryForRecord(uid, target.originalDocumentId);
+    offlineRoomDb.enqueueSyncOperation({
+      operationId: permDeleteOpId,
+      ownerUid: uid,
+      recordId: target.originalDocumentId,
+      moduleName: target.originalCollection,
+      operationType: 'PERMANENT_DELETE',
+      version: Math.max(1, Number(target.originalData?._version || 1) + 1),
+      deletionGeneration: nextDeletionGen,
+      payloadSnapshot: {
+        id: target.originalDocumentId,
+        recordId: target.originalDocumentId,
+        recycleRecordId: recordId,
+        ownerUid: uid,
+        originalCollection: target.originalCollection,
+        originalSubType: target.originalSubType,
+        deleted: true,
+        permanentlyDeleted: true,
+        expired: Boolean(options?.expired),
+        deletionStatus: finalStatus,
+        deletionGeneration: nextDeletionGen,
+        operationId: permDeleteOpId,
+        deletedStoragePaths,
+        failedStoragePaths,
+        updatedAt: now,
+      },
+    });
+  }
   if (target.cascadeChildren) {
     target.cascadeChildren.forEach((c) => {
       recordPermanentTombstone(
@@ -969,6 +1056,41 @@ export async function deleteForeverFromRecycleBin(
         },
         uid
       );
+      if (isAuthUid && c.documentId) {
+        const childOpId = generateOperationId('perm_del');
+        offlineRoomDb.upsertTombstone({
+          recordId: c.documentId,
+          ownerUid: uid,
+          moduleName: c.collection,
+          originalCollection: c.collection,
+          originalDocumentId: c.documentId,
+          deletionGeneration: nextDeletionGen,
+          deletedAt: now,
+          operationId: childOpId,
+          serverConfirmed: false,
+        });
+        offlineRoomDb.purgeVersionHistoryForRecord(uid, c.documentId);
+        offlineRoomDb.enqueueSyncOperation({
+          operationId: childOpId,
+          ownerUid: uid,
+          recordId: c.documentId,
+          moduleName: c.collection,
+          operationType: 'PERMANENT_DELETE',
+          deletionGeneration: nextDeletionGen,
+          payloadSnapshot: {
+            id: c.documentId,
+            recordId: c.documentId,
+            recycleRecordId: recordId,
+            ownerUid: uid,
+            deleted: true,
+            permanentlyDeleted: true,
+            deletionStatus: finalStatus,
+            deletionGeneration: nextDeletionGen,
+            operationId: childOpId,
+            updatedAt: now,
+          },
+        });
+      }
     });
   }
 
@@ -1194,30 +1316,38 @@ export function applyRemoteRecycleBinEnvelope(
   const existing = existingIdx >= 0 ? items[existingIdx] : null;
 
   if (status === 'permanently_deleted' || status === 'expired') {
-    if (d?.originalCollection && d?.originalDocumentId) {
+    const targetCol = d?.originalCollection ? String(d.originalCollection) : existing?.originalCollection;
+    const targetDocId = d?.originalDocumentId ? String(d.originalDocumentId) : existing?.originalDocumentId;
+    const targetSubType = d?.originalSubType || existing?.originalSubType;
+    const updatedAt = Number(d?.updatedAt || Date.now());
+    const remoteGen = Number(d?.deletionGeneration || offlineRoomDb.getDeletionGeneration(uid) || 0);
+    if (remoteGen > offlineRoomDb.getDeletionGeneration(uid)) {
+      offlineRoomDb.setDeletionGeneration(uid, remoteGen);
+    }
+    if (targetCol && targetDocId) {
       recordPermanentTombstone(
         {
-          originalCollection: String(d.originalCollection),
-          originalDocumentId: String(d.originalDocumentId),
-          originalSubType: d.originalSubType,
+          originalCollection: targetCol,
+          originalDocumentId: targetDocId,
+          originalSubType: targetSubType,
           deletionStatus: status,
-          updatedAt: Number(d.updatedAt || Date.now()),
+          updatedAt,
           recycleRecordId: recordId,
         },
         uid
       );
-    } else if (existing) {
-      recordPermanentTombstone(
-        {
-          originalCollection: existing.originalCollection,
-          originalDocumentId: existing.originalDocumentId,
-          originalSubType: existing.originalSubType,
-          deletionStatus: status,
-          updatedAt: Number(d?.updatedAt || Date.now()),
-          recycleRecordId: recordId,
-        },
-        uid
-      );
+      offlineRoomDb.upsertTombstone({
+        recordId: targetDocId,
+        ownerUid: uid,
+        moduleName: targetCol,
+        originalCollection: targetCol,
+        originalDocumentId: targetDocId,
+        deletionGeneration: remoteGen,
+        deletedAt: updatedAt,
+        operationId: String(d?.operationId || `remote_${recordId}`),
+        serverConfirmed: true,
+      });
+      offlineRoomDb.purgeVersionHistoryForRecord(uid, targetDocId);
     }
     if (existingIdx >= 0) {
       writeRecycleBinArray(items.filter((r) => r.recordId !== recordId), uid);

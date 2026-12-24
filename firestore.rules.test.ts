@@ -241,14 +241,14 @@ test('Static Security Rules Audit: firestore.rules & firebase-blueprint.json inv
     assert.ok(rulesContent.includes(modName), `firestore.rules must permit ${modName}`);
   }
   assert.ok(
-    rulesContent.includes("incoming().role == 'super_admin'"),
-    'admins collection must restrict role to super_admin only'
+    rulesContent.includes("incoming().role == 'admin'"),
+    'admins collection must restrict role to admin only'
   );
   assert.ok(
-    rulesContent.includes("request.auth.token.role == 'super_admin'") &&
-      rulesContent.includes("request.auth.token.email == 'gaulecalculator@gmail.com'") &&
-      rulesContent.includes('request.auth.token.email_verified == true'),
-    'isSuperAdmin must strictly require verified gaulecalculator@gmail.com and role==super_admin claim'
+    rulesContent.includes("request.auth.token.email == 'gaulecalculator@gmail.com'") &&
+      rulesContent.includes('request.auth.token.email_verified == true') &&
+      !rulesContent.includes("'super_admin'"),
+    'isAdmin must strictly require verified gaulecalculator@gmail.com without super_admin'
   );
 
   // 9. Storage rules cover all required UID namespaces
@@ -471,4 +471,76 @@ test('User Accounts Management Firestore Rules: Non-Private Governance, Blue Tic
     'Notifications rule must restrict user reads to ALL or targetUid == request.auth.uid'
   );
 });
+
+test('MDM Part 1 Firestore & Storage Rules: Canonical Modules, Version History, Devices & Server-Managed Registries', () => {
+  for (const modName of [
+    "'invoices'",
+    "'incomeExpense'",
+    "'goldSilver'",
+    "'recycleBin'",
+    "'versionHistory'",
+    "'devices'",
+    "'syncMetadata'",
+    "'auditLogs'",
+    "'notifications'",
+  ]) {
+    assert.ok(rulesContent.includes(modName), `firestore.rules must permit MDM module ${modName}`);
+  }
+
+  for (const fieldName of ["'recordId'", "'moduleName'", "'syncStatus'", "'deletionStatus'", "'operationId'", "'deletionGeneration'"]) {
+    assert.ok(rulesContent.includes(fieldName), `firestore.rules must permit canonical MDM field ${fieldName}`);
+  }
+
+  assert.match(rulesContent, /match \/versionHistory\/\{versionId\}/);
+  assert.match(rulesContent, /match \/devices\/\{deviceId\}/);
+  assert.match(rulesContent, /match \/syncMetadata\/\{metaId\}/);
+
+  for (const privatePath of [
+    '/permanentDeletionRegistry/{userId}/records/{recordId}',
+    '/accountDeletionRequests/{userId}',
+    '/writeLocks/{userId}',
+    '/deviceAuthorizations/{userId}/devices/{deviceId}',
+    '/backupValidation/{userId}/records/{backupId}',
+  ]) {
+    assert.ok(blueprintContent.firestore[privatePath], `Blueprint must define private server-managed path ${privatePath}`);
+  }
+
+  assert.match(rulesContent, /match \/permanentDeletionRegistry\/\{userId\}\/records\/\{recordId\}[\s\S]*allow write:\s*if false;/);
+  assert.match(rulesContent, /match \/accountDeletionRequests\/\{userId\}[\s\S]*allow list, write:\s*if false;/);
+  assert.match(rulesContent, /match \/writeLocks\/\{userId\}[\s\S]*allow list, write:\s*if false;/);
+
+  const storageRulesContent = fs.readFileSync(path.resolve(process.cwd(), 'storage.rules'), 'utf8');
+  for (const prefix of ['invoices', 'scanned']) {
+    assert.ok(
+      storageRulesContent.includes(`match /users/{userId}/${prefix}/{allPaths=**}`),
+      `storage.rules must isolate /users/{userId}/${prefix}`
+    );
+  }
+});
+
+test('MDM Part 2 Firestore Rules: Version History Diffs, Device Status & Backup Validation Immutability', () => {
+  for (const vhField of [
+    "'recordName'",
+    "'operationType'",
+    "'previousValues'",
+    "'updatedValues'",
+    "'restoredFromVersionId'",
+  ]) {
+    assert.ok(rulesContent.includes(vhField), `firestore.rules must permit Part 2 VersionHistory field ${vhField}`);
+  }
+
+  for (const devField of [
+    "'deviceName'",
+    "'lastSuccessfulSyncAt'",
+    "'deviceStatus'",
+    "'revokedAt'",
+  ]) {
+    assert.ok(rulesContent.includes(devField), `firestore.rules must permit Part 2 Device field ${devField}`);
+  }
+
+  assert.match(rulesContent, /match \/deviceAuthorizations\/\{userId\}\/devices\/\{deviceId\}[\s\S]*allow write:\s*if false;/);
+  assert.match(rulesContent, /match \/backupValidation\/\{userId\}\/records\/\{backupId\}[\s\S]*allow write:\s*if false;/);
+});
+
+
 
