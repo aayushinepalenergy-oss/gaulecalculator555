@@ -220,11 +220,48 @@ export interface StorageMonitorReport {
     storageFilesBytes: number;
     backupCount: number;
     backupBytes: number;
+    attachmentsBytes?: number;
+    attachmentsCount?: number;
+    tempFilesBytes?: number;
+    tempFilesCount?: number;
+    orphanedFilesBytes?: number;
+    orphanedFilesCount?: number;
+    failedUploadsCount?: number;
+    duplicateFilesCount?: number;
+    duplicateFilesBytes?: number;
+    lastCleanupAt?: number | null;
+    lastCleanupStatus?: 'idle' | 'completed' | 'partial' | 'failed';
+    lastCleanupReclaimedBytes?: number;
     totalBytes: number;
     usageSourceNote: string;
   };
   modules: ModuleStorageMetric[];
   trends: StorageTrendPoint[];
+}
+
+export type DisasterRecoveryMode =
+  | 'automatic'
+  | 'full_backup'
+  | 'selective_module'
+  | 'database_repair'
+  | 'attachment_recovery'
+  | 'interrupted_sync';
+
+export interface DisasterRecoveryReport {
+  uid: string;
+  mode: DisasterRecoveryMode;
+  startedAt: number;
+  completedAt: number;
+  status: 'completed' | 'partial' | 'blocked_deleted_account' | 'failed' | 'key_locked';
+  checkedRecords: number;
+  recoveredRecords: number;
+  repairedRelationships: number;
+  verifiedAttachments: number;
+  missingAttachments: number;
+  blockedTombstones: number;
+  skippedStaleBackups: number;
+  warnings: string[];
+  details: string[];
 }
 
 export interface AutoBackupSettings {
@@ -290,11 +327,15 @@ export interface DataManagerDashboardMetrics {
   totalCloudRecords: number;
   pendingUploadsCount: number;
   failedOperationsCount: number;
+  permanentDeletePendingCount?: number;
+  cloudAttachmentsCount?: number;
+  userOwnedBackupsCount?: number;
   recycleBinItemsCount: number;
   versionHistoryCount: number;
   registeredDevicesCount: number;
   maxDevicesAllowed: number;
   lastSuccessfulSyncAt: number | null;
+  lastFailedSyncAt?: number | null;
   lastBackupTimestamp: number | null;
   localDatabaseSizeBytes: number;
   cloudStorageUsedBytes: number;
@@ -312,6 +353,17 @@ export type AccountDeletionState =
   | 'Firebase Deletion Confirmed'
   | 'Completed';
 
+export type DeletionStageStatus = 'pending' | 'completed' | 'failed' | 'waiting_for_internet';
+
+export interface AccountDeletionStageReport {
+  localDeletion: DeletionStageStatus;
+  firestoreDeletion: DeletionStageStatus;
+  storageDeletion: DeletionStageStatus;
+  backupDeletion: DeletionStageStatus;
+  deviceRevocation: DeletionStageStatus;
+  finalVerification: DeletionStageStatus;
+}
+
 export interface AccountDeletionRequest {
   requestId: string;
   uid: string;
@@ -328,6 +380,11 @@ export interface AccountDeletionRequest {
   localWiped: boolean;
   cloudDeletedCount?: number;
   storageDeletedCount?: number;
+  backupsDeletedCount?: number;
+  devicesRevokedCount?: number;
+  verifiedCloudZero?: boolean;
+  verifiedStorageZero?: boolean;
+  stages?: AccountDeletionStageReport;
   notificationCreated?: boolean;
 }
 

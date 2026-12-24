@@ -58,7 +58,7 @@ const KEYS = {
   SKIPPED_AUTO_DATES: 'ghaule_milk_skipped_auto_dates_v1',
 };
 
-export const DEFAULT_MILK_AUTO_ADD_TIME = '06:00';
+export const DEFAULT_MILK_AUTO_ADD_TIME = '00:00';
 
 function getStorageKey(base: string): string {
   const user = authManager.getCurrentUser();
@@ -66,13 +66,11 @@ function getStorageKey(base: string): string {
   return `${base}_${uid}`;
 }
 
-export function getTodayISOLocal(): string {
-  const todayBS = adToBs(new Date());
-  try {
-    return bsToAd(todayBS.year, todayBS.month, todayBS.day).toISOString().split('T')[0];
-  } catch {
-    return new Date().toISOString().split('T')[0];
-  }
+export function getTodayISOLocal(now: Date = new Date()): string {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
 }
 
 export function getEffectiveRatesForDate(
@@ -236,6 +234,8 @@ export function saveMilkCustomer(
       target = {
         ...customers[index],
         ...data,
+        autoAddDaily: true,
+        autoAddTime: DEFAULT_MILK_AUTO_ADD_TIME,
         ownerUid,
         updatedAt: now,
       };
@@ -243,6 +243,8 @@ export function saveMilkCustomer(
     } else {
       target = {
         ...data,
+        autoAddDaily: true,
+        autoAddTime: DEFAULT_MILK_AUTO_ADD_TIME,
         ownerUid,
         id: editId,
         createdAt: now,
@@ -253,6 +255,8 @@ export function saveMilkCustomer(
   } else {
     target = {
       ...data,
+      autoAddDaily: true,
+      autoAddTime: DEFAULT_MILK_AUTO_ADD_TIME,
       ownerUid,
       id: `mcust_${now}_${Math.random().toString(36).substring(2, 7)}`,
       createdAt: now,
@@ -666,7 +670,7 @@ export function getCustomerAutoAddTime(customer: MilkCustomer): string {
 
 export function isCustomerAutoAddEnabled(customer: MilkCustomer): boolean {
   const dailyLtr = (customer.morningMilk || 0) + (customer.eveningMilk || 0);
-  return customer.status === 'active' && dailyLtr > 0 && customer.autoAddDaily !== false;
+  return customer.status === 'active' && dailyLtr > 0;
 }
 
 export function formatAutoAddTimeDisplay(hhmm?: string, language = 'hi'): string {
@@ -702,7 +706,7 @@ export function shiftIsoDate(iso: string, deltaDays: number): string {
 
 export function computeAutoAddCutoffIso(
   now = new Date(),
-  scheduledHHMM = DEFAULT_MILK_AUTO_ADD_TIME,
+  _scheduledHHMM = DEFAULT_MILK_AUTO_ADD_TIME,
   todayIsoOverride?: string
 ): {
   todayIso: string;
@@ -712,18 +716,16 @@ export function computeAutoAddCutoffIso(
   todayDue: boolean;
   targetMaxIso: string;
 } {
-  const todayIso = todayIsoOverride || getTodayISOLocal();
+  const todayIso = todayIsoOverride || getTodayISOLocal(now);
   const yesterdayIso = shiftIsoDate(todayIso, -1);
   const currentHHMM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-  const normSched = normalizeAutoAddTime(scheduledHHMM);
-  const todayDue = currentHHMM >= normSched;
   return {
     todayIso,
     yesterdayIso,
     currentHHMM,
-    scheduledHHMM: normSched,
-    todayDue,
-    targetMaxIso: todayDue ? todayIso : yesterdayIso,
+    scheduledHHMM: DEFAULT_MILK_AUTO_ADD_TIME,
+    todayDue: true,
+    targetMaxIso: todayIso,
   };
 }
 
@@ -2861,8 +2863,17 @@ export async function pullMilkDataFromCloud(prePulledPayload?: Record<string, an
       }
     }
 
-    if (!remotePayload) return false;
-    return applyRemoteMilkBundle(user.uid, remotePayload);
+    const { userDriveCrypto } = await import('../security/userDriveCrypto');
+    let finalPayload: Record<string, any> | null = remotePayload;
+    if (finalPayload && userDriveCrypto.isE2eeEnvelope(finalPayload)) {
+      finalPayload = await userDriveCrypto.decryptRecordPayload(user.uid, finalPayload, {
+        module: 'milkManagement',
+        recordId: 'milk_management',
+      });
+    }
+
+    if (!finalPayload) return false;
+    return applyRemoteMilkBundle(user.uid, finalPayload);
   } catch (err) {
     console.warn('Pull milk Firebase data notice:', err);
     return false;
@@ -2939,12 +2950,20 @@ export async function syncMilkDataWithCloud(options?: {
 
     const safeBundle = shrinkLargeBundleIfNeeded(resolvedBundle);
     const existingRec = offlineRoomDb.getRecordsForUid(user.uid).find((r) => r.localKey === localKey);
+    const { userDriveCrypto } = await import('../security/userDriveCrypto');
+    const recVersion = existingRec?.version || 1;
+    const encryptedBundle = await userDriveCrypto.encryptRecordPayload(user.uid, {
+      module: 'milkManagement',
+      recordId: 'milk_management',
+      version: recVersion,
+      payload: safeBundle,
+    });
     const envelope = buildSanitizedUserRecordEnvelope({
       uid: user.uid,
       module: 'milkManagement',
       recordId: 'milk_management',
-      payload: safeBundle,
-      version: existingRec?.version || 1,
+      payload: encryptedBundle,
+      version: recVersion,
       updatedAt: now,
       syncedAt: now,
       action: 'set',

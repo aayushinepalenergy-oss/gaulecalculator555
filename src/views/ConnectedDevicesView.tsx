@@ -13,12 +13,17 @@ import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
+  Copy,
+  KeyRound,
   Loader2,
+  Lock,
   RefreshCw,
+  RotateCw,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
   Trash2,
+  Unlock,
 } from 'lucide-react';
 import { Language, UserProfile } from '../types';
 import { DeviceLimitConflictState, DeviceRegistration } from '../utils/mdmTypes';
@@ -27,10 +32,12 @@ import {
   isCurrentDeviceRevoked,
   refreshRegisteredDevices,
   registerCurrentDeviceWithServer,
-  revokeRegisteredDevice,
   subscribeDeviceChanges,
 } from '../utils/deviceManager';
 import { offlineRoomDb } from '../utils/offlineRoomDb';
+import { getKeyLossPermanentWarning, userDriveCrypto } from '../security/userDriveCrypto';
+import { keyEscrowManager } from '../security/keyEscrowManager';
+import { syncEngine } from '../firebase/syncEngine';
 import { pick5 } from '../utils/i18nHelper';
 import { localizeNumberString } from '../utils/universalTranslator';
 import { playTapSound, playSuccessSound } from '../utils/audio';
@@ -58,6 +65,30 @@ export const ConnectedDevicesView: React.FC<ConnectedDevicesViewProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [confirmRevokeTarget, setConfirmRevokeTarget] = useState<DeviceRegistration | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [rotateOnRevoke, setRotateOnRevoke] = useState(true);
+
+  const [keyStatus, setKeyStatus] = useState<{
+    ready: boolean;
+    fingerprint: string | null;
+    keyEpoch: number;
+    epochCount: number;
+    hasRecoveryPassphrase: boolean;
+    hasRecoveryCode: boolean;
+  }>({
+    ready: false,
+    fingerprint: null,
+    keyEpoch: 0,
+    epochCount: 0,
+    hasRecoveryPassphrase: false,
+    hasRecoveryCode: false,
+  });
+
+  const [passphraseInput, setPassphraseInput] = useState('');
+  const [generatedRecoveryCode, setGeneratedRecoveryCode] = useState<string | null>(null);
+  const [unlockSecretInput, setUnlockSecretInput] = useState('');
+  const [unlockMode, setUnlockMode] = useState<'passphrase' | 'recovery_code' | 'portable_key'>('passphrase');
+  const [showUnlockModal, setShowUnlockModal] = useState(false);
+  const [keyBusy, setKeyBusy] = useState<string | null>(null);
 
   const p = (en: string, hi: string, bho: string, mai: string, ne: string) =>
     pick5(language, { en, hi, bho, mai, ne }, 'ConnectedDevicesView');
@@ -68,6 +99,16 @@ export const ConnectedDevicesView: React.FC<ConnectedDevicesViewProps> = ({
       return;
     }
     setDevices(offlineRoomDb.getDeviceListForUid(uid));
+    void userDriveCrypto.getVaultStatus(uid).then((st) => {
+      setKeyStatus({
+        ready: st.ready,
+        fingerprint: st.fingerprint,
+        keyEpoch: st.keyEpoch,
+        epochCount: st.epochCount,
+        hasRecoveryPassphrase: st.hasRecoveryPassphrase,
+        hasRecoveryCode: st.hasRecoveryCode,
+      });
+    });
   };
 
   const handleRefreshFromServer = async () => {
@@ -78,8 +119,20 @@ export const ConnectedDevicesView: React.FC<ConnectedDevicesViewProps> = ({
       if (regRes.limitReached && regRes.conflict && onDeviceLimitConflict) {
         onDeviceLimitConflict(regRes.conflict);
       }
+      await keyEscrowManager.publishCurrentDevicePublicKey(uid).catch(() => null);
+      await keyEscrowManager.tryAutoUnlockFromDeviceGrant(uid).catch(() => null);
+      await keyEscrowManager.authorizePendingDevicesWithEncryptedGrants(uid).catch(() => null);
       const list = await refreshRegisteredDevices(uid);
       setDevices(list);
+      const st = await userDriveCrypto.getVaultStatus(uid);
+      setKeyStatus({
+        ready: st.ready,
+        fingerprint: st.fingerprint,
+        keyEpoch: st.keyEpoch,
+        epochCount: st.epochCount,
+        hasRecoveryPassphrase: st.hasRecoveryPassphrase,
+        hasRecoveryCode: st.hasRecoveryCode,
+      });
     } finally {
       setIsLoading(false);
     }
@@ -101,27 +154,163 @@ export const ConnectedDevicesView: React.FC<ConnectedDevicesViewProps> = ({
   const formatTime = (ms: number | null | undefined) =>
     ms ? new Date(ms).toLocaleString() : p('Not synced yet', 'अभी सिंक नहीं हुआ', 'अभी सिंक ना भइल', 'अखन सिंक नहि भेल', 'अहिलेसम्म सिङ्क भएको छैन');
 
+  const handleSavePassphrase = async () => {
+    if (!uid || keyBusy) return;
+    const clean = passphraseInput.trim();
+    if (clean.length < 6) {
+      showToast(
+        p(
+          'Recovery passphrase must be at least 6 characters.',
+          'रिकवरी पासफ़्रेज़ कम से कम ६ अक्षरों का होना चाहिए।',
+          'रिकवरी पासफ़्रेज़ कम से कम ६ अक्षर के होखे के चाहीं।',
+          'रिकवरी पासफ़्रेज़ कम सँ कम ६ अक्षरक होयबाक चाही।',
+          'रिकभरी पासफ्रेज कम्तिमा ६ अक्षरको हुनुपर्छ।'
+        )
+      );
+      return;
+    }
+    playTapSound();
+    setKeyBusy('passphrase');
+    try {
+      await keyEscrowManager.configureRecoveryPassphrase(uid, clean);
+      setPassphraseInput('');
+      playSuccessSound();
+      reloadLocal();
+      showToast(
+        p(
+          'Recovery passphrase saved and encrypted.',
+          'रिकवरी पासफ़्रेज़ सुरक्षित रूप से सेव हो गया।',
+          'रिकवरी पासफ़्रेज़ सुरक्षित सेव भइल।',
+          'रिकवरी पासफ़्रेज़ सुरक्षित सेव भेल।',
+          'रिकभरी पासफ्रेज सुरक्षित रूपमा सेभ भयो।'
+        )
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Could not save recovery passphrase.');
+    } finally {
+      setKeyBusy(null);
+    }
+  };
+
+  const handleGenerateRecoveryCode = async () => {
+    if (!uid || keyBusy) return;
+    playTapSound();
+    setKeyBusy('code');
+    try {
+      const res = await keyEscrowManager.generateAndSyncRecoveryCode(uid);
+      setGeneratedRecoveryCode(res.recoveryCode);
+      playSuccessSound();
+      reloadLocal();
+      showToast(
+        p(
+          'Recovery Code generated. Store it offline in a safe place.',
+          'रिकवरी कोड बन गया। इसे किसी सुरक्षित जगह पर लिखकर रखें।',
+          'रिकवरी कोड बन गइल। सुरक्षित जगह प राखीं।',
+          'रिकवरी कोड बनि गेल। सुरक्षित जगह पर राखू।',
+          'रिकभरी कोड तयार भयो। सुरक्षित स्थानमा राख्नुहोस्।'
+        )
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to generate recovery code.');
+    } finally {
+      setKeyBusy(null);
+    }
+  };
+
+  const handleRotateEncryptionKey = async () => {
+    if (!uid || keyBusy) return;
+    playTapSound();
+    setKeyBusy('rotate');
+    try {
+      const res = await userDriveCrypto.rotateAccountEncryptionKey(uid);
+      await keyEscrowManager.authorizePendingDevicesWithEncryptedGrants(uid).catch(() => null);
+      playSuccessSound();
+      reloadLocal();
+      showToast(
+        p(
+          `Encryption key rotated cleanly (Version ${res.newEpoch}).`,
+          `एन्क्रिप्शन कुंजी सफलतापूर्वक बदली गई (संस्करण ${res.newEpoch})।`,
+          `एन्क्रिप्शन कुंजी बदल गइल (संस्करण ${res.newEpoch})।`,
+          `एन्क्रिप्शन कुंजी बदलि गेल (संस्करण ${res.newEpoch})।`,
+          `इन्क्रिप्सन की सफलतापूर्वक परिवर्तन भयो (संस्करण ${res.newEpoch})।`
+        )
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Key rotation failed.');
+    } finally {
+      setKeyBusy(null);
+    }
+  };
+
+  const handleUnlockOnReplacementPhone = async () => {
+    if (!uid || keyBusy) return;
+    playTapSound();
+    setKeyBusy('unlock');
+    try {
+      const res = await keyEscrowManager.recoverAccessOnNewPhone(uid, unlockSecretInput, unlockMode);
+      setUnlockSecretInput('');
+      setShowUnlockModal(false);
+      playSuccessSound();
+      reloadLocal();
+      await syncEngine.pullAllUserDataFromCloud(uid).catch(() => null);
+      showToast(
+        p(
+          `Encryption access unlocked (Key Epoch ${res.keyEpoch}). Encrypted records restored.`,
+          `एन्क्रिप्शन एक्सेस अनलॉक हो गया (Key Epoch ${res.keyEpoch})।`,
+          `एन्क्रिप्शन एक्सेस अनलॉक भइल (Key Epoch ${res.keyEpoch})।`,
+          `एन्क्रिप्शन एक्सेस अनलॉक भेल (Key Epoch ${res.keyEpoch})।`,
+          `इन्क्रिप्सन पहुँच अनलक भयो (Key Epoch ${res.keyEpoch})।`
+        )
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Recovery unlock failed. Check your passphrase or code.');
+    } finally {
+      setKeyBusy(null);
+    }
+  };
+
   const handleConfirmRevoke = async () => {
     if (!uid || !confirmRevokeTarget || revokingId) return;
     playTapSound();
     setRevokingId(confirmRevokeTarget.deviceId);
     try {
-      const res = await revokeRegisteredDevice(uid, confirmRevokeTarget.deviceId);
-      setConfirmRevokeTarget(null);
-      if (res.ok) {
-        playSuccessSound();
-        reloadLocal();
-        showToast(
-          p(
-            'Device revoked cleanly. All your Cloud records remain safe.',
-            'डिवाइस हटाया गया। आपका सारा क्लाउड डेटा सुरक्षित है।',
-            'डिवाइस हट गइल। राउर सभे क्लाउड डेटा सुरक्षित बा।',
-            'डिवाइस हटि गेल। अहाँक सभ क्लाउड डेटा सुरक्षित अछि।',
-            'डिभाइस हटाइयो। तपाईंको सबै क्लाउड रेकर्ड सुरक्षित छन्।'
-          )
-        );
+      if (rotateOnRevoke && keyStatus.ready) {
+        const res = await keyEscrowManager.revokeLostDeviceAndRotateKey(uid, confirmRevokeTarget.deviceId);
+        setConfirmRevokeTarget(null);
+        if (res.revokedOk) {
+          playSuccessSound();
+          reloadLocal();
+          showToast(
+            p(
+              `Device revoked and key rotated to version ${res.newEpoch}. Cloud records stay intact.`,
+              `डिवाइस हटाया गया और सुरक्षा कुंजी संस्करण ${res.newEpoch} पर बदली गई। आपका क्लाउड डेटा सुरक्षित है।`,
+              'डिवाइस हट गइल आ सुरक्षा कुंजी बदल गइल। राउर डेटा सुरक्षित बा।',
+              'डिवाइस हटि गेल आ सुरक्षा कुंजी बदलि गेल। अहाँक डेटा सुरक्षित अछि।',
+              'डिभाइस हटाइयो र सुरक्षा की नयाँ संस्करणमा सारियो। तपाईंको डेटा सुरक्षित छ।'
+            )
+          );
+        } else {
+          showToast('Could not revoke device.');
+        }
       } else {
-        showToast(res.error || 'Could not revoke device.');
+        const { revokeRegisteredDevice } = await import('../utils/deviceManager');
+        const res = await revokeRegisteredDevice(uid, confirmRevokeTarget.deviceId);
+        setConfirmRevokeTarget(null);
+        if (res.ok) {
+          playSuccessSound();
+          reloadLocal();
+          showToast(
+            p(
+              'Device revoked cleanly. All your Cloud records remain safe.',
+              'डिवाइस हटाया गया। आपका सारा क्लाउड डेटा सुरक्षित है।',
+              'डिवाइस हट गइल। राउर सभे क्लाउड डेटा सुरक्षित बा।',
+              'डिवाइस हटि गेल। अहाँक सभ क्लाउड डेटा सुरक्षित अछि।',
+              'डिभाइस हटाइयो। तपाईंको सबै क्लाउड रेकर्ड सुरक्षित छन्।'
+            )
+          );
+        } else {
+          showToast(res.error || 'Could not revoke device.');
+        }
       }
     } finally {
       setRevokingId(null);
@@ -149,7 +338,7 @@ export const ConnectedDevicesView: React.FC<ConnectedDevicesViewProps> = ({
           <div className="min-w-0">
             <h2 className="text-base font-extrabold text-[#18243A] dark:text-[#EFF4FB] flex items-center gap-2 truncate">
               <Smartphone className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" />
-              <span>{p('Connected Devices', 'जुड़े हुए फोन', 'जुड़ल फोन', 'जुड़ल फोन', 'जडान भएका फोन')}</span>
+              <span>{p('Connected Devices & Keys', 'जुड़े हुए फोन और सुरक्षा कुंजी', 'जुड़ल फोन आ कुंजी', 'जुड़ल फोन आ कुंजी', 'जडान भएका फोन र सुरक्षा की')}</span>
             </h2>
             <p className="text-[11px] text-[#68758A] dark:text-[#94A3B8] truncate">
               {p(
@@ -180,11 +369,11 @@ export const ConnectedDevicesView: React.FC<ConnectedDevicesViewProps> = ({
       {!uid ? (
         <div className="neu-card rounded-2xl p-4 text-xs font-semibold text-[#68758A] dark:text-[#94A3B8]">
           {p(
-            'Sign in with your Google Account to manage connected phones across devices.',
-            'जुड़े हुए फोन देखने और नियंत्रित करने के लिए अपने Google Account से लॉगिन करें।',
+            'Sign in with your Google Account to manage connected phones and encryption keys.',
+            'जुड़े हुए फोन और सुरक्षा कुंजी नियंत्रित करने के लिए अपने Google Account से लॉगिन करें।',
             'जुड़ल फोन देखे खातिर अपना Google Account से लॉगिन करीं।',
             'जुड़ल फोन देखबाक लेल अपन Google Account सँ लॉगिन करू।',
-            'जडान भएका फोनहरू हेर्न आफ्नो Google Account बाट लगइन गर्नुहोस्।'
+            'जडान भएका फोनहरू र सुरक्षा की व्यवस्थापन गर्न Google Account बाट लगइन गर्नुहोस्।'
           )}
         </div>
       ) : (
@@ -203,6 +392,148 @@ export const ConnectedDevicesView: React.FC<ConnectedDevicesViewProps> = ({
               </span>
             </div>
           )}
+
+          {/* End-to-End Encryption & Key Recovery Card */}
+          <div className="neu-card rounded-2xl p-4 space-y-3" data-testid="e2ee-key-management-card">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Lock className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <div>
+                  <h3 className="text-xs font-extrabold text-[#18243A] dark:text-[#EFF4FB]">
+                    {p('End-to-End Encryption Vault', 'एंड-टू-एंड एन्क्रिप्शन तिजोरी', 'एंड-टू-एंड एन्क्रिप्शन तिजोरी', 'एंड-टू-एंड एन्क्रिप्शन तिजोरी', 'एन्ड-टु-एन्ड इन्क्रिप्सन भल्ट')}
+                  </h3>
+                  <p className="text-[11px] text-[#68758A] dark:text-[#94A3B8]">
+                    {keyStatus.ready
+                      ? p(
+                          `Active Key Epoch ${keyStatus.keyEpoch} • ID ${keyStatus.fingerprint?.slice(0, 8) || ''}`,
+                          `सक्रिय कुंजी संस्करण ${keyStatus.keyEpoch} • पहचान ${keyStatus.fingerprint?.slice(0, 8) || ''}`,
+                          `सक्रिय कुंजी ${keyStatus.keyEpoch} • पहचान ${keyStatus.fingerprint?.slice(0, 8) || ''}`,
+                          `सक्रिय कुंजी ${keyStatus.keyEpoch} • पहचान ${keyStatus.fingerprint?.slice(0, 8) || ''}`,
+                          `सक्रिय की संस्करण ${keyStatus.keyEpoch} • ID ${keyStatus.fingerprint?.slice(0, 8) || ''}`
+                        )
+                      : p(
+                          'Unlock required on this replacement phone',
+                          'इस नए फोन पर एन्क्रिप्शन कुंजी अनलॉक करें',
+                          'एह नया फोन पर कुंजी अनलॉक करीं',
+                          'एहि नव फोन पर कुंजी अनलॉक करू',
+                          'यो नयाँ फोनमा इन्क्रिप्सन की अनलक गर्नुहोस्'
+                        )}
+                  </p>
+                </div>
+              </div>
+              <span
+                className={`text-[10px] font-extrabold px-2 py-0.5 rounded-lg shrink-0 ${
+                  keyStatus.ready
+                    ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                }`}
+              >
+                {keyStatus.ready
+                  ? p('Unlocked', 'अनलॉक', 'अनलॉक', 'अनलॉक', 'अनलक')
+                  : p('Locked', 'लॉक', 'लॉक', 'लॉक', 'लक')}
+              </span>
+            </div>
+
+            <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-[11px] font-semibold text-amber-900 dark:text-amber-200 leading-relaxed">
+              {getKeyLossPermanentWarning(language)}
+            </div>
+
+            {/* Passphrase Setup */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-bold text-[#18243A] dark:text-[#EFF4FB]">
+                  {p('Recovery Passphrase', 'रिकवरी पासफ़्रेज़', 'रिकवरी पासफ़्रेज़', 'रिकवरी पासफ़्रेज़', 'रिकभरी पासफ्रेज')}
+                </span>
+                <span className="font-bold text-[#68758A] dark:text-[#94A3B8]">
+                  {keyStatus.hasRecoveryPassphrase
+                    ? p('Configured', 'सेट है', 'सेट बा', 'सेट अछि', 'सेट छ')
+                    : p('Not Set', 'सेट नहीं', 'सेट नइखे', 'सेट नहि', 'सेट छैन')}
+                </span>
+              </div>
+              <div className="flex gap-2">
+                <input
+                  type="password"
+                  value={passphraseInput}
+                  onChange={(e) => setPassphraseInput(e.target.value)}
+                  placeholder={p(
+                    'Enter new passphrase (min 6 chars)',
+                    'नया पासफ़्रेज़ लिखें (कम से कम ६ अक्षर)',
+                    'नया पासफ़्रेज़ लिखीं',
+                    'नव पासफ़्रेज़ लिखू',
+                    'नयाँ पासफ्रेज लेख्नुहोस्'
+                  )}
+                  className="flex-1 min-w-0 px-3 py-2 rounded-xl neu-inset-sm bg-transparent text-xs text-[#18243A] dark:text-[#EFF4FB] outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={Boolean(keyBusy) || passphraseInput.trim().length < 6}
+                  onClick={() => void handleSavePassphrase()}
+                  className="px-3 py-2 rounded-xl neu-btn-blue text-white text-xs font-extrabold cursor-pointer disabled:opacity-50 shrink-0"
+                >
+                  {p('Save', 'सेव करें', 'सेव करीं', 'सेव करू', 'सेभ')}
+                </button>
+              </div>
+            </div>
+
+            {/* Recovery Code + Key Rotation + Unlock New Phone Actions */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <button
+                type="button"
+                disabled={Boolean(keyBusy)}
+                onClick={() => void handleGenerateRecoveryCode()}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl neu-btn text-xs font-extrabold text-[#18243A] dark:text-[#EFF4FB] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <KeyRound className="w-3.5 h-3.5 text-[#2455C5] dark:text-[#7BA5FF]" />
+                <span>{p('Recovery Code', 'रिकवरी कोड', 'रिकवरी कोड', 'रिकवरी कोड', 'रिकभरी कोड')}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={Boolean(keyBusy) || !keyStatus.ready}
+                onClick={() => void handleRotateEncryptionKey()}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl neu-btn text-xs font-extrabold text-[#18243A] dark:text-[#EFF4FB] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <RotateCw className="w-3.5 h-3.5 text-[#2455C5] dark:text-[#7BA5FF]" />
+                <span>{p('Rotate Key', 'कुंजी बदलें', 'कुंजी बदलीं', 'कुंजी बदलू', 'की परिवर्तन')}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  playTapSound();
+                  setShowUnlockModal(true);
+                }}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl neu-btn text-xs font-extrabold text-[#2455C5] dark:text-[#7BA5FF] flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Unlock className="w-3.5 h-3.5" />
+                <span>{p('Recover Key', 'नया फोन अनलॉक', 'नया फोन अनलॉक', 'नव फोन अनलॉक', 'नयाँ फोन अनलक')}</span>
+              </button>
+            </div>
+
+            {generatedRecoveryCode && (
+              <div className="p-3 rounded-xl neu-inset-sm space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-extrabold text-emerald-700 dark:text-emerald-300 uppercase">
+                    {p('Save This Recovery Code Safely', 'यह रिकवरी कोड सुरक्षित स्थान पर रखें', 'ई रिकवरी कोड सुरक्षित राखीं', 'ई रिकवरी कोड सुरक्षित राखू', 'यो रिकभरी कोड सुरक्षित राख्नुहोस्')}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(generatedRecoveryCode).catch(() => {});
+                      showToast(p('Recovery Code copied.', 'रिकवरी कोड कॉपी हुआ।', 'रिकवरी कोड कॉपी भइल।', 'रिकवरी कोड कॉपी भेल।', 'रिकभरी कोड कपी भयो।'));
+                    }}
+                    className="text-[11px] font-extrabold text-[#2455C5] dark:text-[#7BA5FF] flex items-center gap-1 cursor-pointer"
+                  >
+                    <Copy className="w-3 h-3" />
+                    <span>{p('Copy', 'कॉपी', 'कॉपी', 'कॉपी', 'कपी')}</span>
+                  </button>
+                </div>
+                <p className="text-xs font-mono font-extrabold text-[#18243A] dark:text-[#EFF4FB] break-all select-text">
+                  {generatedRecoveryCode}
+                </p>
+              </div>
+            )}
+          </div>
 
           {/* Active Count Summary Meter */}
           <div className="neu-card rounded-2xl p-4 space-y-2.5">
@@ -236,11 +567,11 @@ export const ConnectedDevicesView: React.FC<ConnectedDevicesViewProps> = ({
             </div>
             <p className="text-[11px] text-[#68758A] dark:text-[#94A3B8]">
               {p(
-                'Revoking a phone only disconnects that device — it never deletes your saved Cloud Database records.',
-                'किसी फोन को हटाने पर केवल उस फोन का सिंक रुकता है — आपका क्लाउड डेटा कभी नहीं हटता।',
+                'Revoking a lost phone stops its sync access and can rotate your encryption key — your saved Cloud Database records stay intact.',
+                'खोए हुए फोन को हटाने से उसका सिंक रुकता है और सुरक्षा कुंजी बदली जा सकती है — आपका क्लाउड डेटा कभी नहीं हटता।',
                 'कौनो फोन हटवला पर सिर्फ ओकर सिंक रुकेला — राउर क्लाउड डेटा ना मिटेला।',
                 'कोनो फोन हटएला पर केवल ओकर सिंक रुकि जाएत अछि — अहाँक क्लाउड डेटा सुरक्षित रहैत अछि।',
-                'कुनै फोन हटाउँदा त्यस डिभाइसको सिङ्क मात्र रोकिन्छ — तपाईंको क्लाउड डेटा सुरक्षित रहन्छ।'
+                'हराएको फोन हटाउँदा त्यस डिभाइसको सिङ्क रोकिन्छ र सुरक्षा की परिवर्तन गर्न सकिन्छ — तपाईंको क्लाउड डेटा सुरक्षित रहन्छ।'
               )}
             </p>
           </div>
@@ -388,6 +719,23 @@ export const ConnectedDevicesView: React.FC<ConnectedDevicesViewProps> = ({
                 `"${confirmRevokeTarget.deviceName || confirmRevokeTarget.deviceLabel}" को सिङ्क तुरुन्त रोकिनेछ। तपाईंको क्लाउड रेकर्ड सुरक्षित रहनेछन्।`
               )}
             </p>
+            <label className="flex items-center gap-2 text-xs font-bold text-[#18243A] dark:text-[#EFF4FB] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={rotateOnRevoke}
+                onChange={(e) => setRotateOnRevoke(e.target.checked)}
+                className="rounded"
+              />
+              <span>
+                {p(
+                  'Also rotate account encryption key (recommended if phone was lost)',
+                  'सुरक्षा कुंजी भी बदलें (फोन खो जाने पर अनुशंसित)',
+                  'सुरक्षा कुंजी भी बदलीं',
+                  'सुरक्षा कुंजी सेहो बदलू',
+                  'सुरक्षा की पनि परिवर्तन गर्नुहोस् (फोन हराएमा सिफारिस)'
+                )}
+              </span>
+            </label>
             <div className="grid grid-cols-2 gap-2.5">
               <button
                 type="button"
@@ -410,6 +758,72 @@ export const ConnectedDevicesView: React.FC<ConnectedDevicesViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Recover Encryption Key on Replacement Phone Modal */}
+      {showUnlockModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[72] bg-[#18243A]/60 flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-sm neu-card rounded-3xl p-5 bg-[#EAF0F8] dark:bg-[#151E2E] space-y-4">
+            <h3 className="text-sm font-extrabold text-[#18243A] dark:text-[#EFF4FB]">
+              {p('Unlock Encrypted Records', 'एन्क्रिप्टेड रिकॉर्ड अनलॉक करें', 'एन्क्रिप्टेड रिकॉर्ड अनलॉक करीं', 'एन्क्रिप्टेड रिकॉर्ड अनलॉक करू', 'इन्क्रिप्टेड रेकर्ड अनलक गर्नुहोस्')}
+            </h3>
+            <div className="grid grid-cols-3 gap-1.5 text-[11px]">
+              {(['passphrase', 'recovery_code', 'portable_key'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setUnlockMode(m)}
+                  className={`py-1.5 px-2 rounded-lg font-extrabold cursor-pointer ${
+                    unlockMode === m
+                      ? 'neu-btn-blue text-white'
+                      : 'neu-btn text-[#68758A] dark:text-[#94A3B8]'
+                  }`}
+                >
+                  {m === 'passphrase'
+                    ? p('Passphrase', 'पासफ़्रेज़', 'पासफ़्रेज़', 'पासफ़्रेज़', 'पासफ्रेज')
+                    : m === 'recovery_code'
+                    ? p('Code', 'कोड', 'कोड', 'कोड', 'कोड')
+                    : p('Key', 'कुंजी', 'कुंजी', 'कुंजी', 'की')}
+                </button>
+              ))}
+            </div>
+            <input
+              type={unlockMode === 'passphrase' ? 'password' : 'text'}
+              value={unlockSecretInput}
+              onChange={(e) => setUnlockSecretInput(e.target.value)}
+              placeholder={
+                unlockMode === 'passphrase'
+                  ? p('Enter recovery passphrase', 'रिकवरी पासफ़्रेज़ लिखें', 'रिकवरी पासफ़्रेज़ लिखीं', 'रिकवरी पासफ़्रेज़ लिखू', 'रिकभरी पासफ्रेज लेख्नुहोस्')
+                  : unlockMode === 'recovery_code'
+                  ? 'GAULE-REC-...'
+                  : 'GHAULE-KEY-V3:...'
+              }
+              className="w-full px-3 py-2.5 rounded-xl neu-inset-sm bg-transparent text-xs text-[#18243A] dark:text-[#EFF4FB] outline-none"
+            />
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setShowUnlockModal(false)}
+                className="min-h-[42px] rounded-xl neu-btn text-xs font-bold text-[#18243A] dark:text-[#EFF4FB] cursor-pointer"
+              >
+                {p('Cancel', 'रद्द करें', 'रद्द करीं', 'रद्द करू', 'रद्द गर्नुहोस्')}
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(keyBusy) || !unlockSecretInput.trim()}
+                onClick={() => void handleUnlockOnReplacementPhone()}
+                className="min-h-[42px] rounded-xl neu-btn-blue text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
+              >
+                {p('Unlock', 'अनलॉक करें', 'अनलॉक करीं', 'अनलॉक करू', 'अनलक गर्नुहोस्')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
+

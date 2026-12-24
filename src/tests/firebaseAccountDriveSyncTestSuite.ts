@@ -122,6 +122,7 @@ async function runTests() {
   const { syncEngine } = await import('../firebase/syncEngine');
   const { authManager } = await import('../utils/authManager');
   const { saveNote } = await import('../utils/storage');
+  const { userDriveCrypto } = await import('../security/userDriveCrypto');
 
   const UID_A = 'uid_central_owner_A';
   const EMAIL_A = 'owner.a@gmail.com';
@@ -272,13 +273,22 @@ async function runTests() {
   const afterOnlineCounts = offlineRoomDb.getCounts(UID_A);
   const uploadedNote = firestoreByUid.get(UID_A)?.get('notes')?.get(noteA.id);
   const uploadedByaj = firestoreByUid.get(UID_A)?.get('byajLedger')?.get('byaj_fb_test_1');
+  const decryptedNote = uploadedNote?.data && (await userDriveCrypto.decryptRecordPayload(UID_A, uploadedNote.data));
+  const decryptedByaj = uploadedByaj?.data && (await userDriveCrypto.decryptRecordPayload(UID_A, uploadedByaj.data));
 
   assert('3.2 After reconnection, all pending records transition to SYNCED', afterOnlineCounts.pending === 0 && afterOnlineCounts.failed === 0 && afterOnlineCounts.synced >= 2);
-  assert('3.3 Note written under Firestore users/{UID_A}/notes/{id} with matching ownerUid', uploadedNote?.ownerUid === UID_A && uploadedNote?.data?.title === 'Offline Khata Note');
   assert(
-    '3.4 Bill photo uploaded to MY Firebase Storage users/{UID_A}/attachments/... and stored as HTTPS URL',
+    '3.3 Note written E2EE-encrypted under Firestore users/{UID_A}/notes/{id} with matching ownerUid (no plaintext title in cloud)',
+    uploadedNote?.ownerUid === UID_A &&
+      uploadedNote?.data?.__e2ee === true &&
+      uploadedNote?.data?.title === undefined &&
+      decryptedNote?.title === 'Offline Khata Note'
+  );
+  assert(
+    '3.4 Bill photo uploaded to MY Firebase Storage users/{UID_A}/attachments/... and stored E2EE-encrypted as HTTPS URL',
     storageByPath.has(`users/${UID_A}/attachments/byajLedger/byaj_fb_test_1/billPhoto`) &&
-      String(uploadedByaj?.data?.billPhoto || '').startsWith('https://firebasestorage.googleapis.com/')
+      uploadedByaj?.data?.__e2ee === true &&
+      String(decryptedByaj?.billPhoto || '').startsWith('https://firebasestorage.googleapis.com/')
   );
 
   // -------------------------------------------------------------------------
@@ -390,8 +400,8 @@ async function runTests() {
       storageText.includes('allow read, write: if false;')
   );
   assert(
-    '7.4 Kotlin OfflineSyncRepository uses FirebaseFirestore + FirebaseStorage under users/$uid (zero Google Drive sync)',
-    kotlinRepoText.includes('FirebaseFirestore') &&
+    '7.4 Kotlin OfflineSyncRepository uses FirebaseFirestore (via GauleFirebaseProvider) + FirebaseStorage under users/$uid (zero Google Drive sync)',
+    (kotlinRepoText.includes('FirebaseFirestore') || kotlinRepoText.includes('GauleFirebaseProvider')) &&
       kotlinRepoText.includes('FirebaseStorage') &&
       kotlinRepoText.includes('users/$uid') &&
       !kotlinRepoText.includes('GoogleDriveSyncClient')

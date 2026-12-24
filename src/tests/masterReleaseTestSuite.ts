@@ -103,6 +103,7 @@ async function runMasterTests() {
   const { syncEngine } = await import('../firebase/syncEngine');
   const { offlineRoomDb, makeRoomLocalKey } = await import('../utils/offlineRoomDb');
   const { authManager } = await import('../utils/authManager');
+  const { userDriveCrypto } = await import('../security/userDriveCrypto');
   const { saveNote, deleteNote, getStoredNotes } = await import('../utils/storage');
   const { googleAuthProvider, createGoogleLoginWithDriveProvider } = await import('../firebase/config');
 
@@ -234,6 +235,8 @@ async function runMasterTests() {
   await syncEngine.flushPendingQueue(UID_A);
   const postSyncSummary = syncEngine.getStatusSummary(UID_A);
   const byajRemote = getUserModMap(UID_A, 'byajLedger').get('byaj_master_1');
+  const byajRemoteDecrypted =
+    byajRemote?.data && (await userDriveCrypto.decryptRecordPayload(UID_A, byajRemote.data));
 
   assert(
     'B.1 Reconnection flushes all queued records to SYNCED with zero leftover pending/failed',
@@ -241,10 +244,12 @@ async function runMasterTests() {
     `pending=${postSyncSummary.pending}, failed=${postSyncSummary.failed}, synced=${postSyncSummary.synced}`
   );
   assert(
-    'B.2 Records stored in Firestore under users/{UID_A}/{module}/{recordId} and attachment in Firebase Storage',
+    'B.2 Records stored E2EE encrypted in Firestore under users/{UID_A}/{module}/{recordId} and attachment in Firebase Storage',
     getUserModMap(UID_A, 'notes').size >= 4 &&
       byajRemote?.ownerUid === UID_A &&
-      String(byajRemote?.data?.billPhoto || '').startsWith('https://firebasestorage.googleapis.com/') &&
+      byajRemote?.data?.__e2ee === true &&
+      byajRemote?.data?.billPhoto === undefined &&
+      String(byajRemoteDecrypted?.billPhoto || '').startsWith('https://firebasestorage.googleapis.com/') &&
       firebaseStorageObjects.has(`users/${UID_A}/attachments/byajLedger/byaj_master_1/billPhoto`)
   );
 
@@ -487,9 +492,10 @@ async function runMasterTests() {
   const gradleKt = fs.readFileSync(path.join(rootDir, 'android/app/build.gradle.kts'), 'utf8');
 
   assert(
-    'J.1 GauleOfflineDatabase defines non-destructive migrations (MIGRATION_1_2..3_4) & zero destructive fallback',
-    /version\s*=\s*[234]/.test(dbKt) &&
+    'J.1 GauleOfflineDatabase defines non-destructive migrations (MIGRATION_1_2..4_5) & zero destructive fallback',
+    /version\s*=\s*[2345]/.test(dbKt) &&
       dbKt.includes('MIGRATION_1_2') &&
+      dbKt.includes('MIGRATION_4_5') &&
       dbKt.includes('ADD COLUMN version') &&
       dbKt.includes('ADD COLUMN deleted_tombstone') &&
       !dbKt.includes('fallbackToDestructiveMigration')

@@ -403,7 +403,10 @@ export interface SyncStatusSummary {
   synced: number;
   failed: number;
   total: number;
+  permanentDeletePending?: number;
+  cloudAttachmentsCount?: number;
   lastSyncedAt: number | null;
+  lastFailedSyncAt?: number | null;
   lastPullAt?: number | null;
   lastError: string | null;
   driveConnected?: boolean;
@@ -412,12 +415,37 @@ export interface SyncStatusSummary {
   drivePermissionState?: DrivePermissionState;
   encryptionReady?: boolean;
   hasRecoveryPassphrase?: boolean;
+  hasRecoveryCode?: boolean;
+  keyEpoch?: number;
+  keyFingerprint?: string | null;
+  recoveryRequired?: boolean;
+  undecryptableCount?: number;
   visibleExportEnabled?: boolean;
   docsAuthorized?: boolean;
   activityAuthorized?: boolean;
   backupSizeBytes?: number;
   restoreStatus?: RestoreStatusState;
   restoreMessage?: string | null;
+  moduleHealth?: Array<{
+    module: string;
+    label: string;
+    total: number;
+    synced: number;
+    pending: number;
+    failed: number;
+    lastUpdatedAt: number;
+  }>;
+  recordDiagnostics?: Array<{
+    recordId: string;
+    module: string;
+    syncState: SyncRecordState;
+    action: 'set' | 'delete';
+    retryCount: number;
+    nextRetryAt: number | null;
+    lastError: string | null;
+    updatedAt: number;
+    syncedAt: number | null;
+  }>;
   recentRecords: Array<{
     localKey: string;
     module: string;

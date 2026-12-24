@@ -68,6 +68,8 @@ import {
 import { cloudBackupManager } from './utils/cloudBackupManager';
 import { runSafeMdmSchemaMigration } from './utils/schemaMigration';
 import { syncEngine } from './firebase/syncEngine';
+import { keyEscrowManager } from './security/keyEscrowManager';
+import { resumePendingAccountDeletionIfAny } from './utils/accountDataDeletion';
 import './utils/androidBridge';
 
 // Core tab & top calculator loaders (idle-preloaded after splash for instant first-tap opening)
@@ -234,10 +236,14 @@ export default function App() {
         runScheduledByajAutoAdd();
         void autoPurgeExpiredRecycleBin(targetUser.uid);
         if (!targetUser.isGuest) {
+          void resumePendingAccountDeletionIfAny(targetUser.uid).catch(() => {});
           const devRes = await registerCurrentDeviceWithServer(targetUser.uid).catch(() => null);
           if (devRes?.limitReached && devRes.conflict) {
             setDeviceLimitConflict(devRes.conflict);
           }
+          await keyEscrowManager.publishCurrentDevicePublicKey(targetUser.uid).catch(() => null);
+          await keyEscrowManager.tryAutoUnlockFromDeviceGrant(targetUser.uid).catch(() => null);
+          await keyEscrowManager.authorizePendingDevicesWithEncryptedGrants(targetUser.uid).catch(() => null);
           const restoreOpp = await detectNewPhoneRestoreOpportunity(targetUser.uid).catch(() => null);
           if (restoreOpp && !restoreOpp.dismissed && restoreOpp.step !== 'completed') {
             setNewPhoneRestoreState(restoreOpp);
@@ -298,11 +304,17 @@ export default function App() {
           runScheduledByajAutoAdd();
           void autoPurgeExpiredRecycleBin(resolvedUser.uid);
           if (!resolvedUser.isGuest) {
+            void resumePendingAccountDeletionIfAny(resolvedUser.uid).catch(() => {});
             void registerCurrentDeviceWithServer(resolvedUser.uid).then((devRes) => {
               if (devRes.limitReached && devRes.conflict) {
                 setDeviceLimitConflict(devRes.conflict);
               }
             });
+            void keyEscrowManager
+              .publishCurrentDevicePublicKey(resolvedUser.uid)
+              .then(() => keyEscrowManager.tryAutoUnlockFromDeviceGrant(resolvedUser.uid))
+              .then(() => keyEscrowManager.authorizePendingDevicesWithEncryptedGrants(resolvedUser.uid))
+              .catch(() => {});
             void detectNewPhoneRestoreOpportunity(resolvedUser.uid).then((opp) => {
               if (opp && !opp.dismissed && opp.step !== 'completed') {
                 setNewPhoneRestoreState(opp);
@@ -331,6 +343,12 @@ export default function App() {
     const handleOnlineRecovery = () => {
       const current = authManager.getCurrentUser();
       if (current && !current.isGuest) {
+        void resumePendingAccountDeletionIfAny(current.uid).catch(() => {});
+        void keyEscrowManager
+          .publishCurrentDevicePublicKey(current.uid)
+          .then(() => keyEscrowManager.tryAutoUnlockFromDeviceGrant(current.uid))
+          .then(() => keyEscrowManager.authorizePendingDevicesWithEncryptedGrants(current.uid))
+          .catch(() => {});
         void syncEngine.flushPendingQueue(current.uid).catch(() => {});
         void cloudBackupManager.maybeRunAutomaticBackup(current.uid, 'auto_24h').catch(() => {});
       }
@@ -350,6 +368,7 @@ export default function App() {
         runScheduledByajAutoAdd();
         void autoPurgeExpiredRecycleBin(current?.uid);
         if (current && !current.isGuest && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+          void resumePendingAccountDeletionIfAny(current.uid).catch(() => {});
           void syncEngine.flushPendingQueue(current.uid).catch(() => {});
           void cloudBackupManager.maybeRunAutomaticBackup(current.uid, 'auto_24h').catch(() => {});
         }
@@ -374,6 +393,20 @@ export default function App() {
     const milkAutoAddInterval = setInterval(() => {
       runScheduledDailyMilkAutoAdd();
       runScheduledByajAutoAdd();
+      const current = authManager.getCurrentUser();
+      const saveData = Boolean((navigator as any)?.connection?.saveData);
+      if (
+        current &&
+        !current.isGuest &&
+        !saveData &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false) &&
+        (typeof document === 'undefined' || document.visibilityState === 'visible')
+      ) {
+        const summary = syncEngine.getStatusSummary(current.uid);
+        if (summary.pending > 0 || summary.failed > 0) {
+          void syncEngine.flushPendingQueue(current.uid).catch(() => {});
+        }
+      }
     }, 30_000);
 
     return () => {

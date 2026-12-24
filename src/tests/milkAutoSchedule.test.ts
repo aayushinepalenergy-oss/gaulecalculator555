@@ -60,10 +60,9 @@ if (typeof (globalThis as any).CustomEvent === 'undefined') {
 
 const storage = await import('../utils/milkManagementStorage');
 
-test('Daily 6:00 AM milk auto-add triggers at 06:00, catches up past days, and avoids duplicates', () => {
+test('Date-based milk auto-add triggers immediately at 00:00 when date changes (Dec 24 -> Dec 25), catches up past days, and avoids duplicates', () => {
   memLocal.clear();
-  const todayIso = '2026-12-24';
-  const startIso = '2026-12-21'; // 3 past days (-3, -2, -1) + today
+  const startIso = '2026-12-21'; // 21, 22, 23, 24
 
   const cust = storage.saveMilkCustomer({
     name: 'Ramesh Dairy',
@@ -78,47 +77,37 @@ test('Daily 6:00 AM milk auto-add triggers at 06:00, catches up past days, and a
     eveningMilk: 1,
     milkRate: 80,
     status: 'active',
-    autoAddDaily: true,
-    autoAddTime: '06:00',
   });
 
-  // 05:55 AM -> adds 21, 22, 23 only (3 days * Rs 240 = Rs 720), waits until 06:00 for today
-  const beforeSix = new Date(2026, 11, 24, 5, 55, 0);
-  const resBefore = storage.runScheduledDailyMilkAutoAdd({ now: beforeSix, todayIso });
-  assert.equal(resBefore.totalAddedDays, 3);
-  assert.equal(resBefore.addedDetails[0].addedAmount, 720);
+  // On 2026-12-24 at 00:00 (no time wait!) -> adds 21, 22, 23, 24 immediately (4 days * Rs 240 = Rs 960)
+  const dec24Midnight = new Date(2026, 11, 24, 0, 0, 0);
+  const resDec24 = storage.runScheduledDailyMilkAutoAdd({ now: dec24Midnight });
+  assert.equal(resDec24.totalAddedDays, 4);
+  assert.equal(resDec24.addedDetails[0].addedAmount, 960);
 
-  // Repeated check at 05:59 AM -> 0 duplicates added
-  const resBeforeRepeat = storage.runScheduledDailyMilkAutoAdd({
-    now: new Date(2026, 11, 24, 5, 59, 0),
-    todayIso,
+  // Repeated check on same date -> 0 duplicates added
+  const resRepeat = storage.runScheduledDailyMilkAutoAdd({
+    now: new Date(2026, 11, 24, 23, 59, 0),
   });
-  assert.equal(resBeforeRepeat.totalAddedDays, 0);
+  assert.equal(resRepeat.totalAddedDays, 0);
 
-  // Crosses 06:00 AM -> adds today (2026-12-24, Rs 240) automatically!
-  const atSix = new Date(2026, 11, 24, 6, 0, 0);
-  const resAtSix = storage.runScheduledDailyMilkAutoAdd({ now: atSix, todayIso });
-  assert.equal(resAtSix.totalAddedDays, 1);
-  assert.equal(resAtSix.addedDetails[0].addedAmount, 240);
+  // When date flips to Dec 25 at 00:00 -> adds Dec 25 (Rs 240) immediately!
+  const dec25Midnight = new Date(2026, 11, 25, 0, 0, 0);
+  const resDec25 = storage.runScheduledDailyMilkAutoAdd({ now: dec25Midnight });
+  assert.equal(resDec25.totalAddedDays, 1);
+  assert.equal(resDec25.addedDetails[0].addedAmount, 240);
 
   const records = storage.getStoredDailyMilkRecords(cust.id);
-  assert.equal(records.length, 4);
+  assert.equal(records.length, 5);
   const totalRs = records.reduce((s, r) => s + r.totalAmount, 0);
-  assert.equal(totalRs, 960);
-
-  // Subsequent ticks never duplicate today
-  const resAgain = storage.runScheduledDailyMilkAutoAdd({
-    now: new Date(2026, 11, 24, 8, 30, 0),
-    todayIso,
-  });
-  assert.equal(resAgain.totalAddedDays, 0);
+  assert.equal(totalRs, 1200);
 });
 
-test('Respects custom schedule time (18:00), manual deletions, No-Milk days & autoAddDaily=false', () => {
+test('Date-based milk auto-add keeps active customers running (even legacy autoAddDaily=false), and respects manual deletions & stopped customers', () => {
   memLocal.clear();
   const todayIso = '2026-12-24';
 
-  const eveningCust = storage.saveMilkCustomer({
+  const activeCust = storage.saveMilkCustomer({
     name: 'Sita Khata',
     address: 'Ward 4',
     mobile: '9800000002',
@@ -131,12 +120,10 @@ test('Respects custom schedule time (18:00), manual deletions, No-Milk days & au
     eveningMilk: 1,
     milkRate: 70,
     status: 'active',
-    autoAddDaily: true,
-    autoAddTime: '18:00',
   });
 
-  const pausedCust = storage.saveMilkCustomer({
-    name: 'Paused Khata',
+  const stoppedCust = storage.saveMilkCustomer({
+    name: 'Stopped Khata',
     address: 'Ward 5',
     mobile: '9800000003',
     startDate: todayIso,
@@ -147,36 +134,27 @@ test('Respects custom schedule time (18:00), manual deletions, No-Milk days & au
     morningMilk: 2,
     eveningMilk: 0,
     milkRate: 80,
-    status: 'active',
-    autoAddDaily: false,
-    autoAddTime: '06:00',
+    status: 'stopped',
   });
 
-  // At 10:00 AM -> neither 18:00 customer nor autoAddDaily=false customer gets today's entry
-  const morningRun = storage.runScheduledDailyMilkAutoAdd({
-    now: new Date(2026, 11, 24, 10, 0, 0),
+  // Even at 00:01 AM, activeCust gets today's entry; stoppedCust stays empty
+  const earlyRun = storage.runScheduledDailyMilkAutoAdd({
+    now: new Date(2026, 11, 24, 0, 1, 0),
     todayIso,
   });
-  assert.equal(morningRun.totalAddedDays, 0);
+  assert.equal(earlyRun.totalAddedDays, 1);
+  assert.equal(storage.getStoredDailyMilkRecords(activeCust.id).length, 1);
+  assert.equal(storage.getStoredDailyMilkRecords(stoppedCust.id).length, 0);
 
-  // At 18:05 PM -> eveningCust gets today's entry; pausedCust remains empty
-  const eveningRun = storage.runScheduledDailyMilkAutoAdd({
-    now: new Date(2026, 11, 24, 18, 5, 0),
-    todayIso,
-  });
-  assert.equal(eveningRun.totalAddedDays, 1);
-  assert.equal(storage.getStoredDailyMilkRecords(eveningCust.id).length, 1);
-  assert.equal(storage.getStoredDailyMilkRecords(pausedCust.id).length, 0);
-
-  // User deletes eveningCust's entry -> next tick MUST NOT re-create it automatically
-  const recId = storage.getStoredDailyMilkRecords(eveningCust.id)[0].id;
+  // User deletes activeCust's entry -> next tick MUST NOT re-create it automatically
+  const recId = storage.getStoredDailyMilkRecords(activeCust.id)[0].id;
   storage.deleteDailyMilkRecord(recId);
-  assert.equal(storage.getStoredDailyMilkRecords(eveningCust.id).length, 0);
+  assert.equal(storage.getStoredDailyMilkRecords(activeCust.id).length, 0);
 
   const afterDeleteRun = storage.runScheduledDailyMilkAutoAdd({
     now: new Date(2026, 11, 24, 19, 0, 0),
     todayIso,
   });
   assert.equal(afterDeleteRun.totalAddedDays, 0);
-  assert.equal(storage.getStoredDailyMilkRecords(eveningCust.id).length, 0);
+  assert.equal(storage.getStoredDailyMilkRecords(activeCust.id).length, 0);
 });

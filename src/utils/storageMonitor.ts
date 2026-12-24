@@ -14,7 +14,7 @@
  */
 
 import { collection, getDocs } from 'firebase/firestore';
-import { getMetadata, listAll, ref } from 'firebase/storage';
+import { deleteObject, getMetadata, listAll, ref } from 'firebase/storage';
 import { auth, db, storage } from '../firebase/config';
 import { normalizeSyncModuleName } from '../firebase/firestoreSanitizer';
 import {
@@ -27,7 +27,32 @@ import { getRecycleBinItems } from './recycleBinEngine';
 
 const TRENDS_KEY_PREFIX = 'ghaule_storage_trends_v1_';
 const LAST_REPORT_PREFIX = 'ghaule_storage_report_v1_';
+const CLEANUP_HISTORY_PREFIX = 'ghaule_storage_cleanup_v1_';
 const MAX_TREND_POINTS = 14;
+
+export interface ClassifiedStorageFile {
+  path: string;
+  bytes: number;
+  category: 'attachment' | 'backup' | 'temp' | 'failed_upload' | 'orphan' | 'duplicate';
+  md5Hash?: string;
+  updatedAt?: number;
+}
+
+export interface SafeStorageCleanupResult {
+  uid: string;
+  status: 'completed' | 'partial' | 'failed';
+  deletedCount: number;
+  reclaimedBytes: number;
+  skippedActiveCount: number;
+  errors: string[];
+  completedAt: number;
+}
+
+interface StoredCleanupMeta {
+  lastCleanupAt: number | null;
+  lastCleanupStatus: 'idle' | 'completed' | 'partial' | 'failed';
+  lastCleanupReclaimedBytes: number;
+}
 
 const MODULE_LABELS: Record<string, string> = {
   customers: 'Customers / Khata',
@@ -95,6 +120,37 @@ function countInlineAttachmentStats(val: unknown): { count: number; bytes: numbe
   return { count, bytes };
 }
 
+function extractStorageRefsFromValue(val: unknown, uid: string, out = new Set<string>(), depth = 0): Set<string> {
+  if (depth > 10 || val === null || val === undefined) return out;
+  if (typeof val === 'string') {
+    const marker = `users/${uid}/`;
+    if (val.includes(marker)) {
+      const idx = val.indexOf(marker);
+      out.add(val.slice(idx).split('#')[0].split('?')[0]);
+    }
+    if (val.includes(`users%2F${uid}%2F`)) {
+      try {
+        const decoded = decodeURIComponent(val);
+        const idx = decoded.indexOf(marker);
+        if (idx !== -1) {
+          out.add(decoded.slice(idx).split('#')[0].split('?')[0]);
+        }
+      } catch {}
+    }
+    return out;
+  }
+  if (Array.isArray(val)) {
+    val.forEach((item) => extractStorageRefsFromValue(item, uid, out, depth + 1));
+    return out;
+  }
+  if (typeof val === 'object') {
+    Object.values(val as Record<string, unknown>).forEach((v) =>
+      extractStorageRefsFromValue(v, uid, out, depth + 1)
+    );
+  }
+  return out;
+}
+
 function classifyLocalStorageKey(key: string, uid: string): string {
   const userPrefix = `ghaule_u_${uid}_`;
   const suffix = key.startsWith(userPrefix) ? key.slice(userPrefix.length) : key;
@@ -149,6 +205,40 @@ export function getCachedStorageReport(uid: string): StorageMonitorReport | null
   }
 }
 
+export function clearStorageMonitorCache(uid: string): void {
+  if (!uid || typeof localStorage === 'undefined') return;
+  try {
+    localStorage.removeItem(`${LAST_REPORT_PREFIX}${uid}`);
+    localStorage.removeItem(`${TRENDS_KEY_PREFIX}${uid}`);
+    localStorage.removeItem(`${CLEANUP_HISTORY_PREFIX}${uid}`);
+  } catch {}
+}
+
+function readCleanupMeta(uid: string): StoredCleanupMeta {
+  if (!uid || typeof localStorage === 'undefined') {
+    return { lastCleanupAt: null, lastCleanupStatus: 'idle', lastCleanupReclaimedBytes: 0 };
+  }
+  try {
+    const raw = localStorage.getItem(`${CLEANUP_HISTORY_PREFIX}${uid}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        lastCleanupAt: parsed.lastCleanupAt ?? null,
+        lastCleanupStatus: parsed.lastCleanupStatus || 'idle',
+        lastCleanupReclaimedBytes: Number(parsed.lastCleanupReclaimedBytes || 0),
+      };
+    }
+  } catch {}
+  return { lastCleanupAt: null, lastCleanupStatus: 'idle', lastCleanupReclaimedBytes: 0 };
+}
+
+function saveCleanupMeta(uid: string, meta: StoredCleanupMeta): void {
+  if (!uid || typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(`${CLEANUP_HISTORY_PREFIX}${uid}`, JSON.stringify(meta));
+  } catch {}
+}
+
 function readStorageTrends(uid: string): StorageTrendPoint[] {
   if (!uid || typeof localStorage === 'undefined') return [];
   try {
@@ -174,16 +264,18 @@ function saveStorageTrendPoint(uid: string, point: StorageTrendPoint): StorageTr
 async function listStorageFolderRecursive(
   folderRef: ReturnType<typeof ref>,
   depth = 0
-): Promise<Array<{ path: string; bytes: number; isBackup: boolean }>> {
-  if (depth > 3) return [];
+): Promise<Array<{ path: string; bytes: number; md5Hash?: string; updatedAt?: number; isBackup: boolean }>> {
+  if (depth > 16) return [];
   const res = await listAll(folderRef);
-  const out: Array<{ path: string; bytes: number; isBackup: boolean }> = [];
+  const out: Array<{ path: string; bytes: number; md5Hash?: string; updatedAt?: number; isBackup: boolean }> = [];
   for (const itemRef of res.items) {
     try {
       const meta = await getMetadata(itemRef);
       out.push({
         path: itemRef.fullPath,
         bytes: Number(meta.size || 0),
+        md5Hash: meta.md5Hash,
+        updatedAt: meta.updated ? Date.parse(meta.updated) : undefined,
         isBackup: itemRef.fullPath.includes('/backups/'),
       });
     } catch {
@@ -197,6 +289,78 @@ async function listStorageFolderRecursive(
   for (const prefixRef of res.prefixes) {
     const nested = await listStorageFolderRecursive(prefixRef, depth + 1);
     out.push(...nested);
+  }
+  return out;
+}
+
+function collectActiveReferencedStoragePaths(
+  uid: string,
+  cloudRawDocs: unknown[] = []
+): Set<string> {
+  const refs = new Set<string>();
+  const roomRecords = offlineRoomDb.getRecordsForUid(uid);
+  for (const rec of roomRecords) {
+    if (rec.deleted) continue;
+    extractStorageRefsFromValue(rec.payload, uid, refs);
+  }
+  const recycleItems = getRecycleBinItems({ uid });
+  for (const item of recycleItems) {
+    if (Array.isArray(item.attachmentReferences)) {
+      item.attachmentReferences.forEach((p) => {
+        if (typeof p === 'string' && p.includes(`users/${uid}/`)) {
+          refs.add(p.split('#')[0].split('?')[0]);
+        }
+      });
+    }
+    extractStorageRefsFromValue(item.originalData, uid, refs);
+    extractStorageRefsFromValue(item.cascadeChildren, uid, refs);
+  }
+  for (const docData of cloudRawDocs) {
+    extractStorageRefsFromValue(docData, uid, refs);
+  }
+  return refs;
+}
+
+function classifyUserStorageFiles(
+  uid: string,
+  rawFiles: Array<{ path: string; bytes: number; md5Hash?: string; updatedAt?: number; isBackup?: boolean }>,
+  referencedPaths: Set<string>
+): ClassifiedStorageFile[] {
+  const out: ClassifiedStorageFile[] = [];
+  const seenSignatures = new Set<string>();
+
+  for (const f of rawFiles) {
+    const p = String(f.path || '');
+    if (!p.startsWith(`users/${uid}/`)) continue;
+    const cleanPath = p.split('#')[0].split('?')[0];
+    const bytes = Math.max(0, Number(f.bytes || 0));
+
+    if (f.isBackup || cleanPath.includes('/backups/')) {
+      out.push({ path: cleanPath, bytes, category: 'backup', md5Hash: f.md5Hash, updatedAt: f.updatedAt });
+      continue;
+    }
+    if (cleanPath.includes('/temp/') || cleanPath.includes('/tmp/')) {
+      out.push({ path: cleanPath, bytes, category: 'temp', md5Hash: f.md5Hash, updatedAt: f.updatedAt });
+      continue;
+    }
+    if (cleanPath.includes('/failed/') || cleanPath.includes('/incomplete/') || bytes === 0) {
+      out.push({ path: cleanPath, bytes, category: 'failed_upload', md5Hash: f.md5Hash, updatedAt: f.updatedAt });
+      continue;
+    }
+
+    const isReferenced = referencedPaths.has(cleanPath);
+    const sig = f.md5Hash ? `md5:${f.md5Hash}` : `name:${cleanPath.split('/').pop()}:${bytes}`;
+    if (!isReferenced && seenSignatures.has(sig)) {
+      out.push({ path: cleanPath, bytes, category: 'duplicate', md5Hash: f.md5Hash, updatedAt: f.updatedAt });
+      continue;
+    }
+    seenSignatures.add(sig);
+
+    if (referencedPaths.size > 0 && !isReferenced) {
+      out.push({ path: cleanPath, bytes, category: 'orphan', md5Hash: f.md5Hash, updatedAt: f.updatedAt });
+    } else {
+      out.push({ path: cleanPath, bytes, category: 'attachment', md5Hash: f.md5Hash, updatedAt: f.updatedAt });
+    }
   }
   return out;
 }
@@ -233,6 +397,14 @@ export async function calculateStorageMonitorReport(
     for (let i = 0; i < localStorage.length; i += 1) {
       const key = localStorage.key(i);
       if (!key) continue;
+      // Ignore deletion tracking & notification state so wiped accounts reflect clean zero state
+      if (
+        key.startsWith('ghaule_acct_del_req_v1_') ||
+        key.startsWith('ghaule_del_gen_v1_') ||
+        key.startsWith('ghaule_data_deletion_notif_v1_')
+      ) {
+        continue;
+      }
 
       const belongsToUser = isGuest
         ? key.startsWith('ghaule_gst_') || key.startsWith('ghaule_guest_')
@@ -309,6 +481,15 @@ export async function calculateStorageMonitorReport(
   let storageFilesBytes = 0;
   let backupCount = 0;
   let backupBytes = 0;
+  let attachmentsCount = 0;
+  let attachmentsBytes = 0;
+  let tempFilesCount = 0;
+  let tempFilesBytes = 0;
+  let orphanedFilesCount = 0;
+  let orphanedFilesBytes = 0;
+  let failedUploadsCount = 0;
+  let duplicateFilesCount = 0;
+  let duplicateFilesBytes = 0;
   let usageSourceNote = 'Available Cloud usage info';
 
   const testProvider = (globalThis as any).__GHAULE_TEST_CLOUD_STORAGE_PROVIDER__;
@@ -320,16 +501,27 @@ export async function calculateStorageMonitorReport(
     storageFilesBytes = Number(cloudInfo?.storageFilesBytes || 0);
     backupCount = Number(cloudInfo?.backupCount || 0);
     backupBytes = Number(cloudInfo?.backupBytes || 0);
+    attachmentsCount = Number(cloudInfo?.attachmentsCount ?? storageFileCount);
+    attachmentsBytes = Number(cloudInfo?.attachmentsBytes ?? storageFilesBytes);
+    tempFilesCount = Number(cloudInfo?.tempFilesCount || 0);
+    tempFilesBytes = Number(cloudInfo?.tempFilesBytes || 0);
+    orphanedFilesCount = Number(cloudInfo?.orphanedFilesCount || 0);
+    orphanedFilesBytes = Number(cloudInfo?.orphanedFilesBytes || 0);
+    failedUploadsCount = Number(cloudInfo?.failedUploadsCount || 0);
+    duplicateFilesCount = Number(cloudInfo?.duplicateFilesCount || 0);
+    duplicateFilesBytes = Number(cloudInfo?.duplicateFilesBytes || 0);
     if (cloudInfo?.usageSourceNote) usageSourceNote = String(cloudInfo.usageSourceNote);
   } else if (!isGuest && !isOffline && auth?.currentUser?.uid === cleanUid) {
     try {
+      const cloudRawPayloads: unknown[] = [];
       for (const colName of CLOUD_QUERY_MODULES) {
         try {
           const snap = await getDocs(collection(db, 'users', cleanUid, colName));
           snap.forEach((d) => {
             const raw = d.data() || {};
             if (raw.deleted === true) return;
-            const jsonBytes = utf8ByteLength(JSON.stringify(raw)) + 128; // + doc metadata overhead estimate
+            cloudRawPayloads.push(raw);
+            const jsonBytes = utf8ByteLength(JSON.stringify(raw)) + 128;
             estimatedCloudDbBytes += jsonBytes;
             if (colName === 'backups') {
               backupCount += 1;
@@ -349,14 +541,41 @@ export async function calculateStorageMonitorReport(
           });
         } catch {}
       }
-      const files = await listStorageFolderRecursive(ref(storage, `users/${cleanUid}`));
-      storageFileCount = files.filter((f) => !f.isBackup).length;
-      storageFilesBytes = files.filter((f) => !f.isBackup).reduce((s, f) => s + f.bytes, 0);
-      const storageBackupsBytes = files.filter((f) => f.isBackup).reduce((s, f) => s + f.bytes, 0);
+      const rawFiles = await listStorageFolderRecursive(ref(storage, `users/${cleanUid}`));
+      const referenced = collectActiveReferencedStoragePaths(cleanUid, cloudRawPayloads);
+      const classified = classifyUserStorageFiles(cleanUid, rawFiles, referenced);
+
+      for (const cf of classified) {
+        if (cf.category === 'backup') {
+          continue;
+        }
+        storageFileCount += 1;
+        storageFilesBytes += cf.bytes;
+        if (cf.category === 'attachment') {
+          attachmentsCount += 1;
+          attachmentsBytes += cf.bytes;
+        } else if (cf.category === 'temp') {
+          tempFilesCount += 1;
+          tempFilesBytes += cf.bytes;
+        } else if (cf.category === 'failed_upload') {
+          failedUploadsCount += 1;
+        } else if (cf.category === 'orphan') {
+          orphanedFilesCount += 1;
+          orphanedFilesBytes += cf.bytes;
+        } else if (cf.category === 'duplicate') {
+          duplicateFilesCount += 1;
+          duplicateFilesBytes += cf.bytes;
+        }
+      }
+
+      const storageBackupsBytes = classified
+        .filter((f) => f.category === 'backup')
+        .reduce((s, f) => s + f.bytes, 0);
       if (storageBackupsBytes > backupBytes) {
         backupBytes = storageBackupsBytes;
       }
-      usageSourceNote = 'Database footprint is estimated from active synced documents; file sizes are measured from Cloud Storage.';
+      usageSourceNote =
+        'Database footprint is estimated from active synced documents; file sizes are measured live from Cloud Storage for your account. Cloud Console totals reflect project-wide reporting and may lag behind live deletions.';
     } catch {
       usageSourceNote = 'Using last known local sync mirror while Cloud connection is unavailable.';
     }
@@ -376,6 +595,10 @@ export async function calculateStorageMonitorReport(
       ? 'Offline mode: showing estimated Cloud footprint based on synced records on this device.'
       : 'Estimated from synced records.';
   }
+
+  const cleanupMeta = isGuest
+    ? { lastCleanupAt: null, lastCleanupStatus: 'idle' as const, lastCleanupReclaimedBytes: 0 }
+    : readCleanupMeta(cleanUid);
 
   const modules: ModuleStorageMetric[] = Array.from(moduleStats.entries())
     .map(([module, s]) => ({
@@ -408,7 +631,13 @@ export async function calculateStorageMonitorReport(
       recycleBinBytes,
       versionHistoryBytes,
       pendingQueueBytes,
-      recordCount: Math.max(activeLocalRecords.length, modules.reduce((s, m) => s + (m.module !== 'recycleBin' && m.module !== 'versionHistory' ? m.localRecordCount : 0), 0)),
+      recordCount: Math.max(
+        activeLocalRecords.length,
+        modules.reduce(
+          (s, m) => s + (m.module !== 'recycleBin' && m.module !== 'versionHistory' ? m.localRecordCount : 0),
+          0
+        )
+      ),
       attachmentCount: localAttachmentsCount,
       pendingSyncCount,
       pendingPermanentDeleteCount,
@@ -426,6 +655,18 @@ export async function calculateStorageMonitorReport(
       storageFilesBytes,
       backupCount,
       backupBytes,
+      attachmentsBytes,
+      attachmentsCount,
+      tempFilesBytes,
+      tempFilesCount,
+      orphanedFilesBytes,
+      orphanedFilesCount,
+      failedUploadsCount,
+      duplicateFilesCount,
+      duplicateFilesBytes,
+      lastCleanupAt: cleanupMeta.lastCleanupAt,
+      lastCleanupStatus: cleanupMeta.lastCleanupStatus,
+      lastCleanupReclaimedBytes: cleanupMeta.lastCleanupReclaimedBytes,
       totalBytes: estimatedCloudDbBytes + storageFilesBytes + backupBytes,
       usageSourceNote,
     },
@@ -440,4 +681,167 @@ export async function calculateStorageMonitorReport(
   }
 
   return report;
+}
+
+/**
+ * Safely deletes ONLY unreferenced/safe-to-clean files under `users/{uid}/`:
+ * temp files, incomplete/failed uploads, verified orphaned attachments (not referenced by
+ * active docs, Recycle Bin, or verified backups), duplicates, and optional excess old backups
+ * (always keeping latest 2 verified backups).
+ */
+export async function runSafeStorageCleanup(
+  uid: string,
+  options?: { pruneObsoleteBackups?: boolean }
+): Promise<SafeStorageCleanupResult> {
+  const cleanUid = String(uid || '').trim();
+  const completedAt = Date.now();
+  if (!cleanUid || cleanUid.startsWith('guest_')) {
+    return {
+      uid: cleanUid,
+      status: 'completed',
+      deletedCount: 0,
+      reclaimedBytes: 0,
+      skippedActiveCount: 0,
+      errors: [],
+      completedAt,
+    };
+  }
+
+  const testCleanupFilesProvider = (globalThis as any).__GHAULE_TEST_STORAGE_CLEANUP_FILES__;
+  const testDeleteFn = (globalThis as any).__GHAULE_TEST_STORAGE_CLEANUP_DELETER__;
+
+  let deletedCount = 0;
+  let reclaimedBytes = 0;
+  let skippedActiveCount = 0;
+  const errors: string[] = [];
+
+  if (typeof testCleanupFilesProvider === 'function') {
+    const mockData = await testCleanupFilesProvider(cleanUid);
+    const rawFiles: Array<{ path: string; bytes: number; md5Hash?: string; updatedAt?: number }> =
+      Array.isArray(mockData?.files) ? mockData.files : [];
+    const activeRefs = new Set<string>([
+      ...collectActiveReferencedStoragePaths(cleanUid, mockData?.cloudDocs || []),
+      ...((Array.isArray(mockData?.referencedPaths) ? mockData.referencedPaths : []) as string[]),
+    ]);
+    const classified = classifyUserStorageFiles(cleanUid, rawFiles, activeRefs);
+    const backups = classified
+      .filter((f) => f.category === 'backup')
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    const obsoleteBackupPaths = options?.pruneObsoleteBackups
+      ? new Set(backups.slice(2).map((b) => b.path))
+      : new Set<string>();
+
+    for (const f of classified) {
+      if (!f.path.startsWith(`users/${cleanUid}/`)) continue;
+      if (activeRefs.has(f.path)) {
+        skippedActiveCount += 1;
+        continue;
+      }
+      const shouldDelete =
+        f.category === 'temp' ||
+        f.category === 'failed_upload' ||
+        f.category === 'orphan' ||
+        f.category === 'duplicate' ||
+        (f.category === 'backup' && obsoleteBackupPaths.has(f.path));
+
+      if (!shouldDelete) {
+        skippedActiveCount += 1;
+        continue;
+      }
+      try {
+        if (typeof testDeleteFn === 'function') {
+          await testDeleteFn(f.path);
+        }
+        deletedCount += 1;
+        reclaimedBytes += f.bytes;
+      } catch (err: any) {
+        errors.push(String(err?.message || `Failed deleting ${f.path}`));
+      }
+    }
+  } else {
+    if (auth?.currentUser?.uid !== cleanUid) {
+      return {
+        uid: cleanUid,
+        status: 'failed',
+        deletedCount: 0,
+        reclaimedBytes: 0,
+        skippedActiveCount: 0,
+        errors: ['Signed-in matching Google Account required for Cloud Storage cleanup.'],
+        completedAt,
+      };
+    }
+
+    try {
+      const cloudRawPayloads: unknown[] = [];
+      for (const colName of CLOUD_QUERY_MODULES) {
+        try {
+          const snap = await getDocs(collection(db, 'users', cleanUid, colName));
+          snap.forEach((d) => {
+            const raw = d.data() || {};
+            if (raw.deleted !== true) cloudRawPayloads.push(raw);
+          });
+        } catch {}
+      }
+
+      const activeRefs = collectActiveReferencedStoragePaths(cleanUid, cloudRawPayloads);
+      const rawFiles = await listStorageFolderRecursive(ref(storage, `users/${cleanUid}`));
+      const classified = classifyUserStorageFiles(cleanUid, rawFiles, activeRefs);
+      const backups = classified
+        .filter((f) => f.category === 'backup')
+        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      const obsoleteBackupPaths = options?.pruneObsoleteBackups
+        ? new Set(backups.slice(2).map((b) => b.path))
+        : new Set<string>();
+
+      for (const f of classified) {
+        if (!f.path.startsWith(`users/${cleanUid}/`)) continue;
+        if (activeRefs.has(f.path)) {
+          skippedActiveCount += 1;
+          continue;
+        }
+        const shouldDelete =
+          f.category === 'temp' ||
+          f.category === 'failed_upload' ||
+          f.category === 'orphan' ||
+          f.category === 'duplicate' ||
+          (f.category === 'backup' && obsoleteBackupPaths.has(f.path));
+
+        if (!shouldDelete) {
+          skippedActiveCount += 1;
+          continue;
+        }
+
+        try {
+          await deleteObject(ref(storage, f.path));
+          deletedCount += 1;
+          reclaimedBytes += f.bytes;
+        } catch (err: any) {
+          errors.push(String(err?.message || `Failed to delete ${f.path}`));
+        }
+      }
+    } catch (err: any) {
+      errors.push(String(err?.message || 'Storage cleanup error'));
+    }
+  }
+
+  const status: SafeStorageCleanupResult['status'] =
+    errors.length === 0 ? 'completed' : deletedCount > 0 ? 'partial' : 'failed';
+
+  saveCleanupMeta(cleanUid, {
+    lastCleanupAt: completedAt,
+    lastCleanupStatus: status,
+    lastCleanupReclaimedBytes: reclaimedBytes,
+  });
+
+  await calculateStorageMonitorReport(cleanUid).catch(() => {});
+
+  return {
+    uid: cleanUid,
+    status,
+    deletedCount,
+    reclaimedBytes,
+    skippedActiveCount,
+    errors,
+    completedAt,
+  };
 }

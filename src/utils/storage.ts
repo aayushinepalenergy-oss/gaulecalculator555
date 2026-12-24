@@ -401,8 +401,8 @@ export function saveByajLedgerEntry(
   const entries = getStoredByajLedger();
   const now = Date.now();
   const nowDate = new Date(now);
-  const autoAddDaily = entry.autoAddDaily ?? true;
-  const autoAddTime = normalizeByajAutoTime(entry.autoAddTime);
+  const autoAddDaily = true;
+  const autoAddTime = DEFAULT_BYAJ_AUTO_TIME;
   let updatedEntry: ByajLedgerEntry;
 
   if (id) {
@@ -411,6 +411,7 @@ export function saveByajLedgerEntry(
       ...entry,
       autoAddDaily,
       autoAddTime,
+      pausedAtDate: undefined,
       id,
       createdAt: existing ? existing.createdAt : now,
       updatedAt: now,
@@ -429,6 +430,7 @@ export function saveByajLedgerEntry(
       ...entry,
       autoAddDaily,
       autoAddTime,
+      pausedAtDate: undefined,
       id: `byaj_${now}_${Math.random().toString(36).substr(2, 5)}`,
       createdAt: now,
       updatedAt: now,
@@ -626,17 +628,19 @@ export function runScheduledByajAutoAdd(now: Date = new Date()): {
     const updatedIds: string[] = [];
     const changedEntries: ByajLedgerEntry[] = [];
     const nextList = entries.map((entry) => {
-      if (entry.isSettled || entry.autoAddDaily === false) {
+      if (entry.isSettled) {
         return entry;
       }
-      const scheduledTime = normalizeByajAutoTime(entry.autoAddTime || DEFAULT_BYAJ_AUTO_TIME);
+      const scheduledTime = DEFAULT_BYAJ_AUTO_TIME;
       const cutoffIso = computeByajCutoffIso(scheduledTime, now);
       const metrics = calculateByajEntryMetrics(
-        { ...entry, autoAddDaily: true, autoAddTime: scheduledTime },
+        { ...entry, autoAddDaily: true, autoAddTime: scheduledTime, pausedAtDate: undefined },
         now
       );
 
       const alreadySynced =
+        entry.autoAddDaily === true &&
+        !entry.pausedAtDate &&
         entry.lastAutoAccrualDate === cutoffIso &&
         entry.autoAccruedDays === metrics.totalDays &&
         entry.autoAccruedInterest === metrics.totalAccruedInterest &&
@@ -650,6 +654,7 @@ export function runScheduledByajAutoAdd(now: Date = new Date()): {
         ...entry,
         autoAddDaily: true,
         autoAddTime: scheduledTime,
+        pausedAtDate: undefined,
         lastAutoAccrualDate: cutoffIso,
         autoAccruedDays: metrics.totalDays,
         autoAccruedInterest: metrics.totalAccruedInterest,

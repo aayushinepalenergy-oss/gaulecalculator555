@@ -1150,15 +1150,31 @@ async function executeUidAccountDataWipe(
   requestId: string;
   cloudDeletedCount: number;
   storageDeletedCount: number;
+  deletionGeneration: number;
+  verifiedCloudZero: boolean;
+  verifiedStorageZero: boolean;
+  stages: {
+    localDeletion: 'completed';
+    firestoreDeletion: 'completed' | 'failed';
+    storageDeletion: 'completed' | 'failed';
+    backupDeletion: 'completed' | 'failed';
+    deviceRevocation: 'completed' | 'failed';
+    finalVerification: 'completed' | 'failed';
+  };
 }> {
   const serverNowMs = Timestamp.now().toMillis();
   const reqRef = db.collection('accountDeletionRequests').doc(uid);
   const lockRef = db.collection('writeLocks').doc(uid);
 
+  const existingReqSnap = await reqRef.get().catch(() => null);
+  const prevGen = Number(existingReqSnap?.data()?.deletionGeneration || 0);
+  const nextDeletionGeneration = prevGen + 1;
+
   await reqRef.set(
     {
       requestId,
       uid,
+      deletionGeneration: nextDeletionGeneration,
       status: 'Request Submitted',
       requestedAt: serverNowMs,
       updatedAt: serverNowMs,
@@ -1172,6 +1188,7 @@ async function executeUidAccountDataWipe(
       locked: true,
       requestId,
       reason: 'account_data_deletion',
+      deletionGeneration: nextDeletionGeneration,
       lockedAt: serverNowMs,
     },
     { merge: true }
@@ -1181,17 +1198,52 @@ async function executeUidAccountDataWipe(
 
   let cloudDeletedCount = 0;
   let storageDeletedCount = 0;
+  let backupsDeletedCount = 0;
+  let devicesRevokedCount = 0;
 
   try {
     const userDocRef = db.collection('users').doc(uid);
+
+    // Count existing backups & devices before recursive purge for stage reporting
+    const backupSnap = await userDocRef.collection('backups').get().catch(() => null);
+    backupsDeletedCount = backupSnap ? backupSnap.docs.length : 0;
+    const devSnap = await userDocRef.collection('devices').get().catch(() => null);
+    devicesRevokedCount = devSnap ? devSnap.docs.length : 0;
+
+    // Count & delete all explicitly known modules plus any dynamically created subcollections (e.g., keyVault)
+    const visitedCollections = new Set<string>();
+    const subcollections = await userDocRef.listCollections().catch(() => []);
+    for (const subCol of subcollections) {
+      visitedCollections.add(subCol.id);
+      const snap = await subCol.get().catch(() => null);
+      if (snap && !snap.empty) {
+        cloudDeletedCount += snap.docs.length;
+      }
+    }
     for (const mod of ALLOWED_CLOUD_MODULES) {
-      const snap = await userDocRef.collection(mod).get();
-      if (!snap.empty) {
+      if (visitedCollections.has(mod)) continue;
+      const snap = await userDocRef.collection(mod).get().catch(() => null);
+      if (snap && !snap.empty) {
         cloudDeletedCount += snap.docs.length;
         for (const d of snap.docs) {
           await recursiveDeleteDoc(db, d.ref);
         }
       }
+    }
+
+    // Recursively delete entire users/{uid} document + every subcollection (keyVault, backups, versionHistory, devices, etc.)
+    if (typeof (db as any).recursiveDelete === 'function') {
+      await (db as any).recursiveDelete(userDocRef);
+    } else {
+      for (const subCol of subcollections) {
+        const snap = await subCol.get().catch(() => null);
+        if (snap && !snap.empty) {
+          for (const d of snap.docs) {
+            await recursiveDeleteDoc(db, d.ref);
+          }
+        }
+      }
+      await userDocRef.delete().catch(() => {});
     }
 
     // Also delete any shared_hisab documents owned exclusively by this uid
@@ -1203,34 +1255,96 @@ async function executeUidAccountDataWipe(
       }
     }
 
-    // Clean permanentDeletionRegistry & deviceAuthorizations subcollections for uid
+    // Clean permanentDeletionRegistry, deviceAuthorizations, backupValidation & account_governance
     const permSnap = await db.collection('permanentDeletionRegistry').doc(uid).collection('records').get().catch(() => null);
     if (permSnap && !permSnap.empty) {
       for (const d of permSnap.docs) await d.ref.delete().catch(() => {});
     }
+    await db.collection('permanentDeletionRegistry').doc(uid).delete().catch(() => {});
+
     const devAuthSnap = await db.collection('deviceAuthorizations').doc(uid).collection('devices').get().catch(() => null);
     if (devAuthSnap && !devAuthSnap.empty) {
+      devicesRevokedCount = Math.max(devicesRevokedCount, devAuthSnap.docs.length);
       for (const d of devAuthSnap.docs) await d.ref.delete().catch(() => {});
     }
-
-    await userDocRef.delete().catch(() => {});
+    await db.collection('deviceAuthorizations').doc(uid).delete().catch(() => {});
+    await recursiveDeleteDoc(db, db.collection('backupValidation').doc(uid)).catch(() => {});
     await db.collection('account_governance').doc(uid).delete().catch(() => {});
 
     const bucket = getStorage().bucket();
     const [files] = await bucket.getFiles({ prefix: `users/${uid}/` }).catch(() => [[]]);
     storageDeletedCount = Array.isArray(files) ? files.length : 0;
-    await bucket.deleteFiles({ prefix: `users/${uid}/` }).catch(() => {});
+    if (storageDeletedCount > 0) {
+      await bucket.deleteFiles({ prefix: `users/${uid}/`, force: true }).catch(async () => {
+        for (const f of files) {
+          await f.delete({ ignoreNotFound: true }).catch(() => {});
+        }
+      });
+    }
+
+    // Real post-wipe verification before confirming deletion
+    let verifiedCloudZero = true;
+    const postSubcols = await userDocRef.listCollections().catch(() => []);
+    for (const subCol of postSubcols) {
+      const checkSnap = await subCol.limit(1).get().catch(() => null);
+      if (checkSnap && !checkSnap.empty) {
+        verifiedCloudZero = false;
+        break;
+      }
+    }
+    const postUserDoc = await userDocRef.get().catch(() => null);
+    if (postUserDoc?.exists) {
+      verifiedCloudZero = false;
+    }
+
+    const [postFiles] = await bucket.getFiles({ prefix: `users/${uid}/`, maxResults: 1 }).catch(() => [[]]);
+    const verifiedStorageZero = !Array.isArray(postFiles) || postFiles.length === 0;
+
+    const stages = {
+      localDeletion: 'completed' as const,
+      firestoreDeletion: verifiedCloudZero ? ('completed' as const) : ('failed' as const),
+      storageDeletion: verifiedStorageZero ? ('completed' as const) : ('failed' as const),
+      backupDeletion: verifiedCloudZero && verifiedStorageZero ? ('completed' as const) : ('failed' as const),
+      deviceRevocation: verifiedCloudZero ? ('completed' as const) : ('failed' as const),
+      finalVerification: verifiedCloudZero && verifiedStorageZero ? ('completed' as const) : ('failed' as const),
+    };
+
+    if (!verifiedCloudZero || !verifiedStorageZero) {
+      const errAt = Timestamp.now().toMillis();
+      await reqRef.set(
+        {
+          requestId,
+          uid,
+          deletionGeneration: nextDeletionGeneration,
+          status: 'Partial Failure',
+          verifiedCloudZero,
+          verifiedStorageZero,
+          stages,
+          lastError: 'Residual cloud data detected during post-deletion verification.',
+          updatedAt: errAt,
+        },
+        { merge: true }
+      );
+      await lockRef.set({ uid, locked: false, unlockedAt: errAt }, { merge: true }).catch(() => {});
+      throw new HttpsError('internal', 'Residual cloud data remained after wipe; please retry.');
+    }
 
     const confirmedAt = Timestamp.now().toMillis();
     await reqRef.set(
       {
         requestId,
         uid,
+        deletionGeneration: nextDeletionGeneration,
         status: 'Firebase Deletion Confirmed',
         confirmedAt,
         updatedAt: confirmedAt,
         cloudDeletedCount,
         storageDeletedCount,
+        backupsDeletedCount,
+        devicesRevokedCount,
+        verifiedCloudZero: true,
+        verifiedStorageZero: true,
+        stages,
       },
       { merge: true }
     );
@@ -1253,18 +1367,29 @@ async function executeUidAccountDataWipe(
         locked: false,
         unlockedAt: confirmedAt,
         completedRequestId: requestId,
+        deletionGeneration: nextDeletionGeneration,
       },
       { merge: true }
     );
 
     // NOTE: Intentionally NEVER calls getAuth().deleteUser(uid). Google Account & Auth remain intact.
-    return { deletedUid: uid, requestId, cloudDeletedCount, storageDeletedCount };
+    return {
+      deletedUid: uid,
+      requestId,
+      cloudDeletedCount,
+      storageDeletedCount,
+      deletionGeneration: nextDeletionGeneration,
+      verifiedCloudZero: true,
+      verifiedStorageZero: true,
+      stages,
+    };
   } catch (err: any) {
     const errAt = Timestamp.now().toMillis();
     await reqRef.set(
       {
         requestId,
         uid,
+        deletionGeneration: nextDeletionGeneration,
         status: 'Partial Failure',
         lastError: String(err?.message || 'Cloud deletion interrupted').slice(0, 300),
         updatedAt: errAt,

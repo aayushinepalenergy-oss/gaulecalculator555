@@ -62,16 +62,13 @@ import {
   deleteByajLedgerEntry,
   addByajPayment,
   toggleByajSettled,
-  toggleByajAutoAdd,
-  updateByajAutoAddTime,
   runScheduledByajAutoAdd,
   deleteByajPayment,
 } from '../utils/storage';
 import {
   DEFAULT_BYAJ_AUTO_TIME,
   calculateByajEntryMetrics,
-  formatByajAutoTimeDisplay,
-  normalizeByajAutoTime,
+  getLocalTodayIso,
 } from '../utils/byajAutoEngine';
 import { playSuccessSound, playTapSound } from '../utils/audio';
 import { formatCurrency, getTodayBS, formatBSDate, formatDateToBS, formatDateToBSNumeric } from '../utils/nepaliCalendar';
@@ -357,9 +354,7 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
   const [borrowerPhone, setBorrowerPhone] = useState('');
   const [principalAmount, setPrincipalAmount] = useState('50000');
   const [monthlyRatePercent, setMonthlyRatePercent] = useState('2');
-  const [startDate, setStartDate] = useState(() => new Date().toISOString().split('T')[0]);
-  const [byajAutoAddDaily, setByajAutoAddDaily] = useState<boolean>(true);
-  const [byajAutoAddTime, setByajAutoAddTime] = useState<string>(DEFAULT_BYAJ_AUTO_TIME);
+  const [startDate, setStartDate] = useState(() => getLocalTodayIso());
   const [byajNote, setByajNote] = useState('');
   const [byajLiveNowMs, setByajLiveNowMs] = useState<number>(() => Date.now());
 
@@ -367,11 +362,11 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
   const [paymentDirection, setPaymentDirection] = useState<'received' | 'made'>('received');
   const [paymentCustomerName, setPaymentCustomerName] = useState('');
   const [paymentCustomerPhone, setPaymentCustomerPhone] = useState('');
-  const [paymentDateIso, setPaymentDateIso] = useState(() => new Date().toISOString().split('T')[0]);
+  const [paymentDateIso, setPaymentDateIso] = useState(() => getLocalTodayIso());
   const [paymentReturnDateIso, setPaymentReturnDateIso] = useState(() => {
     const d = new Date();
     d.setMonth(d.getMonth() + 1);
-    return d.toISOString().split('T')[0];
+    return getLocalTodayIso(d);
   });
   const [isPaymentDatePickerOpen, setIsPaymentDatePickerOpen] = useState(false);
   const [isReturnDatePickerOpen, setIsReturnDatePickerOpen] = useState(false);
@@ -396,6 +391,8 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
   };
 
   useEffect(() => {
+    let midnightTimeout: number | null = null;
+
     const syncAccrual = () => {
       const res = runScheduledByajAutoAdd();
       setByajLiveNowMs(Date.now());
@@ -403,7 +400,30 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
         setByajEntries(getStoredByajLedger());
       }
     };
+
+    const scheduleNextMidnightSync = () => {
+      if (midnightTimeout !== null) {
+        window.clearTimeout(midnightTimeout);
+      }
+      const now = new Date();
+      const nextMidnight = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() + 1,
+        0,
+        0,
+        0,
+        50
+      );
+      const msUntilMidnight = Math.max(1000, nextMidnight.getTime() - now.getTime());
+      midnightTimeout = window.setTimeout(() => {
+        syncAccrual();
+        scheduleNextMidnightSync();
+      }, msUntilMidnight);
+    };
+
     syncAccrual();
+    scheduleNextMidnightSync();
 
     const handleVisOrNet = () => {
       if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
@@ -415,6 +435,9 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
     window.addEventListener('offline', handleVisOrNet);
     document.addEventListener('visibilitychange', handleVisOrNet);
     return () => {
+      if (midnightTimeout !== null) {
+        window.clearTimeout(midnightTimeout);
+      }
       window.clearInterval(timer);
       window.removeEventListener('online', handleVisOrNet);
       window.removeEventListener('offline', handleVisOrNet);
@@ -457,8 +480,8 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
       principal: p,
       monthlyRate: r,
       startDate,
-      autoAddDaily: byajAutoAddDaily,
-      autoAddTime: normalizeByajAutoTime(byajAutoAddTime),
+      autoAddDaily: true,
+      autoAddTime: DEFAULT_BYAJ_AUTO_TIME,
       note: byajNote.trim(),
       payments: [],
       isSettled: false,
@@ -470,8 +493,6 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
     setBorrowerPhone('');
     setPrincipalAmount('50000');
     setMonthlyRatePercent('2');
-    setByajAutoAddDaily(true);
-    setByajAutoAddTime(DEFAULT_BYAJ_AUTO_TIME);
     setByajNote('');
     showToast(
       pick5(
@@ -724,47 +745,7 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
     setSelectedPaymentReceipt({ entry, payment });
   };
 
-  const handleToggleByajAuto = (id: string, nextEnabled: boolean) => {
-    playTapSound();
-    toggleByajAutoAdd(id, nextEnabled);
-    refreshByaj();
-    showToast(
-      nextEnabled
-        ? pick5(
-            'Auto daily interest enabled',
-            'रोज़ाना ऑटो ब्याज चालू हो गया',
-            'रोज़ाना ऑटो ब्याज चालू भइल',
-            'दैनिक ऑटो ब्याज चालू भेल',
-            'दैनिक स्वचालित ब्याज चालु भयो'
-          )
-        : pick5(
-            'Auto daily interest paused',
-            'रोज़ाना ऑटो ब्याज बंद किया गया',
-            'रोज़ाना ऑटो ब्याज बंद भइल',
-            'दैनिक ऑटो ब्याज बन्द भेल',
-            'दैनिक स्वचालित ब्याज बन्द गरियो'
-          )
-    );
-  };
-
-  const handleChangeByajAutoTime = (id: string, timeHHMM: string) => {
-    playTapSound();
-    const updated = updateByajAutoAddTime(id, timeHHMM);
-    refreshByaj();
-    if (updated) {
-      showToast(
-        pick5(
-          `Auto time set to ${formatByajAutoTimeDisplay(updated.autoAddTime, language)}`,
-          `ऑटो समय ${formatByajAutoTimeDisplay(updated.autoAddTime, language)} सेट हुआ`,
-          `ऑटो समय ${formatByajAutoTimeDisplay(updated.autoAddTime, language)} सेट भइल`,
-          `ऑटो समय ${formatByajAutoTimeDisplay(updated.autoAddTime, language)} सेट भेल`,
-          `स्वचालित समय ${formatByajAutoTimeDisplay(updated.autoAddTime, language)} सेट गरियो`
-        )
-      );
-    }
-  };
-
-  // Calculate Byaj Metrics (uses local calendar day + 12:01 AM cutoff & 1-day rate)
+  // Calculate Byaj Metrics (uses 100% local calendar date + 1-day rate)
   const calculateByajMetrics = (entry: ByajLedgerEntry) => {
     return calculateByajEntryMetrics(entry, new Date(byajLiveNowMs));
   };
@@ -1344,23 +1325,17 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                             {!entry.isSettled && (
                               <div
                                 data-testid={`byaj-auto-status-${entry.id}`}
-                                className={`flex items-center gap-1 text-[10px] font-semibold mt-0.5 ${
-                                  m.isAutoEnabled
-                                    ? 'text-[#027A48] dark:text-[#4ADE80]'
-                                    : 'text-[#68758A] dark:text-[#94A3B8]'
-                                }`}
+                                className="flex items-center gap-1 text-[10px] font-semibold mt-0.5 text-[#027A48] dark:text-[#4ADE80]"
                               >
-                                <Clock className="w-3 h-3 shrink-0" />
+                                <Calendar className="w-3 h-3 shrink-0" />
                                 <span className="truncate">
-                                  {m.isAutoEnabled
-                                    ? pick5(
-                                        `Auto daily ${formatByajAutoTimeDisplay(m.scheduledTime, language)}`,
-                                        `रोज़ ${formatByajAutoTimeDisplay(m.scheduledTime, language)} ऑटो जुड़ेगा`,
-                                        `रोज़ ${formatByajAutoTimeDisplay(m.scheduledTime, language)} ऑटो जुड़ी`,
-                                        `दैनिक ${formatByajAutoTimeDisplay(m.scheduledTime, language)} ऑटो जुड़त`,
-                                        `दैनिक ${formatByajAutoTimeDisplay(m.scheduledTime, language)} स्वतः थपिन्छ`
-                                      )
-                                    : pick5('Auto interest paused', 'ऑटो ब्याज बंद', 'ऑटो ब्याज बंद', 'ऑटो ब्याज बन्द', 'स्वचालित ब्याज बन्द')}
+                                  {pick5(
+                                    'Auto-adds daily by date',
+                                    'तारीख के अनुसार रोज़ ऑटो जुड़ेगा',
+                                    'तारीख के हिसाब से रोज़ ऑटो जुड़ी',
+                                    'तिथि अनुसार दैनिक ऑटो जुड़त',
+                                    'मिति अनुसार दैनिक स्वतः थपिन्छ'
+                                  )}
                                 </span>
                               </div>
                             )}
@@ -1452,84 +1427,48 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                             </div>
                           </div>
 
-                          {/* Daily 12:01 AM Auto-Accrual Control Bar (Online & Offline) */}
+                          {/* Daily Date-Based Automatic Interest Accrual Bar (Always Active, Online & Offline) */}
                           <div
                             data-testid={`byaj-auto-bar-${entry.id}`}
-                            className={`rounded-xl px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 border ${
+                            className={`rounded-xl px-3 py-2.5 flex items-center justify-between gap-2 border ${
                               entry.isSettled
                                 ? 'bg-slate-50/70 dark:bg-slate-900/40 border-[var(--neu-border-subtle)]'
-                                : m.isAutoEnabled
-                                ? 'bg-emerald-50/75 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/50'
-                                : 'bg-amber-50/75 dark:bg-amber-950/25 border-amber-200 dark:border-amber-800/50'
+                                : 'bg-emerald-50/75 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/50'
                             }`}
                           >
                             <div className="flex items-center gap-2 min-w-0 flex-1">
-                              <Clock
+                              <Calendar
                                 className={`w-4 h-4 shrink-0 ${
                                   entry.isSettled
                                     ? 'text-[#68758A]'
-                                    : m.isAutoEnabled
-                                    ? 'text-[#027A48] dark:text-[#4ADE80]'
-                                    : 'text-[#B45309] dark:text-[#FBBF24]'
+                                    : 'text-[#027A48] dark:text-[#4ADE80]'
                                 }`}
                               />
                               <div className="min-w-0">
                                 <span className="text-xs font-bold text-[#18243A] dark:text-[#EFF4FB] block leading-snug">
                                   {entry.isSettled
                                     ? pick5('Settled — daily accrual stopped', 'हिसाब चुकता — दैनिक ब्याज रुक गया', 'चुकता — दैनिक ब्याज रुकल', 'चुकता — दैनिक ब्याज रुकल', 'चुक्ता — दैनिक ब्याज रोकियो')
-                                    : m.isAutoEnabled
-                                    ? pick5(
-                                        `Auto-adds ${fmtDailyCur(m.dailyInterest)}/day at ${formatByajAutoTimeDisplay(m.scheduledTime, language)}`,
-                                        `रोज़ ${formatByajAutoTimeDisplay(m.scheduledTime, language)} पर ${fmtDailyCur(m.dailyInterest)}/दिन अपने आप जुड़ेगा`,
-                                        `रोज़ ${formatByajAutoTimeDisplay(m.scheduledTime, language)} पर ${fmtDailyCur(m.dailyInterest)}/दिन ऑटो जुड़ी`,
-                                        `दैनिक ${formatByajAutoTimeDisplay(m.scheduledTime, language)} पर ${fmtDailyCur(m.dailyInterest)}/दिन स्वतः जुड़त`,
-                                        `दैनिक ${formatByajAutoTimeDisplay(m.scheduledTime, language)} मा ${fmtDailyCur(m.dailyInterest)}/दिन स्वतः थपिन्छ`
-                                      )
-                                    : pick5('Daily auto-add is paused', 'रोज़ाना ऑटो ब्याज बंद है', 'रोज़ाना ऑटो ब्याज बंद बा', 'दैनिक ऑटो ब्याज बन्द अछि', 'दैनिक स्वचालित ब्याज बन्द छ')}
+                                    : pick5(
+                                        `Auto-adds ${fmtDailyCur(m.dailyInterest)}/day automatically by date`,
+                                        `तारीख के अनुसार रोज़ ${fmtDailyCur(m.dailyInterest)}/दिन अपने आप जुड़ेगा`,
+                                        `तारीख के हिसाब से रोज़ ${fmtDailyCur(m.dailyInterest)}/दिन ऑटो जुड़ी`,
+                                        `तिथि अनुसार दैनिक ${fmtDailyCur(m.dailyInterest)}/दिन स्वतः जुड़त`,
+                                        `मिति अनुसार दैनिक ${fmtDailyCur(m.dailyInterest)}/दिन स्वतः थपिन्छ`
+                                      )}
                                 </span>
                                 {!entry.isSettled && (
                                   <span className="text-[10px] text-[#68758A] dark:text-[#94A3B8] block">
                                     {pick5(
-                                      'Works both Online & Offline automatically',
-                                      'ऑनलाइन व ऑफलाइन दोनों में अपने आप काम करता है',
-                                      'ऑनलाइन आ ऑफलाइन दुनु में अपने आप काम करेला',
-                                      'ऑनलाइन आ ऑफलाइन दुनू मे स्वतः काज करैत अछि',
-                                      'अनलाइन र अफलाइन दुवैमा स्वतः काम गर्छ'
+                                      'Updates automatically on every new date (Online & Offline)',
+                                      'हर नई तारीख बदलते ही अपने आप जुड़ता है (Online व Offline)',
+                                      'हर नया तारीख बदलते ही अपने आप जुड़ेला (Online आ Offline)',
+                                      'प्रत्येक नव तिथि पर स्वतः जुड़ैत अछि (Online आ Offline)',
+                                      'हरेक नयाँ मितिमा स्वतः थपिन्छ (Online र Offline)'
                                     )}
                                   </span>
                                 )}
                               </div>
                             </div>
-
-                            {!entry.isSettled && (
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <input
-                                  type="time"
-                                  value={m.scheduledTime}
-                                  onClick={(e) => e.stopPropagation()}
-                                  onChange={(e) => handleChangeByajAutoTime(entry.id, e.target.value)}
-                                  aria-label="Daily auto add time"
-                                  className="neu-inset rounded-lg px-2 py-1 text-[11px] font-bold text-[#18243A] dark:text-[#EFF4FB] outline-none tabular-nums"
-                                />
-                                <button
-                                  type="button"
-                                  data-testid={`byaj-auto-toggle-${entry.id}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleToggleByajAuto(entry.id, !m.isAutoEnabled);
-                                  }}
-                                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold cursor-pointer transition ${
-                                    m.isAutoEnabled
-                                      ? 'bg-[#027A48] dark:bg-[#059669] text-white'
-                                      : 'neu-btn text-[#68758A] dark:text-[#94A3B8]'
-                                  }`}
-                                >
-                                  {m.isAutoEnabled
-                                    ? pick5('ON', 'चालू', 'चालू', 'चालू', 'चालु')
-                                    : pick5('OFF', 'बंद', 'बंद', 'बन्द', 'बन्द')}
-                                </button>
-                              </div>
-                            )}
                           </div>
 
                           {/* Payment History Preview Strip */}
@@ -1937,62 +1876,29 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
               />
             </div>
 
-            {/* Daily Automatic 12:01 AM Schedule Settings */}
-            <div className="neu-inset-sm rounded-2xl p-3 space-y-2.5">
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={byajAutoAddDaily}
-                  onChange={(e) => setByajAutoAddDaily(e.target.checked)}
-                  className="w-4 h-4 accent-[#027A48] rounded"
-                />
-                <span className="text-xs font-bold text-[#18243A] dark:text-[#EFF4FB]">
+            {/* Automatic Date-Based Daily Interest Info */}
+            <div className="neu-inset-sm rounded-2xl p-3 flex items-start gap-2.5">
+              <Calendar className="w-4 h-4 shrink-0 mt-0.5 text-[#027A48] dark:text-[#4ADE80]" />
+              <div className="space-y-0.5">
+                <span className="text-xs font-bold text-[#18243A] dark:text-[#EFF4FB] block">
                   {pick5(
-                    'Auto-add 1-day interest daily at 12:01 AM (Online & Offline)',
-                    'रोज़ाना रात 12:01 AM पर 1 दिन का ब्याज अपने आप जोड़ें (Online & Offline)',
-                    'रोज़ रात 12:01 AM पर १ दिन के ब्याज अपने आप जोड़ीं (Online & Offline)',
-                    'दैनिक राति 12:01 AM पर १ दिनक ब्याज स्वतः जोड़ू (Online & Offline)',
-                    'दैनिक राति 12:01 AM मा १ दिनको ब्याज स्वतः थप्नुहोस् (Online & Offline)'
+                    'Automatic daily interest by calendar date',
+                    'तारीख के अनुसार रोज़ 1 दिन का ब्याज अपने आप जुड़ेगा',
+                    'तारीख के हिसाब से रोज़ १ दिन के ब्याज अपने आप जुड़ी',
+                    'तिथि अनुसार दैनिक १ दिनक ब्याज स्वतः जुड़त',
+                    'मिति अनुसार दैनिक १ दिनको ब्याज स्वतः थपिन्छ'
                   )}
                 </span>
-              </label>
-
-              {byajAutoAddDaily && (
-                <div className="flex items-center justify-between gap-2 flex-wrap pl-6">
-                  <span className="text-[11px] font-semibold text-[#68758A] dark:text-[#94A3B8]">
-                    {pick5('Auto Time:', 'ऑटो समय:', 'ऑटो समय:', 'ऑटो समय:', 'स्वचालित समय:')}
-                  </span>
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    {[
-                      { val: '00:01', label: '12:01 AM' },
-                      { val: '06:00', label: '6:00 AM' },
-                      { val: '12:00', label: '12:00 PM' },
-                    ].map((preset) => (
-                      <button
-                        key={preset.val}
-                        type="button"
-                        onClick={() => {
-                          playTapSound();
-                          setByajAutoAddTime(preset.val);
-                        }}
-                        className={`px-2 py-1 rounded-lg text-[10px] font-bold cursor-pointer ${
-                          byajAutoAddTime === preset.val
-                            ? 'neu-btn-blue text-white'
-                            : 'neu-btn text-[#18243A] dark:text-[#EFF4FB]'
-                        }`}
-                      >
-                        {preset.label}
-                      </button>
-                    ))}
-                    <input
-                      type="time"
-                      value={byajAutoAddTime}
-                      onChange={(e) => setByajAutoAddTime(normalizeByajAutoTime(e.target.value))}
-                      className="neu-inset rounded-lg px-2 py-1 text-[11px] font-bold text-[#18243A] dark:text-[#EFF4FB] outline-none tabular-nums"
-                    />
-                  </div>
-                </div>
-              )}
+                <span className="text-[11px] text-[#68758A] dark:text-[#94A3B8] block">
+                  {pick5(
+                    'Updates automatically as soon as the date changes (Online & Offline).',
+                    'नई तारीख लगते ही अपने आप पैसा जुड़ जाएगा (Online व Offline)।',
+                    'नया तारीख लगते ही अपने आप पैसा जुड़ जाई (Online आ Offline)।',
+                    'नव तिथि लगितहि स्वतः पैसा जुड़ि जाएत (Online आ Offline)।',
+                    'नयाँ मिति सुरु हुनासाथ स्वतः रकम थपिन्छ (Online र Offline)।'
+                  )}
+                </span>
+              </div>
             </div>
 
             <div>

@@ -340,10 +340,13 @@ class UserDriveCrypto(context: Context) {
 
     fun importRecoveryKeyCode(uid: String, code: String): String {
         val parts = code.trim().split(":")
-        require(parts.size == 4 && parts[0] == "GHAULE-KEY-V2") {
+        require(parts.size >= 4 && (parts[0] == "GHAULE-KEY-V2" || parts[0] == "GHAULE-KEY-V3")) {
             "Invalid Recovery Key format."
         }
-        val (_, keyUid, expectedFp, dekB64) = parts
+        val keyUid = parts[1]
+        val expectedFp = parts[2]
+        val dekB64 = parts[3]
+        val epoch = parts.getOrNull(4)?.toIntOrNull()?.coerceAtLeast(1) ?: 1
         require(keyUid == uid) { "Recovery Key belongs to a different account UID." }
 
         val dek = Base64.decode(dekB64, Base64.NO_WRAP)
@@ -355,6 +358,259 @@ class UserDriveCrypto(context: Context) {
         }
 
         saveStoredDek(uid, dek)
+        saveEpochKey(uid, epoch, dekB64, actualFp)
         return actualFp
     }
+
+    private fun canonicalAadString(pairs: List<Pair<String, Any>>): String {
+        val sorted = pairs.sortedBy { it.first }
+        val sb = StringBuilder("{")
+        sorted.forEachIndexed { idx, (k, v) ->
+            if (idx > 0) sb.append(",")
+            sb.append(JSONObject.quote(k)).append(":")
+            when (v) {
+                is Number, is Boolean -> sb.append(v.toString())
+                else -> sb.append(JSONObject.quote(v.toString()))
+            }
+        }
+        sb.append("}")
+        return sb.toString()
+    }
+
+    private fun getActiveEpoch(uid: String): Int =
+        prefs.getInt("dek_epoch_$uid", 1).coerceAtLeast(1)
+
+    private fun saveEpochKey(uid: String, epoch: Int, dekB64: String, fp: String) {
+        val raw = prefs.getString("dek_ring_$uid", null)
+        val obj = runCatching { if (raw != null) JSONObject(unprotectWithKeystore(raw) ?: "{}") else JSONObject() }
+            .getOrDefault(JSONObject())
+        obj.put(epoch.toString(), JSONObject().apply {
+            put("epoch", epoch)
+            put("dekBase64", dekB64)
+            put("fingerprint", fp)
+        })
+        prefs.edit()
+            .putString("dek_ring_$uid", protectWithKeystore(obj.toString()))
+            .putInt("dek_epoch_$uid", maxOf(getActiveEpoch(uid), epoch))
+            .apply()
+    }
+
+    private fun resolveDekForEpoch(uid: String, requestedEpoch: Int, requestedFp: String): ByteArray? {
+        val activeDek = readStoredDek(uid) ?: return null
+        val activeFp = computeSha256Hex(activeDek).take(16)
+        if (requestedFp.isBlank() || requestedFp == activeFp) {
+            return activeDek
+        }
+        val raw = prefs.getString("dek_ring_$uid", null) ?: return null
+        val ringJson = unprotectWithKeystore(raw) ?: return null
+        val ringObj = runCatching { JSONObject(ringJson) }.getOrNull() ?: return null
+        val byEpoch = ringObj.optJSONObject(requestedEpoch.toString())
+        if (byEpoch != null && (requestedFp.isBlank() || byEpoch.optString("fingerprint") == requestedFp)) {
+            return runCatching { Base64.decode(byEpoch.getString("dekBase64"), Base64.NO_WRAP) }.getOrNull()
+        }
+        val keys = ringObj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val item = ringObj.optJSONObject(k) ?: continue
+            if (item.optString("fingerprint") == requestedFp) {
+                return runCatching { Base64.decode(item.getString("dekBase64"), Base64.NO_WRAP) }.getOrNull()
+            }
+        }
+        return null
+    }
+
+    fun isE2eeEnvelope(obj: JSONObject?): Boolean {
+        if (obj == null) return false
+        if (obj.optBoolean("__e2ee", false) && obj.optString("alg") == "AES-256-GCM" && obj.has("iv") && obj.has("ciphertext")) {
+            return true
+        }
+        return obj.optInt("v", 0) == 2 && obj.optString("alg") == "AES-256-GCM" &&
+            obj.optString("iv").isNotBlank() && obj.optString("ciphertext").isNotBlank() &&
+            obj.optString("ownerUid").isNotBlank()
+    }
+
+    /**
+     * Encrypts a JSON record payload into a canonical v3 E2EE envelope with AAD binding
+     * and ciphertext SHA-256 hash verified before decryption.
+     */
+    fun encryptRecordEnvelopeV3(
+        uid: String,
+        module: String,
+        recordId: String,
+        version: Int,
+        payload: JSONObject
+    ): JSONObject {
+        val dek = ensureUserVaultKey(uid)
+        val keyEpoch = getActiveEpoch(uid)
+        val keyFp = computeSha256Hex(dek).take(16)
+        val safeVersion = version.coerceAtLeast(1)
+
+        val aadCanonical = canonicalAadString(
+            listOf(
+                "v" to 3,
+                "ownerUid" to uid,
+                "module" to module,
+                "recordId" to recordId,
+                "version" to safeVersion,
+                "keyEpoch" to keyEpoch,
+                "keyFingerprint" to keyFp
+            )
+        )
+        val aadBytes = aadCanonical.toByteArray(StandardCharsets.UTF_8)
+        val aadHash = computeSha256Hex(aadBytes)
+
+        val plaintext = payload.toString()
+        val plaintextHash = computeSha256Hex(plaintext)
+        val iv = ByteArray(GCM_IV_BYTES).also { secureRandom.nextBytes(it) }
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(dek, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+        cipher.updateAAD(aadBytes)
+        val cipherBytes = cipher.doFinal(plaintext.toByteArray(StandardCharsets.UTF_8))
+        val ciphertextHash = computeSha256Hex(cipherBytes)
+
+        return JSONObject().apply {
+            put("__e2ee", true)
+            put("v", 3)
+            put("alg", "AES-256-GCM")
+            put("ownerUid", uid)
+            put("module", module)
+            put("recordId", recordId)
+            put("version", safeVersion)
+            put("keyEpoch", keyEpoch)
+            put("keyFingerprint", keyFp)
+            put("iv", Base64.encodeToString(iv, Base64.NO_WRAP))
+            put("aadHash", aadHash)
+            put("ciphertextHash", ciphertextHash)
+            put("plaintextHash", plaintextHash)
+            put("ciphertext", Base64.encodeToString(cipherBytes, Base64.NO_WRAP))
+            put("encryptedAt", System.currentTimeMillis())
+        }
+    }
+
+    /**
+     * Decrypts a v3 (AAD + pre-decrypt ciphertext hash) or v2 E2EE envelope.
+     */
+    fun decryptRecordEnvelope(uid: String, envelope: JSONObject): JSONObject {
+        if (!envelope.optBoolean("__e2ee", false) && envelope.optInt("v", 0) == 2) {
+            return JSONObject(decryptJsonString(uid, envelope.toString()))
+        }
+
+        val ownerUid = envelope.optString("ownerUid", "")
+        if (ownerUid != uid) {
+            throw SecurityException("UID isolation violation: encrypted record belongs to a different account.")
+        }
+        val ivB64 = envelope.optString("iv", "")
+        val cipherB64 = envelope.optString("ciphertext", "")
+        val expectedCipherHash = envelope.optString("ciphertextHash", "")
+        val expectedAadHash = envelope.optString("aadHash", "")
+        require(ivB64.isNotBlank() && cipherB64.isNotBlank() && expectedCipherHash.isNotBlank() && expectedAadHash.isNotBlank()) {
+            "Malformed v3 encrypted envelope."
+        }
+
+        val cipherBytes = Base64.decode(cipherB64, Base64.NO_WRAP)
+        val actualCipherHash = computeSha256Hex(cipherBytes)
+        if (!actualCipherHash.equals(expectedCipherHash, ignoreCase = true)) {
+            throw SecurityException("E2EE integrity check failed: ciphertext hash mismatch before decryption.")
+        }
+
+        val keyEpoch = envelope.optInt("keyEpoch", 1).coerceAtLeast(1)
+        val keyFp = envelope.optString("keyFingerprint", "")
+        val aadCanonical = canonicalAadString(
+            listOf(
+                "v" to 3,
+                "ownerUid" to ownerUid,
+                "module" to envelope.optString("module", ""),
+                "recordId" to envelope.optString("recordId", ""),
+                "version" to envelope.optInt("version", 1).coerceAtLeast(1),
+                "keyEpoch" to keyEpoch,
+                "keyFingerprint" to keyFp
+            )
+        )
+        val aadBytes = aadCanonical.toByteArray(StandardCharsets.UTF_8)
+        val actualAadHash = computeSha256Hex(aadBytes)
+        if (!actualAadHash.equals(expectedAadHash, ignoreCase = true)) {
+            throw SecurityException("E2EE metadata integrity failed: AAD hash mismatch.")
+        }
+
+        val dek = resolveDekForEpoch(uid, keyEpoch, keyFp)
+            ?: throw IllegalStateException("E2EE_KEY_LOCKED: Encryption key not unlocked on this device.")
+
+        val iv = Base64.decode(ivB64, Base64.NO_WRAP)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(dek, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+        cipher.updateAAD(aadBytes)
+        val plainBytes = cipher.doFinal(cipherBytes)
+        val plaintext = String(plainBytes, StandardCharsets.UTF_8)
+
+        val expectedPlainHash = envelope.optString("plaintextHash", "")
+        if (expectedPlainHash.isNotBlank()) {
+            val actualPlainHash = computeSha256Hex(plaintext)
+            if (!actualPlainHash.equals(expectedPlainHash, ignoreCase = true)) {
+                throw SecurityException("SHA-256 plaintext integrity check failed after decryption.")
+            }
+        }
+        return JSONObject(plaintext)
+    }
+
+    /**
+     * Encrypts attachment bytes into wire-compatible GENC3\0 packet.
+     */
+    fun encryptAttachmentBytes(
+        uid: String,
+        plainBytes: ByteArray,
+        storagePath: String,
+        mimeType: String
+    ): ByteArray {
+        val dek = ensureUserVaultKey(uid)
+        val keyEpoch = getActiveEpoch(uid)
+        val keyFp = computeSha256Hex(dek).take(16)
+        val aadCanonical = canonicalAadString(
+            listOf(
+                "v" to 3,
+                "ownerUid" to uid,
+                "purpose" to "attachment",
+                "storagePath" to storagePath,
+                "mimeType" to mimeType,
+                "keyEpoch" to keyEpoch,
+                "keyFingerprint" to keyFp
+            )
+        )
+        val aadBytes = aadCanonical.toByteArray(StandardCharsets.UTF_8)
+        val aadHash = computeSha256Hex(aadBytes)
+        val iv = ByteArray(GCM_IV_BYTES).also { secureRandom.nextBytes(it) }
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(dek, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+        cipher.updateAAD(aadBytes)
+        val cipherBytes = cipher.doFinal(plainBytes)
+        val ciphertextHash = computeSha256Hex(cipherBytes)
+
+        val headerBytes = JSONObject().apply {
+            put("v", 3)
+            put("alg", "AES-256-GCM")
+            put("ownerUid", uid)
+            put("storagePath", storagePath)
+            put("mimeType", mimeType)
+            put("keyEpoch", keyEpoch)
+            put("keyFingerprint", keyFp)
+            put("iv", Base64.encodeToString(iv, Base64.NO_WRAP))
+            put("aadHash", aadHash)
+            put("ciphertextHash", ciphertextHash)
+            put("encryptedAt", System.currentTimeMillis())
+        }.toString().toByteArray(StandardCharsets.UTF_8)
+
+        val magic = byteArrayOf(0x47, 0x45, 0x4E, 0x43, 0x33, 0x00) // "GENC3\0"
+        val out = ByteArray(magic.size + 4 + headerBytes.size + cipherBytes.size)
+        System.arraycopy(magic, 0, out, 0, magic.size)
+        val len = headerBytes.size
+        out[magic.size] = ((len ushr 24) and 0xFF).toByte()
+        out[magic.size + 1] = ((len ushr 16) and 0xFF).toByte()
+        out[magic.size + 2] = ((len ushr 8) and 0xFF).toByte()
+        out[magic.size + 3] = (len and 0xFF).toByte()
+        System.arraycopy(headerBytes, 0, out, magic.size + 4, headerBytes.size)
+        System.arraycopy(cipherBytes, 0, out, magic.size + 4 + headerBytes.size, cipherBytes.size)
+        return out
+    }
 }
+

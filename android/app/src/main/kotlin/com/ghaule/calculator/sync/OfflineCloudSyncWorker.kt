@@ -74,6 +74,11 @@ class OfflineCloudSyncWorker(
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
 
+        private fun periodicConstraints(): Constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .setRequiresBatteryNotLow(true)
+            .build()
+
         fun cancelImmediateSync(context: Context) {
             val wm = WorkManager.getInstance(context.applicationContext)
             wm.cancelUniqueWork(UNIQUE_IMMEDIATE_WORK)
@@ -99,7 +104,7 @@ class OfflineCloudSyncWorker(
 
         fun schedulePeriodicSync(context: Context) {
             val req = PeriodicWorkRequestBuilder<OfflineCloudSyncWorker>(15, TimeUnit.MINUTES)
-                .setConstraints(connectedConstraints())
+                .setConstraints(periodicConstraints())
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .build()
 

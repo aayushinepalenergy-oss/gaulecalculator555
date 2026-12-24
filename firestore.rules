@@ -433,7 +433,8 @@ service cloud.firestore {
         'previousValues',
         'updatedValues',
         'restoredFromVersionId',
-        'snapshot'
+        'snapshot',
+        'encryptedSnapshot'
       ]) &&
       data.keys().hasAll([
         'versionId',
@@ -464,7 +465,18 @@ service cloud.firestore {
       (!('previousValues' in data) || data.previousValues == null || data.previousValues is map) &&
       (!('updatedValues' in data) || data.updatedValues == null || data.updatedValues is map) &&
       (!('restoredFromVersionId' in data) || data.restoredFromVersionId == null || (data.restoredFromVersionId is string && data.restoredFromVersionId.size() <= 160)) &&
-      (!('snapshot' in data) || data.snapshot == null || data.snapshot is map);
+      (!('snapshot' in data) || data.snapshot == null || data.snapshot is map) &&
+      (!('encryptedSnapshot' in data) || data.encryptedSnapshot == null || data.encryptedSnapshot is map);
+    }
+
+    function isValidUserKeyVaultPayload(data, userId, docId) {
+      return data is map &&
+        data.keys().hasAll(['ownerUid']) &&
+        data.ownerUid is string &&
+        data.ownerUid == userId &&
+        (!('docId' in data) || (data.docId is string && data.docId == docId)) &&
+        !data.keys().hasAny(['dekBase64', 'rawKey', 'plaintextKey', 'privateKey', 'privateKeyJwk']) &&
+        (!('publicKeyJwk' in data) || (data.publicKeyJwk is map && !data.publicKeyJwk.keys().hasAny(['d'])));
     }
 
     function isValidUserDevicePayload(data, userId, deviceId) {
@@ -1223,6 +1235,22 @@ service cloud.firestore {
         allow delete: if isSignedIn() &&
           isValidId(userId) &&
           isValidId(metaId) &&
+          request.auth.uid == userId &&
+          resource.data.ownerUid == request.auth.uid;
+      }
+
+      // Per-UID E2EE wrapped key escrow & ECDH device public keys (strictly rejects plaintext private keys)
+      match /keyVault/{docId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(docId) && request.auth.uid == userId && (resource == null || resource.data.ownerUid == request.auth.uid);
+        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+        allow create, update: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(docId) &&
+          request.auth.uid == userId &&
+          isValidUserKeyVaultPayload(incoming(), userId, docId);
+        allow delete: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(docId) &&
           request.auth.uid == userId &&
           resource.data.ownerUid == request.auth.uid;
       }

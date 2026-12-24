@@ -542,5 +542,18 @@ test('MDM Part 2 Firestore Rules: Version History Diffs, Device Status & Backup 
   assert.match(rulesContent, /match \/backupValidation\/\{userId\}\/records\/\{backupId\}[\s\S]*allow write:\s*if false;/);
 });
 
+test('E2EE Security Rules: keyVault owner-only access, zero plaintext key storage, and versionHistory encryptedSnapshot', () => {
+  assert.ok(rulesContent.includes("'encryptedSnapshot'"), 'firestore.rules must permit encryptedSnapshot on versionHistory');
+  assert.match(rulesContent, /match \/keyVault\/\{docId\}/);
+  assert.ok(
+    rulesContent.includes("hasAny(['dekBase64', 'rawKey', 'plaintextKey', 'privateKey', 'privateKeyJwk'])"),
+    'keyVault rule must explicitly reject plaintext key fields'
+  );
+  assert.ok(
+    rulesContent.includes("!data.publicKeyJwk.keys().hasAny(['d'])"),
+    'keyVault rule must reject private ECDH key coordinate d in publicKeyJwk'
+  );
+});
+
 
 

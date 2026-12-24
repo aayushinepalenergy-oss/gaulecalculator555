@@ -469,7 +469,12 @@ class OfflineSyncRepository(context: Context) {
                                     ) {
                                         @Suppress("UNCHECKED_CAST")
                                         val remoteData = existingDoc.get("data") as? Map<String, Any?>
-                                        val adoptedPayload = if (remoteData != null) mapToJsonObject(remoteData) else JSONObject().apply { put("id", record.recordId) }
+                                        val adoptedRaw = if (remoteData != null) mapToJsonObject(remoteData) else JSONObject().apply { put("id", record.recordId) }
+                                        val adoptedPayload = if (crypto.isE2eeEnvelope(adoptedRaw)) {
+                                            runCatching { crypto.decryptRecordEnvelope(currentUid, adoptedRaw) }.getOrDefault(adoptedRaw)
+                                        } else {
+                                            adoptedRaw
+                                        }
                                         adoptedPayload.put("ownerUid", currentUid)
                                         dao.upsertRecord(
                                             record.copy(
@@ -529,7 +534,12 @@ class OfflineSyncRepository(context: Context) {
                                     ) {
                                         @Suppress("UNCHECKED_CAST")
                                         val remoteData = existingDoc.get("data") as? Map<String, Any?>
-                                        val adoptedPayload = if (remoteData != null) mapToJsonObject(remoteData) else JSONObject().apply { put("id", record.recordId) }
+                                        val adoptedRaw = if (remoteData != null) mapToJsonObject(remoteData) else JSONObject().apply { put("id", record.recordId) }
+                                        val adoptedPayload = if (crypto.isE2eeEnvelope(adoptedRaw)) {
+                                            runCatching { crypto.decryptRecordEnvelope(currentUid, adoptedRaw) }.getOrDefault(adoptedRaw)
+                                        } else {
+                                            adoptedRaw
+                                        }
                                         adoptedPayload.put("ownerUid", currentUid)
                                         dao.upsertRecord(
                                             record.copy(
@@ -575,6 +585,13 @@ class OfflineSyncRepository(context: Context) {
                                 withStorageUrls.put("syncStatus", "Synced to Cloud")
 
                                 val isRecycleBin = record.module == "recycle_bin" || record.module == "recycleBin"
+                                val e2eeEnvelope = crypto.encryptRecordEnvelopeV3(
+                                    uid = currentUid,
+                                    module = record.module,
+                                    recordId = record.recordId,
+                                    version = record.version.coerceAtLeast(1),
+                                    payload = withStorageUrls
+                                )
                                 val envelope = hashMapOf<String, Any?>(
                                     "id" to safeId,
                                     "recordId" to record.recordId,
@@ -591,7 +608,9 @@ class OfflineSyncRepository(context: Context) {
                                     "deletionStatus" to record.deletionStatus.ifBlank { "active" },
                                     "operationId" to (withStorageUrls.optString("operationId")),
                                     "deletionGeneration" to record.deletionGeneration,
-                                    "data" to jsonObjectToMap(withStorageUrls)
+                                    "e2ee" to true,
+                                    "keyEpoch" to e2eeEnvelope.optInt("keyEpoch", 1),
+                                    "data" to jsonObjectToMap(e2eeEnvelope)
                                 )
                                 if (isRecycleBin) {
                                     envelope["deletionStatus"] = withStorageUrls.optString("deletionStatus", "active")
@@ -747,10 +766,19 @@ class OfflineSyncRepository(context: Context) {
 
                         @Suppress("UNCHECKED_CAST")
                         val rawDataMap = doc.get("data") as? Map<String, Any?>
-                        val payloadObj = if (rawDataMap != null) {
+                        val remoteDataObj = if (rawDataMap != null) {
                             mapToJsonObject(rawDataMap)
                         } else {
                             JSONObject().apply { put("id", recordId) }
+                        }
+                        val payloadObj = if (crypto.isE2eeEnvelope(remoteDataObj)) {
+                            val decrypted = runCatching { crypto.decryptRecordEnvelope(uid, remoteDataObj) }.getOrNull()
+                            if (decrypted == null) {
+                                continue
+                            }
+                            decrypted
+                        } else {
+                            remoteDataObj
                         }
                         payloadObj.put("ownerUid", uid)
                         val payloadStr = payloadObj.toString()
@@ -898,11 +926,18 @@ class OfflineSyncRepository(context: Context) {
             val path = "users/$uid/$folder/$safeMod/$safeRec/$safeField.$ext"
 
             val storageRef = storage.reference.child(path)
+            val encryptedBytes = crypto.encryptAttachmentBytes(uid, bytes, path, mimeType)
             val metadata = StorageMetadata.Builder()
-                .setContentType(mimeType)
+                .setContentType("application/octet-stream")
+                .setCustomMetadata("ownerUid", uid)
+                .setCustomMetadata("e2ee", "genc3")
+                .setCustomMetadata("originalMimeType", mimeType)
+                .setCustomMetadata("storagePath", path)
                 .build()
-            storageRef.putBytes(bytes, metadata).await()
-            storageRef.downloadUrl.await().toString()
+            storageRef.putBytes(encryptedBytes, metadata).await()
+            val rawUrl = storageRef.downloadUrl.await().toString()
+            val sep = if (rawUrl.contains("#")) "&" else "#"
+            "$rawUrl${sep}genc=1&path=${android.net.Uri.encode(path)}"
         } catch (_: Throwable) {
             null
         }

@@ -17,6 +17,7 @@ import {
 import { resolveRecordAttachmentsForCloud } from '../../firebase/storageUploader';
 import { syncEngine } from '../../firebase/syncEngine';
 import { offlineRoomDb, type OfflineRoomRecord } from '../../utils/offlineRoomDb';
+import { userDriveCrypto } from '../../security/userDriveCrypto';
 import { ShopProfile, CustomerRecord, CustomerOrder, CustomerPaymentRecord } from '../types';
 
 class PasalFirestoreSyncEngine {
@@ -84,11 +85,18 @@ class PasalFirestoreSyncEngine {
           })
         : { id: rec.recordId, ownerUid: uid };
 
+    const encryptedData = await userDriveCrypto.encryptRecordPayload(uid, {
+      module: 'hamroPasal',
+      recordId: safeId,
+      version: rec.version || 1,
+      payload: resolvedData,
+    });
+
     const envelope = buildSanitizedUserRecordEnvelope({
       uid,
       module: 'hamroPasal',
       recordId: safeId,
-      payload: resolvedData,
+      payload: encryptedData,
       version: rec.version,
       updatedAt: coerceFiniteTimestamp(rec.updatedAt, now),
       syncedAt: now,
@@ -218,27 +226,42 @@ class PasalFirestoreSyncEngine {
           collection(db, 'users', uid, 'hamroPasal'),
           (snap) => {
             if (snap.metadata.hasPendingWrites) return;
-            let changed = false;
-            snap.docChanges().forEach((change) => {
-              const raw = change.doc.data() as any;
-              if (!raw || (raw.ownerUid && raw.ownerUid !== uid)) return;
-              const recId = String(raw.id || change.doc.id);
-              const isDel = change.type === 'removed' || raw.action === 'delete' || raw.deleted === true;
-              const payload = raw.data && typeof raw.data === 'object' ? raw.data : raw;
-              const merged = offlineRoomDb.upsertRemoteSynced({
-                ownerUid: uid,
-                module: 'hamroPasal',
-                recordId: recId,
-                collectionPath: `users/${uid}/hamroPasal/${recId}`,
-                payload,
-                updatedAt: Number(raw.updatedAt || payload?.updatedAt || Date.now()),
-                version: Number(raw.version || 1),
-                action: isDel ? 'delete' : 'set',
-                deleted: isDel,
-              });
-              if (merged) changed = true;
-            });
-            if (changed && onUpdate) onUpdate();
+            const changes = snap.docChanges();
+            void (async () => {
+              let changed = false;
+              for (const change of changes) {
+                const raw = change.doc.data() as any;
+                if (!raw || (raw.ownerUid && raw.ownerUid !== uid)) continue;
+                const recId = String(raw.id || change.doc.id);
+                const isDel = change.type === 'removed' || raw.action === 'delete' || raw.deleted === true;
+                const rawInner = raw.data && typeof raw.data === 'object' ? raw.data : raw;
+                let payload = rawInner;
+                if (!isDel && userDriveCrypto.isE2eeEnvelope(rawInner)) {
+                  try {
+                    payload = await userDriveCrypto.decryptRecordPayload(uid, rawInner, {
+                      module: 'hamroPasal',
+                      recordId: recId,
+                      version: Number(raw.version || 1),
+                    });
+                  } catch {
+                    continue;
+                  }
+                }
+                const merged = offlineRoomDb.upsertRemoteSynced({
+                  ownerUid: uid,
+                  module: 'hamroPasal',
+                  recordId: recId,
+                  collectionPath: `users/${uid}/hamroPasal/${recId}`,
+                  payload,
+                  updatedAt: Number(raw.updatedAt || payload?.updatedAt || Date.now()),
+                  version: Number(raw.version || 1),
+                  action: isDel ? 'delete' : 'set',
+                  deleted: isDel,
+                });
+                if (merged) changed = true;
+              }
+              if (changed && onUpdate) onUpdate();
+            })();
           },
           () => {}
         );

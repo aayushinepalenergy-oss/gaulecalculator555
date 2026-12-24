@@ -24,10 +24,15 @@ import {
   ShieldCheck,
   Trash2,
   Upload,
+  Wrench,
 } from 'lucide-react';
 import { Language, UserProfile } from '../types';
-import { AutoBackupSettings, NewPhoneRestoreState } from '../utils/mdmTypes';
+import { AutoBackupSettings, DisasterRecoveryMode, DisasterRecoveryReport, NewPhoneRestoreState } from '../utils/mdmTypes';
 import { CloudBackupItem, cloudBackupManager } from '../utils/cloudBackupManager';
+import {
+  getLatestDisasterRecoveryReport,
+  runDisasterRecovery,
+} from '../utils/disasterRecovery';
 import {
   detectNewPhoneRestoreOpportunity,
   getNewPhoneRestoreState,
@@ -65,6 +70,11 @@ export const BackupRestoreView: React.FC<BackupRestoreViewProps> = ({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [progressMsg, setProgressMsg] = useState<string | null>(null);
   const [confirmRestoreItem, setConfirmRestoreItem] = useState<CloudBackupItem | null>(null);
+  const [recoveryMode, setRecoveryMode] = useState<DisasterRecoveryMode>('automatic');
+  const [selectiveModules, setSelectiveModules] = useState<string[]>(['customers', 'dairy', 'byaj', 'shop']);
+  const [recoveryReport, setRecoveryReport] = useState<DisasterRecoveryReport | null>(() =>
+    uid ? getLatestDisasterRecoveryReport(uid) : null
+  );
 
   const p = (en: string, hi: string, bho: string, mai: string, ne: string) =>
     pick5(language, { en, hi, bho, mai, ne }, 'BackupRestoreView');
@@ -87,6 +97,7 @@ export const BackupRestoreView: React.FC<BackupRestoreViewProps> = ({
 
   useEffect(() => {
     setAutoCfg(cloudBackupManager.getAutoBackupSettings(uid));
+    setRecoveryReport(uid ? getLatestDisasterRecoveryReport(uid) : null);
     if (uid) {
       void loadCloudBackups();
     }
@@ -97,6 +108,46 @@ export const BackupRestoreView: React.FC<BackupRestoreViewProps> = ({
       unsub();
     };
   }, [uid]);
+
+  const handleRunDisasterRecovery = async () => {
+    if (!uid || busyAction) return;
+    playTapSound();
+    setBusyAction('disaster_recovery');
+    setProgressMsg(
+      p(
+        'Running integrity check and disaster recovery...',
+        'डेटा सुरक्षा जांच और रिकवरी चल रही है...',
+        'डेटा सुरक्षा जाँच आ रिकवरी चल रहल बा...',
+        'डेटा सुरक्षा जाँच आ रिकवरी चलि रहल अछि...',
+        'डेटा जाँच र विपद् पुनर्स्थापना हुँदैछ...'
+      )
+    );
+    try {
+      const rep = await runDisasterRecovery(uid, {
+        mode: recoveryMode,
+        modules: recoveryMode === 'selective_module' ? selectiveModules : undefined,
+        verifyAttachmentsOnline: recoveryMode === 'attachment_recovery',
+      });
+      setRecoveryReport(rep);
+      playSuccessSound();
+      showToast(
+        rep.status === 'completed'
+          ? p(
+              `Recovery verified cleanly (${rep.recoveredRecords} recovered, ${rep.repairedRelationships} repaired).`,
+              `रिकवरी सफलतापूर्वक पूरी हुई (${rep.recoveredRecords} सुधार)।`,
+              `रिकवरी पूरा भइल।`,
+              `रिकवरी पूरा भेल।`,
+              `पुनर्स्थापना सफलतापूर्वक पूरा भयो।`
+            )
+          : rep.warnings[0] || 'Recovery finished with notes.'
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Disaster recovery failed.');
+    } finally {
+      setBusyAction(null);
+      setProgressMsg(null);
+    }
+  };
 
   const handleToggleAutoBackup = () => {
     if (!uid) return;
@@ -476,6 +527,107 @@ export const BackupRestoreView: React.FC<BackupRestoreViewProps> = ({
                       </button>
                     </div>
                   </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 6-Mode Disaster Recovery System */}
+          <div className="neu-card rounded-2xl p-4 space-y-3" data-testid="disaster-recovery-card">
+            <div className="flex items-center gap-2">
+              <Wrench className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" />
+              <div>
+                <h3 className="text-xs font-extrabold text-[#18243A] dark:text-[#EFF4FB]">
+                  {p('Disaster Recovery System', 'आपातकालीन डेटा रिकवरी', 'आपातकालीन डेटा रिकवरी', 'आपातकालीन डेटा रिकवरी', 'विपद् डेटा पुनर्स्थापना')}
+                </h3>
+                <p className="text-[11px] text-[#68758A] dark:text-[#94A3B8]">
+                  {p(
+                    'Repair records, resume interrupted syncs, verify attachments, or restore selected modules safely',
+                    'अधूरा सिंक, टूटे रिकॉर्ड, फोटो अटैचमेंट या चुने हुए मॉड्यूल सुरक्षित ठीक करें',
+                    'अधूरा सिंक आ टूटल रिकॉर्ड सुरक्षित ठीक करीं',
+                    'अधूरा सिंक आ टूटल रिकॉर्ड सुरक्षित ठीक करू',
+                    'अधुरो सिङ्क, बिग्रिएका रेकर्ड र अट्याचमेन्ट सुरक्षित मर्मत गर्नुहोस्'
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]">
+              {(
+                [
+                  ['automatic', p('Automatic Recovery', 'ऑटो रिकवरी', 'ऑटो रिकवरी', 'ऑटो रिकवरी', 'अटो पुनर्स्थापना')],
+                  ['full_backup', p('Full Backup Restore', 'पूरा बैकअप रीस्टोर', 'पूरा बैकअप रीस्टोर', 'पूरा बैकअप रीस्टोर', 'पूर्ण ब्याकअप पुनर्स्थापना')],
+                  ['selective_module', p('Selective Module', 'चुना हुआ मॉड्यूल', 'चुनल मॉड्यूल', 'चुनल मॉड्यूल', 'छानिएको मोड्युल')],
+                  ['database_repair', p('Repair & Verify', 'डेटाबेस मरम्मत', 'डेटाबेस मरम्मत', 'डेटाबेस मरम्मत', 'डेटाबेस मर्मत')],
+                  ['attachment_recovery', p('Verify Attachments', 'अटैचमेंट जाँच', 'अटैचमेंट जाँच', 'अटैचमेंट जाँच', 'अट्याचमेन्ट जाँच')],
+                  ['interrupted_sync', p('Resume Sync', 'रुका सिंक चलाएँ', 'रुकल सिंक चलाईं', 'रुकल सिंक चलाउ', 'रोकिएको सिङ्क चलाउनुहोस्')],
+                ] as Array<[DisasterRecoveryMode, string]>
+              ).map(([m, label]) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setRecoveryMode(m)}
+                  className={`min-h-[38px] px-2.5 py-1.5 rounded-xl font-extrabold cursor-pointer text-center ${
+                    recoveryMode === m
+                      ? 'neu-btn-blue text-white'
+                      : 'neu-btn text-[#18243A] dark:text-[#EFF4FB]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {recoveryMode === 'selective_module' && (
+              <div className="flex flex-wrap gap-2 p-2.5 rounded-xl neu-inset-sm text-[11px]">
+                {['customers', 'dairy', 'byaj', 'shop', 'khata', 'tractor', 'bank', 'notes'].map((mod) => {
+                  const checked = selectiveModules.includes(mod);
+                  return (
+                    <label key={mod} className="flex items-center gap-1 font-bold text-[#18243A] dark:text-[#EFF4FB] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) => {
+                          setSelectiveModules((prev) =>
+                            e.target.checked ? [...prev, mod] : prev.filter((x) => x !== mod)
+                          );
+                        }}
+                      />
+                      <span className="capitalize">{mod}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+
+            <button
+              type="button"
+              disabled={Boolean(busyAction)}
+              onClick={() => void handleRunDisasterRecovery()}
+              data-testid="run-disaster-recovery-btn"
+              className="w-full min-h-[42px] px-3.5 py-2 rounded-xl neu-btn-blue text-white text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Wrench className="w-4 h-4" />
+              <span>{p('Run Verified Recovery', 'सुरक्षित रिकवरी शुरू करें', 'रिकवरी शुरू करीं', 'रिकवरी शुरू करू', 'सुरक्षित पुनर्स्थापना सुरु गर्नुहोस्')}</span>
+            </button>
+
+            {recoveryReport && (
+              <div className="p-3 rounded-xl neu-inset-sm space-y-1.5 text-[11px]" data-testid="disaster-recovery-report">
+                <div className="flex items-center justify-between font-extrabold">
+                  <span className="text-[#18243A] dark:text-[#EFF4FB]">
+                    {p('Latest Recovery Report', 'अंतिम रिकवरी रिपोर्ट', 'अंतिम रिकवरी रिपोर्ट', 'अन्तिम रिकवरी रिपोर्ट', 'अन्तिम पुनर्स्थापना रिपोर्ट')}: {recoveryReport.status}
+                  </span>
+                  <span className="text-[10px] text-[#68758A] dark:text-[#94A3B8]">
+                    {new Date(recoveryReport.completedAt).toLocaleString()}
+                  </span>
+                </div>
+                <p className="text-[#475569] dark:text-[#CBD5E1]">
+                  Checked: {recoveryReport.checkedRecords} • Recovered: {recoveryReport.recoveredRecords} • Repaired Links: {recoveryReport.repairedRelationships} • Tombstones Blocked: {recoveryReport.blockedTombstones}
+                </p>
+                {recoveryReport.warnings.map((w, i) => (
+                  <p key={i} className="text-amber-700 dark:text-amber-300 font-bold">
+                    • {w}
+                  </p>
                 ))}
               </div>
             )}

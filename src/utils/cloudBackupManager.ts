@@ -59,6 +59,8 @@ export interface BackupMetadata {
   storagePath?: string;
   encrypted?: boolean;
   keyFingerprint?: string;
+  keyEpoch?: number;
+  deletionGeneration?: number;
 }
 
 export interface CloudBackupItem {
@@ -84,6 +86,7 @@ const AUTO_BACKUP_CFG_PREFIX = 'ghaule_auto_backup_cfg_v1_';
 
 const EXCLUDED_KEY_PREFIXES = [
   'ghaule_vault_dek_v2_',
+  'ghaule_vault_wrapped_v3_',
   'ghaule_sa_',
   'ghaule_super_admin_',
   'ghaule_drive_binding_v2_',
@@ -107,6 +110,8 @@ const EXCLUDED_KEY_PREFIXES = [
   'ghaule_acct_del_req_v1_',
   'ghaule_del_gen_v1_',
   'ghaule_security_audit_',
+  'ghaule_e2ee_mig_v1_',
+  'ghaule_recovery_report_v1_',
 ];
 
 const EXCLUDED_EXACT_KEYS = new Set([
@@ -379,12 +384,14 @@ class CloudBackupManager {
     const fileName = `${BACKUP_PREFIX}${todayBs.year}_${todayBs.month}_${todayBs.day}_${timestamp}.json`;
     const storagePath = `users/${user.uid}/backups/${fileName}`;
 
+    const currentDelGen = offlineRoomDb.getDeletionGeneration(user.uid);
     const versionHistory = offlineRoomDb.getVersionHistory(user.uid);
     const rawBackupObj = {
       ownerUid: user.uid,
       userEmail: user.email,
       createdAt: new Date(timestamp).toISOString(),
       bsDate: bsDateStr,
+      deletionGeneration: currentDelGen,
       storageDump: data,
       versionHistory,
     };
@@ -393,12 +400,15 @@ class CloudBackupManager {
     let uploadPayloadStr: string;
     let encrypted = false;
     let keyFingerprint: string | undefined;
+    let keyEpoch: number | undefined;
 
     try {
       const envelope = await userDriveCrypto.encryptJson(user.uid, rawBackupObj);
       uploadPayloadStr = JSON.stringify(envelope);
       encrypted = true;
       keyFingerprint = envelope.keyFingerprint;
+      const st = await userDriveCrypto.getVaultStatus(user.uid);
+      keyEpoch = st.keyEpoch || 1;
     } catch {
       // Fallback only if WebCrypto is unavailable in a restricted runtime
       uploadPayloadStr = JSON.stringify(rawBackupObj);
@@ -418,7 +428,9 @@ class CloudBackupManager {
       summary,
       storagePath,
       encrypted,
+      deletionGeneration: currentDelGen,
       ...(keyFingerprint ? { keyFingerprint } : {}),
+      ...(keyEpoch ? { keyEpoch } : {}),
     };
 
     if (onProgress) onProgress('Saving backup to your Google Account...', 75);
@@ -509,7 +521,9 @@ class CloudBackupManager {
     const tag = `${todayBs.year}_${todayBs.month}_${todayBs.day}_${timestamp}`;
     const fileName = `Ghaule_Encrypted_Backup_${tag}.ghaulebak.json`;
 
+    const currentDelGen = offlineRoomDb.getDeletionGeneration(uid);
     const versionHistory = offlineRoomDb.getVersionHistory(uid);
+    const vaultStatus = await userDriveCrypto.getVaultStatus(uid).catch(() => ({ keyEpoch: 1 }));
     const plainPayload = {
       schema: 'ghaule_pending_backup_v1',
       ownerUid: uid,
@@ -517,6 +531,8 @@ class CloudBackupManager {
       exportedAt: new Date(timestamp).toISOString(),
       timestamp,
       bsDate,
+      deletionGeneration: currentDelGen,
+      keyEpoch: vaultStatus.keyEpoch || 1,
       summary,
       roomRecords,
       versionHistory,
@@ -532,6 +548,8 @@ class CloudBackupManager {
       ownerUid: uid,
       createdAt: plainPayload.exportedAt,
       bsDate,
+      deletionGeneration: currentDelGen,
+      keyEpoch: vaultStatus.keyEpoch || 1,
       checksum,
       roomRecordCount: roomRecords.length,
       pendingRecordCount: pendingCount,
@@ -633,6 +651,20 @@ class CloudBackupManager {
       }
     }
 
+    const currentDelGen = offlineRoomDb.getDeletionGeneration(uid);
+    const outerDelGen = Number(parsedWrapper.deletionGeneration ?? 0);
+    if (outerDelGen < currentDelGen) {
+      void securityAuditLogger.record(
+        uid,
+        'STALE_BACKUP_REJECTED',
+        `Rejected encrypted local backup created under prior deletionGeneration (${outerDelGen} < ${currentDelGen}).`,
+        'warning'
+      );
+      throw new Error(
+        'This backup was created before you deleted all your account data and is permanently invalidated.'
+      );
+    }
+
     const decrypted = await userDriveCrypto.decryptJson<any>(uid, envelope);
     if (!decrypted || decrypted.ownerUid !== uid) {
       void securityAuditLogger.record(
@@ -642,6 +674,21 @@ class CloudBackupManager {
         'critical'
       );
       throw new Error('Account mismatch: decrypted backup does not belong to the active account.');
+    }
+
+    const backupDelGen = Number(
+      decrypted.deletionGeneration ?? parsedWrapper.deletionGeneration ?? 0
+    );
+    if (backupDelGen < currentDelGen) {
+      void securityAuditLogger.record(
+        uid,
+        'STALE_BACKUP_REJECTED',
+        `Rejected encrypted local backup created under prior deletionGeneration (${backupDelGen} < ${currentDelGen}).`,
+        'warning'
+      );
+      throw new Error(
+        'This backup was created before you deleted all your account data and is permanently invalidated.'
+      );
     }
 
     const { sanitizedStorageDump, sanitizedRoomRecords } = filterBackupAgainstTombstonesAndExpiry(
@@ -810,6 +857,18 @@ class CloudBackupManager {
     if (parsed.ownerUid && parsed.ownerUid !== user.uid) {
       void securityAuditLogger.record(user.uid, 'CROSS_UID_BLOCKED', `Backup inner payload ownerUid mismatch (${backupId}).`, 'critical');
       throw new Error('This backup belongs to a different Google Account.');
+    }
+
+    const currentDelGen = offlineRoomDb.getDeletionGeneration(user.uid);
+    const backupDelGen = Number(parsed.deletionGeneration ?? meta.deletionGeneration ?? 0);
+    if (backupDelGen < currentDelGen) {
+      void securityAuditLogger.record(
+        user.uid,
+        'STALE_BACKUP_REJECTED',
+        `Rejected Cloud backup ${backupId} created before account deletion (${backupDelGen} < ${currentDelGen}).`,
+        'warning'
+      );
+      throw new Error('This Cloud backup was invalidated by a previous Delete All My Data action.');
     }
 
     if (onProgress) onProgress('Restoring customers, milk ledgers and records...', 90);

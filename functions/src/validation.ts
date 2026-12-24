@@ -47,6 +47,7 @@ export const ALLOWED_CLOUD_MODULES = new Set([
   'photos',
   'backups',
   'recycle_bin',
+  'keyVault',
 ]);
 
 export interface CallerAuthContext {

@@ -127,7 +127,10 @@ export async function detectNewPhoneRestoreOpportunity(
           if (d.data()?.deleted !== true) cloudCount += 1;
         });
       }
-      const backups = await cloudBackupManager.listBackups().catch(() => []);
+      const currentDelGen = offlineRoomDb.getDeletionGeneration(uid);
+      const backups = (await cloudBackupManager.listBackups().catch(() => [])).filter(
+        (b) => Number(b.metadata?.deletionGeneration ?? 0) >= currentDelGen
+      );
       if (backups.length > 0) {
         latestBackupId = backups[0].id;
         latestBackupDate = backups[0].createdTime;
@@ -239,6 +242,15 @@ export async function runNewPhoneRestoreWizard(
       restoredVersions += Number(pullRes?.restoredVersionCount || 0);
     } else if (auth?.currentUser?.uid === uid) {
       await syncEngine.pullAllUserDataFromCloud(uid);
+      const summary = syncEngine.getStatusSummary(uid);
+      if (summary.recoveryRequired && (summary.undecryptableCount || 0) > 0) {
+        return update({
+          step: 'error',
+          progressPct: 85,
+          message:
+            'Your encrypted records require unlocking with your Recovery Passphrase or Recovery Code before restoring.',
+        });
+      }
     }
 
     const totalLocal = offlineRoomDb.getRecordsForUid(uid).filter((r) => !r.deleted).length;

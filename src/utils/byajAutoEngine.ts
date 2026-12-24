@@ -1,6 +1,6 @@
 import { ByajLedgerEntry, Language } from '../types';
 
-export const DEFAULT_BYAJ_AUTO_TIME = '00:01';
+export const DEFAULT_BYAJ_AUTO_TIME = '00:00';
 
 export interface ByajComputedMetrics {
   totalDays: number;
@@ -67,19 +67,15 @@ export function diffByajIsoDays(startIso: string, endIso: string): number {
 }
 
 /**
- * Returns the latest calendar date (YYYY-MM-DD) for which daily interest has triggered.
- * At default 00:01 (12:01 AM):
- * - 00:00 AM -> yesterday (not yet 12:01 AM)
- * - 00:01 AM .. 23:59 PM -> today (12:01 AM has arrived!)
+ * Date-based daily interest cutoff:
+ * Accrues 100% by local calendar date (YYYY-MM-DD), immediately when the date changes
+ * (e.g. Dec 24 -> Dec 25 at 00:00 midnight), without waiting for any time-of-day cutoff.
  */
 export function computeByajCutoffIso(
-  scheduledHHMM: string = DEFAULT_BYAJ_AUTO_TIME,
+  _scheduledHHMM: string = DEFAULT_BYAJ_AUTO_TIME,
   now: Date = new Date()
 ): string {
-  const todayIso = getLocalTodayIso(now);
-  const currentHHMM = getLocalHHMM(now);
-  const target = normalizeByajAutoTime(scheduledHHMM);
-  return currentHHMM >= target ? todayIso : shiftByajIsoDate(todayIso, -1);
+  return getLocalTodayIso(now);
 }
 
 export function formatByajAutoTimeDisplay(hhmm?: string, language: Language = 'hi'): string {
@@ -90,12 +86,12 @@ export function formatByajAutoTimeDisplay(hhmm?: string, language: Language = 'h
   const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
   const timeStr = `${h12}:${mStr}`;
 
-  if (h24 === 0 && mStr === '01') {
-    if (language === 'en') return '12:01 AM';
-    if (language === 'ne') return 'राति 12:01 AM';
-    if (language === 'bho') return 'रात 12:01 AM';
-    if (language === 'mai') return 'राति 12:01 AM';
-    return 'रात 12:01 AM';
+  if (h24 === 0 && mStr === '00') {
+    if (language === 'en') return '12:00 AM';
+    if (language === 'ne') return 'राति 12:00 AM';
+    if (language === 'bho') return 'रात 12:00 AM';
+    if (language === 'mai') return 'राति 12:00 AM';
+    return 'रात 12:00 AM';
   }
   const suffix = isPM ? 'PM' : 'AM';
   return `${timeStr} ${suffix}`;
@@ -106,19 +102,14 @@ export function calculateByajEntryMetrics(
   now: Date = new Date()
 ): ByajComputedMetrics {
   const startIso = normalizeIsoDateOnly(entry.startDate, now);
-  const scheduledTime = normalizeByajAutoTime(entry.autoAddTime);
-  const isAutoEnabled = entry.autoAddDaily !== false;
+  const scheduledTime = DEFAULT_BYAJ_AUTO_TIME;
+  const isAutoEnabled = !entry.isSettled;
   const cutoffIso = computeByajCutoffIso(scheduledTime, now);
 
   let effectiveEndIso = cutoffIso;
   if (entry.isSettled) {
     effectiveEndIso = normalizeIsoDateOnly(
       entry.settledDate || entry.lastAutoAccrualDate || (entry.updatedAt ? getLocalTodayIso(new Date(entry.updatedAt)) : undefined),
-      now
-    );
-  } else if (!isAutoEnabled) {
-    effectiveEndIso = normalizeIsoDateOnly(
-      entry.pausedAtDate || entry.lastAutoAccrualDate || startIso,
       now
     );
   }

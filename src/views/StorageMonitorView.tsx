@@ -28,6 +28,7 @@ import {
   calculateStorageMonitorReport,
   formatBytesCompact,
   getCachedStorageReport,
+  runSafeStorageCleanup,
 } from '../utils/storageMonitor';
 import { pick5 } from '../utils/i18nHelper';
 import { localizeNumberString } from '../utils/universalTranslator';
@@ -44,12 +45,14 @@ export const StorageMonitorView: React.FC<StorageMonitorViewProps> = ({
   language,
   user,
   onBack,
+  showToast,
 }) => {
   const activeUid = user && !user.isGuest ? user.uid : user?.uid || 'guest_local';
   const [report, setReport] = useState<StorageMonitorReport | null>(() =>
     getCachedStorageReport(activeUid)
   );
   const [calculating, setCalculating] = useState(false);
+  const [cleaning, setCleaning] = useState(false);
 
   const p = (en: string, hi: string, bho: string, mai: string, ne: string) =>
     pick5(language, { en, hi, bho, mai, ne }, 'StorageMonitorView');
@@ -263,6 +266,90 @@ export const StorageMonitorView: React.FC<StorageMonitorViewProps> = ({
                 </span>
               </div>
             </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
+              <div className="p-2 rounded-xl neu-inset-sm">
+                <span className="text-[#68758A] dark:text-[#94A3B8] font-bold block">
+                  {p('Active Attachments', 'सक्रिय फाइलें', 'सक्रिय फाइल', 'सक्रिय फाइल', 'सक्रिय फाइल')}
+                </span>
+                <span className="font-extrabold text-[#18243A] dark:text-[#EFF4FB] tabular-nums">
+                  {localizeNumberString(report.cloud.attachmentsCount ?? report.cloud.storageFileCount, language)} ({formatBytesCompact(report.cloud.attachmentsBytes ?? report.cloud.storageFilesBytes)})
+                </span>
+              </div>
+              <div className="p-2 rounded-xl neu-inset-sm">
+                <span className="text-[#68758A] dark:text-[#94A3B8] font-bold block">
+                  {p('Temp / Incomplete', 'अस्थायी / अधूरी', 'टेम्प / अधूरा', 'अस्थायी / अधूर', 'अस्थायी / अपूर्ण')}
+                </span>
+                <span className="font-extrabold text-amber-700 dark:text-amber-300 tabular-nums">
+                  {localizeNumberString((report.cloud.tempFilesCount || 0) + (report.cloud.failedUploadsCount || 0), language)} ({formatBytesCompact(report.cloud.tempFilesBytes || 0)})
+                </span>
+              </div>
+              <div className="p-2 rounded-xl neu-inset-sm">
+                <span className="text-[#68758A] dark:text-[#94A3B8] font-bold block">
+                  {p('Orphaned Files', 'अनावश्यक फाइलें', 'बेकार फाइल', 'अनावश्यक फाइल', 'बेकार फाइल')}
+                </span>
+                <span className="font-extrabold text-rose-700 dark:text-rose-300 tabular-nums">
+                  {localizeNumberString(report.cloud.orphanedFilesCount || 0, language)} ({formatBytesCompact(report.cloud.orphanedFilesBytes || 0)})
+                </span>
+              </div>
+              <div className="p-2 rounded-xl neu-inset-sm">
+                <span className="text-[#68758A] dark:text-[#94A3B8] font-bold block">
+                  {p('Duplicate Files', 'डुप्लिकेट फाइलें', 'डुप्लिकेट फाइल', 'डुप्लिकेट फाइल', 'डुप्लिकेट फाइल')}
+                </span>
+                <span className="font-extrabold text-[#18243A] dark:text-[#EFF4FB] tabular-nums">
+                  {localizeNumberString(report.cloud.duplicateFilesCount || 0, language)} ({formatBytesCompact(report.cloud.duplicateFilesBytes || 0)})
+                </span>
+              </div>
+            </div>
+
+            {user && !user.isGuest && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="text-[11px] font-semibold text-[#68758A] dark:text-[#94A3B8]">
+                  {report.cloud.lastCleanupAt ? (
+                    <span>
+                      {p('Last cleanup:', 'अंतिम सफाई:', 'अंतिम सफाई:', 'अंतिम सफाई:', 'अन्तिम सफाइ:')}{' '}
+                      {new Date(report.cloud.lastCleanupAt).toLocaleString()} •{' '}
+                      {p('Freed', 'बचाया गया', 'खाली भइल', 'बचत भेल', 'खाली भएको')}:{' '}
+                      {formatBytesCompact(report.cloud.lastCleanupReclaimedBytes || 0)}
+                    </span>
+                  ) : (
+                    <span>
+                      {p(
+                        'Safe Cleanup removes only verified orphaned, temp, duplicate, and incomplete uploads.',
+                        'सुरक्षित सफाई केवल अनावश्यक, अस्थायी और अधूरी फाइलें हटाती है; सक्रिय रिकॉर्ड सुरक्षित रहते हैं।',
+                        'सुरक्षित सफाई से केवल बेकार आ अधूरा फाइल हटेला।',
+                        'सुरक्षित सफाइ सँ केवल अनावश्यक आ अधूर फाइल हटैत अछि।',
+                        'सुरक्षित सफाइले केवल अनावश्यक र अपूर्ण फाइल मात्र हटाउँछ।'
+                      )}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  data-testid="run-safe-storage-cleanup-btn"
+                  disabled={cleaning || report.isOffline}
+                  onClick={async () => {
+                    playTapSound();
+                    setCleaning(true);
+                    try {
+                      const res = await runSafeStorageCleanup(activeUid, { pruneObsoleteBackups: false });
+                      const next = await calculateStorageMonitorReport(activeUid);
+                      setReport(next);
+                      showToast?.(
+                        `${p('Cleanup complete:', 'सफाई पूर्ण:', 'सफाई पूरा:', 'सफाइ पूरा:', 'सफाइ पूरा:')} ${res.deletedCount} (${formatBytesCompact(res.reclaimedBytes)})`
+                      );
+                    } finally {
+                      setCleaning(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-xl neu-btn-blue text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                >
+                  {cleaning
+                    ? p('Cleaning...', 'साफ हो रहा है...', 'साफ होत बा...', 'साफ भ रहल अछि...', 'सफा हुँदै...')
+                    : p('Run Safe Cleanup', 'सुरक्षित सफाई चलाएँ', 'सुरक्षित सफाई करीं', 'सुरक्षित सफाइ करू', 'सुरक्षित सफाइ चलाउनुहोस्')}
+                </button>
+              </div>
+            )}
 
             <p className="text-[11px] font-semibold text-[#68758A] dark:text-[#94A3B8]">
               {report.cloud.usageSourceNote || 'Available Cloud usage info'}

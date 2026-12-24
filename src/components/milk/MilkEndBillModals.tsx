@@ -116,19 +116,17 @@ export const NoMilkDayModal: React.FC<NoMilkDayModalProps> = ({
       isoStr = bsToAd(calYear, calMonth, dayNum).toISOString().split('T')[0];
     } catch {}
     onCancelConflict();
-    setTickedDates((prev) => {
-      const next = new Map(prev);
-      if (next.has(bsStr)) {
-        next.delete(bsStr);
-      } else {
-        next.set(bsStr, isoStr);
-      }
-      if (next.size === 1) {
-        const onlyIso = Array.from(next.values())[0];
-        onChangeDateISO(onlyIso);
-      }
-      return next;
-    });
+    const next = new Map(tickedDates);
+    if (next.has(bsStr)) {
+      next.delete(bsStr);
+    } else {
+      next.set(bsStr, isoStr);
+    }
+    setTickedDates(next);
+    if (next.size === 1) {
+      const onlyIso = Array.from(next.values())[0];
+      onChangeDateISO(onlyIso);
+    }
   };
 
   const handleDoneClick = () => {

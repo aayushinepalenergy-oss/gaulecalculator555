@@ -1465,6 +1465,48 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         )}
 
+        {deletionRequest?.stages && (
+          <div
+            data-testid="settings-deletion-stages"
+            className="p-3 rounded-xl neu-inset-sm space-y-1.5 text-[11px]"
+          >
+            <p className="font-extrabold text-[#18243A] dark:text-[#EFF4FB]">
+              {pick5(language, {
+                en: 'Verified Deletion Progress',
+                hi: 'डेटा हटाने की सत्यापित प्रगति',
+                bho: 'डेटा हटावे के जाँच रिपोर्ट',
+                mai: 'डेटा हटाएबाक सत्यापित प्रगति',
+                ne: 'डेटा मेटाउने प्रमाणित प्रगति',
+              })}
+            </p>
+            <div className="grid grid-cols-2 gap-1.5">
+              {[
+                { key: 'localDeletion', label: pick5(language, { en: 'Phone Data', hi: 'फोन डेटा', bho: 'फोन डेटा', mai: 'फोन डेटा', ne: 'फोन डेटा' }), status: deletionRequest.stages.localDeletion },
+                { key: 'firestoreDeletion', label: pick5(language, { en: 'Cloud Database', hi: 'क्लाउड डेटाबेस', bho: 'क्लाउड डेटाबेस', mai: 'क्लाउड डेटाबेस', ne: 'क्लाउड डेटाबेस' }), status: deletionRequest.stages.firestoreDeletion },
+                { key: 'storageDeletion', label: pick5(language, { en: 'Cloud Storage', hi: 'क्लाउड स्टोरेज', bho: 'क्लाउड स्टोरेज', mai: 'क्लाउड स्टोरेज', ne: 'क्लाउड भण्डारण' }), status: deletionRequest.stages.storageDeletion },
+                { key: 'backupDeletion', label: pick5(language, { en: 'Cloud Backups', hi: 'क्लाउड बैकअप', bho: 'क्लाउड बैकअप', mai: 'क्लाउड बैकअप', ne: 'क्लाउड ब्याकअप' }), status: deletionRequest.stages.backupDeletion },
+                { key: 'deviceRevocation', label: pick5(language, { en: 'Device Keys', hi: 'डिवाइस कुंजी', bho: 'डिवाइस कुंजी', mai: 'डिवाइस कुंजी', ne: 'डिभाइस कुञ्जी' }), status: deletionRequest.stages.deviceRevocation },
+                { key: 'finalVerification', label: pick5(language, { en: 'Zero Check', hi: 'अंतिम जाँच', bho: 'अंतिम जाँच', mai: 'अंतिम जाँच', ne: 'अन्तिम जाँच' }), status: deletionRequest.stages.finalVerification },
+              ].map((st) => (
+                <div key={st.key} className="flex items-center justify-between gap-1 px-2 py-1 rounded-lg bg-white/40 dark:bg-white/5">
+                  <span className="font-semibold text-[#68758A] dark:text-[#94A3B8] truncate">{st.label}</span>
+                  <span
+                    className={`font-extrabold ${
+                      st.status === 'completed'
+                        ? 'text-emerald-700 dark:text-emerald-300'
+                        : st.status === 'failed'
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-amber-700 dark:text-amber-300'
+                    }`}
+                  >
+                    {st.status === 'completed' ? '✓' : st.status === 'failed' ? '✕' : '…'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {(deletionRequest?.state === 'Waiting for Internet' ||
           deletionRequest?.state === 'Partial Failure') && (
           <button

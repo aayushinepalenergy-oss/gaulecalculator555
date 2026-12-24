@@ -125,6 +125,7 @@ async function runTests() {
   const { offlineRoomDb, makeRoomLocalKey } = await import('../utils/offlineRoomDb');
   const { syncEngine } = await import('../firebase/syncEngine');
   const { authManager } = await import('../utils/authManager');
+  const { userDriveCrypto } = await import('../security/userDriveCrypto');
   const {
     saveNote,
     getStoredNotes,
@@ -448,17 +449,21 @@ async function runTests() {
 
   const countsASynced = offlineRoomDb.getCounts(UID_A);
   const byajUploaded = firestoreStore.get(UID_A)?.get('savedRecords')?.get(byajA.id);
+  const byajDecrypted =
+    byajUploaded?.data && (await userDriveCrypto.decryptRecordPayload(UID_A, byajUploaded.data));
   const userBHasCloud = firestoreStore.has(UID_B);
   assert(
-    '4.5 After confirmed MY Firebase Firestore + Storage uploads, pending=0, failed=0, synced>=9',
+    '4.5 After confirmed MY Firebase Firestore + Storage uploads, pending=0, failed=0, synced>=9 (with E2EE ciphertext envelope)',
     countsASynced.pending === 0 &&
       countsASynced.failed === 0 &&
       countsASynced.synced >= 9 &&
       byajUploaded?.ownerUid === UID_A &&
-      String(byajUploaded?.data?.billPhoto || '').startsWith('https://firebasestorage.googleapis.com/') &&
+      byajUploaded?.data?.__e2ee === true &&
+      byajUploaded?.data?.billPhoto === undefined &&
+      String(byajDecrypted?.billPhoto || '').startsWith('https://firebasestorage.googleapis.com/') &&
       storageUploads.some((u) => u.uid === UID_A && u.path.startsWith(`users/${UID_A}/attachments/`)) &&
       userBHasCloud === false,
-    `pending=${countsASynced.pending}, failed=${countsASynced.failed}, synced=${countsASynced.synced}, byajOwner=${byajUploaded?.ownerUid}, billPhoto=${byajUploaded?.data?.billPhoto}, uploads=${storageUploads.length}, userB=${userBHasCloud}`
+    `pending=${countsASynced.pending}, failed=${countsASynced.failed}, synced=${countsASynced.synced}, byajOwner=${byajUploaded?.ownerUid}, e2ee=${byajUploaded?.data?.__e2ee}, decryptedBillPhoto=${byajDecrypted?.billPhoto}, uploads=${storageUploads.length}, userB=${userBHasCloud}`
   );
   syncEngine.setFirestoreTransportForTesting(null);
   delete (globalThis as any).__GHAULE_TEST_STORAGE_UPLOADER__;

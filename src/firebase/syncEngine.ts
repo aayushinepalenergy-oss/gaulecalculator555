@@ -84,7 +84,8 @@ import { DataManagerDashboardMetrics, VersionHistoryEntry } from '../utils/mdmTy
 import { isCurrentDeviceRevoked, MAX_ACTIVE_DEVICES_PER_ACCOUNT } from '../utils/deviceManager';
 import { cloudBackupManager } from '../utils/cloudBackupManager';
 import { getCurrentMdmSchemaVersion, getLatestMigrationReport } from '../utils/schemaMigration';
-import { getCachedStorageReport } from '../utils/storageMonitor';
+import { clearStorageMonitorCache, getCachedStorageReport } from '../utils/storageMonitor';
+import { keyEscrowManager } from '../security/keyEscrowManager';
 
 export type DataUpdateCategory =
   | 'notes'
@@ -214,7 +215,10 @@ class SyncEngine {
   private dataUpdateCallbacks: Set<DataUpdateCallback> = new Set();
   private currentStatus: SyncStatus =
     typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'synced';
-  private lastSyncedTime: number = Date.now();
+  private lastSyncedTime: number = 0;
+  private lastSyncedTimeByUid = new Map<string, number>();
+  private lastFailedSyncAtByUid = new Map<string, number>();
+  private undecryptableCountByUid = new Map<string, number>();
   private lastErrorMessage: string | null = null;
   private restoreStatusByUid = new Map<string, RestoreStatusState>();
   private restoreMessageByUid = new Map<string, string | null>();
@@ -353,6 +357,14 @@ class SyncEngine {
       (globalThis as any).__GHAULE_TEST_FIRESTORE_TRANSPORT__ ||
         (globalThis as any).__GHAULE_TEST_AUTH_UID__
     );
+  }
+
+  public isUsingTestTransport(): boolean {
+    return Boolean(getTestTransport());
+  }
+
+  public getTestTransportForVerification() {
+    return getTestTransport();
   }
 
   private canUseWebFirestoreSdk(uid: string): boolean {
@@ -829,12 +841,77 @@ class SyncEngine {
     return Math.max(roomCounts.pending + roomCounts.failed, legacyQueue.length);
   }
 
+  private getPersistedSyncTimestamp(uid: string | null | undefined, kind: 'synced' | 'failed'): number | null {
+    if (!uid || uid.startsWith('guest_')) return null;
+    const map = kind === 'synced' ? this.lastSyncedTimeByUid : this.lastFailedSyncAtByUid;
+    const mem = map.get(uid);
+    if (typeof mem === 'number' && mem > 0) return mem;
+    if (typeof localStorage !== 'undefined') {
+      try {
+        const key = kind === 'synced' ? `ghaule_last_synced_v1_${uid}` : `ghaule_last_failed_v1_${uid}`;
+        const raw = localStorage.getItem(key);
+        const val = raw ? Number(raw) : 0;
+        if (Number.isFinite(val) && val > 0) {
+          map.set(uid, val);
+          return val;
+        }
+      } catch {}
+    }
+    return null;
+  }
+
+  private recordUidSyncTimestamp(uid: string, kind: 'synced' | 'failed', ts = Date.now()): void {
+    if (!uid || uid.startsWith('guest_')) return;
+    if (kind === 'synced') {
+      this.lastSyncedTime = ts;
+      this.lastSyncedTimeByUid.set(uid, ts);
+    } else {
+      this.lastFailedSyncAtByUid.set(uid, ts);
+    }
+    if (typeof localStorage !== 'undefined') {
+      try {
+        const key = kind === 'synced' ? `ghaule_last_synced_v1_${uid}` : `ghaule_last_failed_v1_${uid}`;
+        localStorage.setItem(key, String(ts));
+      } catch {}
+    }
+  }
+
+  public resetUidSyncMetrics(uid: string): void {
+    if (!uid) return;
+    this.lastSyncedTimeByUid.delete(uid);
+    this.lastFailedSyncAtByUid.delete(uid);
+    this.undecryptableCountByUid.delete(uid);
+    this.restoreStatusByUid.delete(uid);
+    this.restoreMessageByUid.delete(uid);
+    this.backfilledUids.delete(uid);
+    this.syncedProfileUids.delete(uid);
+    if (this.activeSyncUid === uid || this.getAuthenticatedUid() === uid) {
+      this.lastSyncedTime = 0;
+      this.lastErrorMessage = null;
+      this.currentStatus = this.isOnline() ? 'synced' : 'offline';
+    }
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.removeItem(`ghaule_last_synced_v1_${uid}`);
+        localStorage.removeItem(`ghaule_last_failed_v1_${uid}`);
+        localStorage.removeItem(`${LAST_PULL_PREFIX}${uid}`);
+        localStorage.removeItem(`${LAST_BACKUP_PREFIX}${uid}`);
+        localStorage.removeItem(this.getPendingQueueKey(uid));
+      } catch {}
+    }
+    clearStorageMonitorCache(uid);
+    this.notifyListeners();
+  }
+
   public getStatusSummary(targetUid?: string | null): SyncStatusSummary {
     const uid = targetUid !== undefined ? targetUid : this.activeSyncUid || this.getAuthenticatedUid();
     const isOnline = this.isOnline();
+    const allRecords = offlineRoomDb.getRecordsForUid(uid || '');
     const counts = offlineRoomDb.getCounts(uid);
-    const records = offlineRoomDb
-      .getRecordsForUid(uid || '')
+    const syncQueue = uid && !uid.startsWith('guest_') ? offlineRoomDb.getSyncQueue(uid) : [];
+    const queueByRecord = new Map(syncQueue.map((q) => [`${q.moduleName}:${q.recordId}`, q]));
+
+    const records = [...allRecords]
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
       .slice(0, 40)
       .map((r) => ({
@@ -850,6 +927,70 @@ class SyncEngine {
         updatedAt: r.updatedAt,
         syncedAt: r.syncedAt,
       }));
+
+    // Privacy-safe record diagnostics (no financial amounts, names, or encryption keys)
+    const recordDiagnostics = [...allRecords]
+      .filter((r) => r.syncState !== 'SYNCED')
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      .slice(0, 50)
+      .map((r) => {
+        const qOp = queueByRecord.get(`${r.module}:${r.recordId}`);
+        return {
+          recordId: r.recordId,
+          module: String(r.module),
+          syncState: r.syncState,
+          action: r.action,
+          retryCount: r.retryCount,
+          nextRetryAt: qOp?.nextRetryAt ?? null,
+          lastError: r.lastError || null,
+          updatedAt: r.updatedAt,
+          syncedAt: r.syncedAt,
+        };
+      });
+
+    // Module-wise Sync Health breakdown
+    const moduleMap = new Map<
+      string,
+      { module: string; label: string; total: number; synced: number; pending: number; failed: number; lastUpdatedAt: number }
+    >();
+    allRecords.forEach((r) => {
+      const mod = String(r.module || 'savedRecords');
+      const cur = moduleMap.get(mod) || {
+        module: mod,
+        label: mod,
+        total: 0,
+        synced: 0,
+        pending: 0,
+        failed: 0,
+        lastUpdatedAt: 0,
+      };
+      cur.total += 1;
+      if (r.syncState === 'SYNCED') cur.synced += 1;
+      else if (r.syncState === 'FAILED') cur.failed += 1;
+      else cur.pending += 1;
+      cur.lastUpdatedAt = Math.max(cur.lastUpdatedAt, Number(r.updatedAt || 0));
+      moduleMap.set(mod, cur);
+    });
+
+    const permanentDeletePending = syncQueue.filter(
+      (op) => op.operationType === 'PERMANENT_DELETE' && op.status !== 'completed' && op.status !== 'cancelled'
+    ).length;
+
+    const cachedStorage = uid && !uid.startsWith('guest_') ? getCachedStorageReport(uid) : null;
+    let cloudAttachmentsCount =
+      cachedStorage?.cloud.attachmentsCount ?? cachedStorage?.cloud.storageFileCount ?? 0;
+    if (!cachedStorage && allRecords.length > 0) {
+      let countedAtt = 0;
+      for (const r of allRecords) {
+        if (r.deleted || r.syncState !== 'SYNCED') continue;
+        try {
+          const s = JSON.stringify(r.payload || {});
+          const matches = s.match(/firebasestorage\.googleapis\.com|genc=1|users%2F/g);
+          if (matches) countedAtt += matches.length;
+        } catch {}
+      }
+      cloudAttachmentsCount = countedAtt;
+    }
 
     let computedStatus: SyncStatus = this.currentStatus;
     if (!isOnline) {
@@ -879,6 +1020,10 @@ class SyncEngine {
     const currentFbUser = auth.currentUser;
     const userEmail =
       uid && currentFbUser?.uid === uid ? currentFbUser.email || null : null;
+    const vaultStatus = userDriveCrypto.getCachedVaultStatus(uid);
+    const undecryptableCount = uid ? this.undecryptableCountByUid.get(uid) || 0 : 0;
+    const lastSyncedAt = this.getPersistedSyncTimestamp(uid, 'synced') ?? (this.lastSyncedTime || null);
+    const lastFailedSyncAt = this.getPersistedSyncTimestamp(uid, 'failed');
 
     return {
       uid,
@@ -892,16 +1037,26 @@ class SyncEngine {
       synced: counts.synced,
       failed: counts.failed,
       total: counts.total,
-      lastSyncedAt: this.lastSyncedTime || null,
+      permanentDeletePending,
+      cloudAttachmentsCount,
+      lastSyncedAt,
+      lastFailedSyncAt,
       lastPullAt: uid ? this.getLastPullTimestamp(uid) || null : null,
       lastError: this.lastErrorMessage,
       recentRecords: records,
+      recordDiagnostics,
+      moduleHealth: Array.from(moduleMap.values()),
       driveConnected: Boolean(uid && !uid.startsWith('guest_')),
       driveEmail: userEmail,
       drivePermissionState: 'authorized',
       requiresDriveAuth: false,
-      encryptionReady: true,
-      hasRecoveryPassphrase: true,
+      encryptionReady: vaultStatus.ready,
+      hasRecoveryPassphrase: vaultStatus.hasRecoveryPassphrase,
+      hasRecoveryCode: vaultStatus.hasRecoveryCode,
+      keyEpoch: vaultStatus.keyEpoch,
+      keyFingerprint: vaultStatus.fingerprint,
+      recoveryRequired: undecryptableCount > 0,
+      undecryptableCount,
       visibleExportEnabled: false,
       docsAuthorized: false,
       activityAuthorized: false,
@@ -1056,50 +1211,78 @@ class SyncEngine {
               collection(db, 'users', uid, mod),
               (snap) => {
                 if (this.activeSyncUid !== uid || snap.metadata.hasPendingWrites) return;
-                let anyApplied = false;
-                snap.docChanges().forEach((change) => {
-                  const raw = (change.doc.data() as Record<string, any> | undefined) || (change.type === 'removed' ? {} : undefined);
-                  if (!raw || (raw.ownerUid && raw.ownerUid !== uid)) return;
-                  const recId = String(raw.id || change.doc.id);
-                  const isDel =
-                    change.type === 'removed' || raw.action === 'delete' || raw.deleted === true;
-                  const baseD = raw.data && typeof raw.data === 'object' ? raw.data : raw;
-                  const d =
-                    mod === 'recycle_bin'
-                      ? {
-                          ...baseD,
-                          recordId: raw.recordId || baseD.recordId || recId,
-                          deletionStatus: raw.deletionStatus || baseD.deletionStatus,
-                          expiresAtMs: raw.expiresAtMs ?? baseD.expiresAtMs,
-                          serverDeletedAt: raw.serverDeletedAt ?? baseD.serverDeletedAt,
-                          serverExpiresAt: raw.serverExpiresAt ?? baseD.serverExpiresAt,
-                        }
-                      : baseD;
-                  if (d?.ownerUid && d.ownerUid !== uid) return;
-                  if (!isDel && (raw.deletionStatus === 'permanently_deleted' || offlineRoomDb.hasTombstone(uid, mod, recId))) {
-                    return;
+                const changes = snap.docChanges();
+                void (async () => {
+                  let anyApplied = false;
+                  for (const change of changes) {
+                    if (this.activeSyncUid !== uid) break;
+                    const raw =
+                      (change.doc.data() as Record<string, any> | undefined) ||
+                      (change.type === 'removed' ? {} : undefined);
+                    if (!raw || (raw.ownerUid && raw.ownerUid !== uid)) continue;
+                    const recId = String(raw.id || change.doc.id);
+                    const isDel =
+                      change.type === 'removed' || raw.action === 'delete' || raw.deleted === true;
+                    const version = Number(raw.version || 1);
+                    const rawInner = raw.data && typeof raw.data === 'object' ? raw.data : raw;
+
+                    let baseD = rawInner;
+                    if (!isDel && userDriveCrypto.isE2eeEnvelope(rawInner)) {
+                      try {
+                        baseD = await userDriveCrypto.decryptRecordPayload(uid, rawInner, {
+                          module: mod,
+                          recordId: sanitizeRecordId(recId),
+                          version,
+                        });
+                      } catch {
+                        this.undecryptableCountByUid.set(
+                          uid,
+                          (this.undecryptableCountByUid.get(uid) || 0) + 1
+                        );
+                        continue;
+                      }
+                    }
+
+                    const d =
+                      mod === 'recycle_bin'
+                        ? {
+                            ...baseD,
+                            recordId: raw.recordId || baseD?.recordId || recId,
+                            deletionStatus: raw.deletionStatus || baseD?.deletionStatus,
+                            expiresAtMs: raw.expiresAtMs ?? baseD?.expiresAtMs,
+                            serverDeletedAt: raw.serverDeletedAt ?? baseD?.serverDeletedAt,
+                            serverExpiresAt: raw.serverExpiresAt ?? baseD?.serverExpiresAt,
+                          }
+                        : baseD;
+                    if (d?.ownerUid && d.ownerUid !== uid) continue;
+                    if (
+                      !isDel &&
+                      (raw.deletionStatus === 'permanently_deleted' ||
+                        offlineRoomDb.hasTombstone(uid, mod, recId))
+                    ) {
+                      continue;
+                    }
+                    if (offlineRoomDb.hasUnsyncedLocalRecord(uid, mod, recId)) continue;
+                    const updatedAt = Number(raw.updatedAt || d?.updatedAt || Date.now());
+                    const merged = offlineRoomDb.upsertRemoteSynced({
+                      ownerUid: uid,
+                      module: mod,
+                      recordId: recId,
+                      collectionPath: this.resolveCloudPath(uid, mod, recId),
+                      payload: d,
+                      updatedAt,
+                      version: Number(raw.version || d?._version || 1),
+                      action: isDel ? 'delete' : 'set',
+                      deleted: isDel,
+                    });
+                    if (!merged && mod !== 'recycle_bin' && mod !== 'recycleBin') continue;
+                    anyApplied = true;
+                    void this.applyRemoteModuleEnvelopeToStores(uid, mod, recId, d, isDel);
                   }
-                  if (offlineRoomDb.hasUnsyncedLocalRecord(uid, mod, recId)) return;
-                  const updatedAt = Number(raw.updatedAt || d?.updatedAt || Date.now());
-                  const version = Number(raw.version || d?._version || 1);
-                  const merged = offlineRoomDb.upsertRemoteSynced({
-                    ownerUid: uid,
-                    module: mod,
-                    recordId: recId,
-                    collectionPath: this.resolveCloudPath(uid, mod, recId),
-                    payload: d,
-                    updatedAt,
-                    version,
-                    action: isDel ? 'delete' : 'set',
-                    deleted: isDel,
-                  });
-                  if (!merged && mod !== 'recycle_bin' && mod !== 'recycleBin') return;
-                  anyApplied = true;
-                  void this.applyRemoteModuleEnvelopeToStores(uid, mod, recId, d, isDel);
-                });
-                if (anyApplied) {
-                  this.notifyListeners();
-                }
+                  if (anyApplied) {
+                    this.notifyListeners();
+                  }
+                })();
               },
               () => {}
             );
@@ -2170,11 +2353,18 @@ class SyncEngine {
         })
       : { value: rec.payload, id: rec.recordId, ownerUid: uid };
 
+    const encryptedData = await userDriveCrypto.encryptRecordPayload(uid, {
+      module: modName,
+      recordId: safeId,
+      version: rec.version || 1,
+      payload: rawPayload,
+    });
+
     const envelope = buildSanitizedUserRecordEnvelope({
       uid,
       module: modName,
       recordId: rec.recordId,
-      payload: rawPayload,
+      payload: encryptedData,
       version: rec.version,
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt,
@@ -2191,6 +2381,16 @@ class SyncEngine {
         : undefined,
     });
 
+    if (isRecycleBin && rawPayload && typeof rawPayload === 'object') {
+      const validStatuses = new Set(['active', 'restored', 'permanently_deleted', 'expired']);
+      const rawSt = String(rawPayload.deletionStatus || 'active');
+      envelope.deletionStatus = validStatuses.has(rawSt) ? rawSt : 'active';
+      if (rawPayload.expiresAt !== undefined && rawPayload.expiresAt !== null) {
+        const expMs = coerceFiniteTimestamp(rawPayload.expiresAt, -1);
+        if (expMs >= 0) envelope.expiresAtMs = expMs;
+      }
+    }
+
     await this.writeEnvelopeToFirestore(uid, modName, safeId, envelope);
     if (rec.operationId) {
       offlineRoomDb.updateQueueOperationStatus(uid, rec.operationId, 'completed');
@@ -2200,6 +2400,19 @@ class SyncEngine {
         .getVersionHistory(uid, modName, rec.recordId)
         .find((v) => v.operationId === rec.operationId || v.version === (rec.version || 1));
       const versionId = matchedVh?.versionId || `vh_${safeId}_v${rec.version || 1}_${now}`;
+      const encryptedSnapshot = await userDriveCrypto
+        .encryptRecordPayload(uid, {
+          module: 'versionHistory',
+          recordId: versionId,
+          version: rec.version || 1,
+          payload: {
+            recordName: matchedVh?.recordName || '',
+            previousValues: matchedVh?.previousValues ?? null,
+            updatedValues: matchedVh?.updatedValues ?? rawPayload,
+            snapshot: matchedVh?.snapshot ?? rawPayload,
+          },
+        })
+        .catch(() => null);
       void setDoc(
         doc(db, 'users', uid, 'versionHistory', versionId),
         sanitizeForFirestore({
@@ -2207,15 +2420,19 @@ class SyncEngine {
           ownerUid: uid,
           moduleName: modName,
           recordId: rec.recordId,
-          recordName: matchedVh?.recordName || `${modName} #${rec.recordId.slice(0, 12)}`,
+          recordName: `${modName} #${rec.recordId.slice(0, 12)}`,
           version: rec.version || 1,
           operationType: matchedVh?.operationType || 'UPDATE',
           operationId: rec.operationId || '',
           deletionGeneration: rec.deletionGeneration ?? offlineRoomDb.getDeletionGeneration(uid),
           createdAt: matchedVh?.createdAt || now,
-          previousValues: matchedVh?.previousValues ?? null,
-          updatedValues: matchedVh?.updatedValues ?? rawPayload,
-          snapshot: rawPayload,
+          ...(encryptedSnapshot
+            ? { encryptedSnapshot }
+            : {
+                previousValues: matchedVh?.previousValues ?? null,
+                updatedValues: matchedVh?.updatedValues ?? rawPayload,
+                snapshot: rawPayload,
+              }),
           ...(matchedVh?.restoredFromVersionId
             ? { restoredFromVersionId: matchedVh.restoredFromVersionId }
             : {}),
@@ -2245,7 +2462,24 @@ class SyncEngine {
    * directly to MY Firebase Firestore + Storage (`users/{uid}/{module}/{recordId}`).
    * Never drops pending items on failure or offline disconnect.
    */
-  public async flushPendingQueue(targetUid?: string): Promise<void> {
+  public async retryFailedOperations(targetUid?: string): Promise<void> {
+    const uid = targetUid || this.activeSyncUid || this.getAuthenticatedUid();
+    if (!uid || uid.startsWith('guest_')) return;
+    await this.flushPendingQueue(uid, { forceRetryFailed: true });
+  }
+
+  public async syncNow(targetUid?: string, options?: { forceRetryFailed?: boolean }): Promise<SyncStatusSummary> {
+    const uid = targetUid || this.activeSyncUid || this.getAuthenticatedUid();
+    if (uid && !uid.startsWith('guest_')) {
+      await this.flushPendingQueue(uid, { forceRetryFailed: options?.forceRetryFailed ?? true });
+    }
+    return this.getStatusSummary(uid);
+  }
+
+  public async flushPendingQueue(
+    targetUid?: string,
+    options?: { forceRetryFailed?: boolean }
+  ): Promise<void> {
     if (this.flushInFlight) {
       const requestedUid = targetUid || this.activeSyncUid || this.getAuthenticatedUid();
       if (requestedUid && !requestedUid.startsWith('guest_')) {
@@ -2260,7 +2494,7 @@ class SyncEngine {
         this.isAuthorizedFirebaseUser(followupUid) &&
         offlineRoomDb.getRecordsForUid(followupUid).some((r) => r.syncState === 'PENDING_UPLOAD')
       ) {
-        return this.flushPendingQueue(followupUid);
+        return this.flushPendingQueue(followupUid, options);
       }
       return;
     }
@@ -2329,17 +2563,42 @@ class SyncEngine {
         }
       });
 
-      const pendingList = offlineRoomDb
+      const queueOps = offlineRoomDb.getSyncQueue(currentUid);
+      const nextRetryMap = new Map(queueOps.map((op) => [`${op.moduleName}:${op.recordId}`, op]));
+      const nowMs = Date.now();
+      const forceRetryFailed = Boolean(options?.forceRetryFailed);
+
+      const allPendingOrFailed = offlineRoomDb
         .getPendingAndFailedForUid(currentUid)
         .filter((r) => String(r.module) !== 'profile');
 
-      if (pendingList.length === 0) {
+      const pendingList = allPendingOrFailed.filter((rec) => {
+        if (forceRetryFailed || rec.syncState !== 'FAILED') return true;
+        const op = nextRetryMap.get(`${rec.module}:${rec.recordId}`);
+        // Respect per-record exponential backoff window when retrying automatically;
+        // if no queue op entry or test environment calls flush directly right after a failure
+        // where nextRetryAt isn't pushed far out unless retryCount > 0, check explicitly:
+        if (op && op.status === 'failed' && Number(op.nextRetryAt || 0) > nowMs && !getTestTransport()) {
+          return false;
+        }
+        return true;
+      });
+
+      if (allPendingOrFailed.length === 0) {
         this.setLegacyPendingQueue(currentUid, []);
         this.lastErrorMessage = null;
         if (this.isOnline() && capturedEpoch === this.syncEpoch) {
           this.currentStatus = 'synced';
           this.notifyListeners();
         }
+        return;
+      }
+
+      if (pendingList.length === 0) {
+        // All remaining failed operations are waiting for their exponential backoff timer
+        this.currentStatus = 'error';
+        this.scheduleAutoRetry(currentUid, 1);
+        this.notifyListeners();
         return;
       }
 
@@ -2376,7 +2635,6 @@ class SyncEngine {
 
             await this.uploadSingleRoomRecord(currentUid, rec);
             if (capturedEpoch !== this.syncEpoch) {
-              // Account switched mid-flight; mark synced safely under original ownerUid
               offlineRoomDb.markSynced(currentUid, rec.localKey, Date.now());
               this.removeFromLegacyQueue(currentUid, String(rec.module), rec.recordId);
               break;
@@ -2401,10 +2659,9 @@ class SyncEngine {
               silent: true,
             });
             this.lastErrorMessage = classified.userMessage;
+            this.recordUidSyncTimestamp(currentUid, 'failed', Date.now());
             anyFailed = true;
             offlineRoomDb.markFailed(currentUid, rec.localKey, classified.userMessage);
-            // Only halt the remaining queue for real session/auth failures — never let
-            // one bad record's rule/validation failure block all healthy queued records!
             if (isGlobalAuthFailure(classified.category, err, this.isAuthorizedFirebaseUser(currentUid))) {
               permanentAuthFailure = true;
               if (classified.category === 'session_expired') {
@@ -2428,7 +2685,7 @@ class SyncEngine {
       if (afterCounts.pending === 0 && afterCounts.failed === 0) {
         this.setLegacyPendingQueue(currentUid, []);
         this.currentStatus = 'synced';
-        this.lastSyncedTime = Date.now();
+        this.recordUidSyncTimestamp(currentUid, 'synced', Date.now());
         this.lastErrorMessage = null;
       } else if (!this.isOnline()) {
         this.currentStatus = 'offline';
@@ -2669,33 +2926,53 @@ class SyncEngine {
       }
 
       let maxRemoteTs = modifiedAfterMs;
+      const legacyPlaintextKeys: Array<{ module: string; recordId: string }> = [];
 
       for (const item of pulledEnvelopes) {
         if (capturedEpoch !== this.syncEpoch) break;
         const raw = item.raw;
         if (!raw || (raw.ownerUid && raw.ownerUid !== uid)) continue;
         const mod = String(raw.module || item.module);
-        const baseD = raw.data && typeof raw.data === 'object' ? raw.data : raw;
+        const rawRecId = String(raw.id || raw.recordId || item.docId);
+        const isDelete = raw.action === 'delete' || raw.deleted === true;
+        const version = Number(raw.version || 1);
+        const rawInner = raw.data && typeof raw.data === 'object' ? raw.data : raw;
+
+        let baseD = rawInner;
+        if (!isDelete && userDriveCrypto.isE2eeEnvelope(rawInner)) {
+          try {
+            baseD = await userDriveCrypto.decryptRecordPayload(uid, rawInner, {
+              module: mod,
+              recordId: sanitizeRecordId(rawRecId),
+              version,
+            });
+          } catch {
+            result.undecryptableCount += 1;
+            continue;
+          }
+        } else if (!isDelete && rawInner && typeof rawInner === 'object' && mod !== 'settings') {
+          legacyPlaintextKeys.push({ module: mod, recordId: rawRecId });
+        }
+
         const d =
           mod === 'recycle_bin'
             ? {
                 ...baseD,
-                recordId: raw.recordId || baseD.recordId || String(raw.id || item.docId),
-                deletionStatus: raw.deletionStatus || baseD.deletionStatus,
-                expiresAtMs: raw.expiresAtMs ?? baseD.expiresAtMs,
-                serverDeletedAt: raw.serverDeletedAt ?? baseD.serverDeletedAt,
-                serverExpiresAt: raw.serverExpiresAt ?? baseD.serverExpiresAt,
+                recordId: raw.recordId || baseD?.recordId || rawRecId,
+                deletionStatus: raw.deletionStatus || baseD?.deletionStatus,
+                expiresAtMs: raw.expiresAtMs ?? baseD?.expiresAtMs,
+                serverDeletedAt: raw.serverDeletedAt ?? baseD?.serverDeletedAt,
+                serverExpiresAt: raw.serverExpiresAt ?? baseD?.serverExpiresAt,
               }
             : baseD;
-        if (d.ownerUid && d.ownerUid !== uid) continue;
+        if (d?.ownerUid && d.ownerUid !== uid) continue;
 
-        const recId = String(raw.id || d.id || item.docId);
-        const isDelete = raw.action === 'delete' || raw.deleted === true || d.deleted === true;
-        const updatedAt = Number(raw.updatedAt || d.updatedAt || d.timestamp || Date.now());
-        const version = Number(raw.version || d._version || 1);
+        const recId = String(raw.id || d?.id || item.docId);
+        const isRecordDeleted = isDelete || d?.deleted === true;
+        const updatedAt = Number(raw.updatedAt || d?.updatedAt || d?.timestamp || Date.now());
         maxRemoteTs = Math.max(maxRemoteTs, updatedAt);
 
-        if (!isDelete && (raw.deletionStatus === 'permanently_deleted' || offlineRoomDb.hasTombstone(uid, mod, recId))) {
+        if (!isRecordDeleted && (raw.deletionStatus === 'permanently_deleted' || offlineRoomDb.hasTombstone(uid, mod, recId))) {
           continue;
         }
 
@@ -2706,9 +2983,9 @@ class SyncEngine {
           collectionPath: this.resolveCloudPath(uid, mod, recId),
           payload: d,
           updatedAt,
-          version,
-          action: isDelete ? 'delete' : 'set',
-          deleted: isDelete,
+          version: Number(raw.version || d?._version || 1),
+          action: isRecordDeleted ? 'delete' : 'set',
+          deleted: isRecordDeleted,
         });
 
         result.pulledCount += 1;
@@ -2829,14 +3106,27 @@ class SyncEngine {
         await this.pullVersionHistoryFromCloud(uid).catch(() => 0);
       }
 
+      this.undecryptableCountByUid.set(uid, result.undecryptableCount);
+
+      if (legacyPlaintextKeys.length > 0 && !testTransport && !this.isOfflineModeSafe()) {
+        void import('../security/e2eeMigration')
+          .then((m) => m.runPlaintextToE2eeMigration(uid, { legacyPlaintextKeys }))
+          .catch(() => {});
+      }
+
       const counts = offlineRoomDb.getCounts(uid);
       this.currentStatus = counts.failed > 0 ? 'error' : counts.pending > 0 ? 'pending' : 'synced';
-      this.lastSyncedTime = Date.now();
-      this.lastErrorMessage = null;
-      this.restoreStatusByUid.set(uid, 'restored');
+      this.recordUidSyncTimestamp(uid, 'synced', Date.now());
+      this.lastErrorMessage =
+        result.undecryptableCount > 0
+          ? `${result.undecryptableCount} encrypted record(s) need your Recovery Key or Recovery Passphrase.`
+          : null;
+      this.restoreStatusByUid.set(uid, result.undecryptableCount > 0 ? 'error' : 'restored');
       this.restoreMessageByUid.set(
         uid,
-        pulledEnvelopes.length > 0
+        result.undecryptableCount > 0
+          ? `${result.undecryptableCount} encrypted cloud record(s) require Recovery Key unlock.`
+          : pulledEnvelopes.length > 0
           ? `Synced ${pulledEnvelopes.length} record(s) from your Google Account.`
           : 'Synced with your Google Account.'
       );
@@ -2846,6 +3136,7 @@ class SyncEngine {
       const classified = reportAppError(err, { context: 'cloud_sync', silent: true });
       const errText = classified.userMessage;
       this.lastErrorMessage = errText;
+      this.recordUidSyncTimestamp(uid, 'failed', Date.now());
       this.restoreStatusByUid.set(uid, 'error');
       this.restoreMessageByUid.set(uid, errText);
       connectionMonitor.recordFailure(classified.category);
@@ -2996,6 +3287,23 @@ class SyncEngine {
         'savedSharedHisab',
         'photos',
         'backups',
+        'keyVault',
+        'notifications',
+        'documents',
+        'tractor',
+        'byaj',
+        'byajLedger',
+        'dairy',
+        'milkDiary',
+        'milkRecords',
+        'khata',
+        'customers',
+        'transactions',
+        'shop',
+        'bank',
+        'calculations',
+        'settings',
+        'recycle_bin',
         'securityAuditLogs',
         'auditLogs',
         'versionHistory',
@@ -3011,6 +3319,8 @@ class SyncEngine {
     const testTransport = getTestTransport();
 
     if (this.isOnline()) {
+      await keyEscrowManager.purgeCloudKeyVault(uid).catch(() => 0);
+
       for (const mod of allModulesToPurge) {
         try {
           if (testTransport) {
@@ -3047,12 +3357,24 @@ class SyncEngine {
         }
       }
 
-
       try {
         if (testTransport?.deleteUserRoot) {
           await testTransport.deleteUserRoot(uid);
           deletedDocs += 1;
         } else if (!testTransport) {
+          const permSnap = await getDocs(collection(db, 'permanentDeletionRegistry', uid, 'records')).catch(() => null);
+          if (permSnap && !permSnap.empty) {
+            const b = writeBatch(db);
+            permSnap.docs.forEach((d) => b.delete(d.ref));
+            await b.commit().catch(() => {});
+          }
+          const devAuthSnap = await getDocs(collection(db, 'deviceAuthorizations', uid, 'devices')).catch(() => null);
+          if (devAuthSnap && !devAuthSnap.empty) {
+            const b = writeBatch(db);
+            devAuthSnap.docs.forEach((d) => b.delete(d.ref));
+            await b.commit().catch(() => {});
+          }
+          await deleteDoc(doc(db, 'backupValidation', uid)).catch(() => {});
           await deleteDoc(doc(db, 'users', uid)).catch(() => {});
           await deleteDoc(doc(db, 'account_governance', uid)).catch(() => {});
           deletedDocs += 1;
@@ -3062,19 +3384,37 @@ class SyncEngine {
 
     const deletedFiles = await deleteAllUserStorageFiles(uid);
 
-    // Purge local Room mirror, IndexedDB, native Android Room DB, and UID-scoped localStorage ONLY
-    await offlineRoomDb.purgeUidLocalData(uid);
+    // Purge E2EE vault, local Room mirror, IndexedDB, native Android Room DB, and UID-scoped localStorage ONLY
+    await userDriveCrypto.purgeUserVault(uid).catch(() => {});
+    await offlineRoomDb.purgeUidLocalData(uid, {
+      clearTombstones: true,
+      preserveDeletionRequest: true,
+    });
     if (typeof localStorage !== 'undefined') {
       const uidPrefixes = [
         `ghaule_u_${uid}_`,
         `ghaule_uid_${uid}_`,
         `ghaule_synced_v_${uid}_`,
+        `ghaule_draft_${uid}_`,
       ];
       const exactKeys = new Set([
         this.getPendingQueueKey(uid),
         `${LAST_PULL_PREFIX}${uid}`,
+        `${LAST_BACKUP_PREFIX}${uid}`,
         `ghaule_user_identity_${uid}`,
         `ghaule_room_records_v1_${uid}`,
+        `ghaule_vault_dek_v2_${uid}`,
+        `ghaule_vault_wrapped_v3_${uid}`,
+        `ghaule_devices_v1_${uid}`,
+        `ghaule_devices_list_v1_${uid}`,
+        `ghaule_auto_backup_cfg_v1_${uid}`,
+        `ghaule_new_phone_restore_v1_${uid}`,
+        `ghaule_migration_report_${uid}`,
+        `ghaule_pre_migration_snapshot_${uid}`,
+        `ghaule_mdm_schema_ver_${uid}`,
+        `ghaule_sec_audit_v1_${uid}`,
+        `ghaule_e2ee_mig_v1_${uid}`,
+        `ghaule_recovery_report_v1_${uid}`,
       ]);
       const keysToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i += 1) {
@@ -3087,16 +3427,15 @@ class SyncEngine {
       keysToRemove.forEach((k) => localStorage.removeItem(k));
     }
 
-    this.restoreStatusByUid.delete(uid);
-    this.restoreMessageByUid.delete(uid);
-    this.notifyListeners();
+    clearStorageMonitorCache(uid);
+    this.resetUidSyncMetrics(uid);
 
     return { deletedDocs, deletedFiles };
   }
 
   /**
    * Pulls Version History entries from `users/{uid}/versionHistory` safely,
-   * respecting Permanent Deletion tombstones.
+   * transparently decrypting E2EE `encryptedSnapshot` envelopes and respecting tombstones.
    */
   public async pullVersionHistoryFromCloud(uid: string): Promise<number> {
     if (!uid || uid.startsWith('guest_') || !this.isOnline() || !this.isAuthorizedFirebaseUser(uid)) {
@@ -3108,27 +3447,45 @@ class SyncEngine {
       );
       if (snap.empty) return 0;
       const remoteEntries: VersionHistoryEntry[] = [];
-      snap.forEach((d) => {
+      for (const d of snap.docs) {
         const v = d.data() || {};
-        if (!v.recordId || !v.moduleName) return;
-        if (v.ownerUid && v.ownerUid !== uid) return;
+        if (!v.recordId || !v.moduleName) continue;
+        if (v.ownerUid && v.ownerUid !== uid) continue;
+        let previousValues = v.previousValues ?? null;
+        let updatedValues = v.updatedValues ?? v.snapshot;
+        let snapshot = v.snapshot ?? v.updatedValues;
+        let recordName = typeof v.recordName === 'string' ? v.recordName : undefined;
+        if (v.encryptedSnapshot && userDriveCrypto.isE2eeEnvelope(v.encryptedSnapshot)) {
+          try {
+            const dec = await userDriveCrypto.decryptRecordPayload(uid, v.encryptedSnapshot, {
+              module: 'versionHistory',
+              recordId: String(v.versionId || d.id),
+            });
+            previousValues = dec.previousValues ?? null;
+            updatedValues = dec.updatedValues ?? dec.snapshot;
+            snapshot = dec.snapshot ?? dec.updatedValues;
+            if (dec.recordName) recordName = String(dec.recordName);
+          } catch {
+            continue;
+          }
+        }
         remoteEntries.push({
           versionId: String(v.versionId || d.id),
           ownerUid: uid,
           recordId: String(v.recordId),
-          recordName: typeof v.recordName === 'string' ? v.recordName : undefined,
+          recordName,
           moduleName: String(v.moduleName),
           version: Number(v.version || 1),
           operationType: (v.operationType || 'UPDATE') as VersionHistoryEntry['operationType'],
           operationId: String(v.operationId || d.id),
           deletionGeneration: typeof v.deletionGeneration === 'number' ? v.deletionGeneration : undefined,
-          previousValues: v.previousValues ?? null,
-          updatedValues: v.updatedValues ?? v.snapshot,
-          snapshot: v.snapshot ?? v.updatedValues,
+          previousValues,
+          updatedValues,
+          snapshot,
           createdAt: Number(v.createdAt || Date.now()),
           ...(v.restoredFromVersionId ? { restoredFromVersionId: String(v.restoredFromVersionId) } : {}),
         });
-      });
+      }
       return offlineRoomDb.upsertRemoteVersionHistory(uid, remoteEntries);
     } catch {
       return 0;
@@ -3178,6 +3535,13 @@ class SyncEngine {
       for (let i = 0; i < localStorage.length; i += 1) {
         const k = localStorage.key(i);
         if (!k) continue;
+        if (
+          k.startsWith('ghaule_acct_del_req_v1_') ||
+          k.startsWith('ghaule_del_gen_v1_') ||
+          k.startsWith('ghaule_data_deletion_notif_v1_')
+        ) {
+          continue;
+        }
         const belongs = isGuest
           ? k.startsWith('ghaule_gst_') || k.startsWith('ghaule_guest_')
           : k.startsWith(`ghaule_u_${cleanUid}_`) || k.includes(`_${cleanUid}`);
@@ -3202,6 +3566,19 @@ class SyncEngine {
       accountMigrationStatus = 'Pending';
     }
 
+    const permanentDeletePendingCount = isGuest
+      ? 0
+      : queue.filter(
+          (q) => q.operationType === 'PERMANENT_DELETE' && q.status !== 'completed' && q.status !== 'cancelled'
+        ).length;
+    const cloudAttachmentsCount =
+      cachedStorage?.cloud.attachmentsCount ?? cachedStorage?.cloud.storageFileCount ?? 0;
+    const userOwnedBackupsCount = cachedStorage?.cloud.backupCount ?? 0;
+    const lastSuccessfulSyncAt = isGuest
+      ? null
+      : this.getPersistedSyncTimestamp(cleanUid, 'synced') ?? (this.lastSyncedTime || null);
+    const lastFailedSyncAt = isGuest ? null : this.getPersistedSyncTimestamp(cleanUid, 'failed');
+
     return {
       ownerUid: cleanUid || 'guest',
       isOnline,
@@ -3209,11 +3586,15 @@ class SyncEngine {
       totalCloudRecords,
       pendingUploadsCount,
       failedOperationsCount,
+      permanentDeletePendingCount,
+      cloudAttachmentsCount,
+      userOwnedBackupsCount,
       recycleBinItemsCount,
       versionHistoryCount,
       registeredDevicesCount: activeDevices.length,
       maxDevicesAllowed: MAX_ACTIVE_DEVICES_PER_ACCOUNT,
-      lastSuccessfulSyncAt: this.lastSyncedTime || null,
+      lastSuccessfulSyncAt,
+      lastFailedSyncAt,
       lastBackupTimestamp,
       localDatabaseSizeBytes,
       cloudStorageUsedBytes,

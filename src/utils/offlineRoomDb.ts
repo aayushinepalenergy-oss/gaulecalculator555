@@ -1769,6 +1769,15 @@ export const offlineRoomDb = {
     return recovered;
   },
 
+  removeRecordByKey(ownerUid: string, localKey: string): boolean {
+    if (!ownerUid || ownerUid.startsWith('guest_') || !localKey) return false;
+    const map = readUidMapFromStorage(ownerUid);
+    if (!map.has(localKey)) return false;
+    map.delete(localKey);
+    persistUidMapToStorage(ownerUid, map);
+    return true;
+  },
+
   getRecordsForUid(ownerUid: string): OfflineRoomRecord[] {
     if (!ownerUid || ownerUid.startsWith('guest_')) return [];
     return Array.from(readUidMapFromStorage(ownerUid).values()).filter(

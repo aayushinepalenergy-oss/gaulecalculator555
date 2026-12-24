@@ -65,7 +65,7 @@ function makeLocalDate(y: number, m: number, d: number, hh: number, mm: number):
   return new Date(y, m - 1, d, hh, mm, 0, 0);
 }
 
-test('Byaj 12:01 AM (00:01) schedule triggers exact 1-day interest & multi-day offline catch-up without duplicates', () => {
+test('Byaj date-based schedule triggers exact 1-day interest immediately when date changes (Dec 24 -> Dec 25 00:00) & multi-day offline catch-up without duplicates', () => {
   memLocal.clear();
 
   const entry = storage.saveByajLedgerEntry({
@@ -80,36 +80,36 @@ test('Byaj 12:01 AM (00:01) schedule triggers exact 1-day interest & multi-day o
   });
 
   assert.equal(entry.autoAddDaily, true);
-  assert.equal(entry.autoAddTime, '00:01');
+  assert.equal(entry.autoAddTime, '00:00');
 
-  // 1) At 2026-12-25 00:00 AM (1 minute BEFORE 12:01 AM) -> still 0 days
-  const before1201 = makeLocalDate(2026, 12, 25, 0, 0);
-  const mBefore = engine.calculateByajEntryMetrics(entry, before1201);
-  assert.equal(mBefore.dailyInterest, 30);
-  assert.equal(mBefore.monthlyInterest, 900);
-  assert.equal(mBefore.totalDays, 0);
-  assert.equal(mBefore.totalAccruedInterest, 0);
+  // 1) On 2026-12-24 at 23:59 -> same day, 0 days accrued
+  const endOfDec24 = makeLocalDate(2026, 12, 24, 23, 59);
+  const mDec24 = engine.calculateByajEntryMetrics(entry, endOfDec24);
+  assert.equal(mDec24.dailyInterest, 30);
+  assert.equal(mDec24.monthlyInterest, 900);
+  assert.equal(mDec24.totalDays, 0);
+  assert.equal(mDec24.totalAccruedInterest, 0);
 
-  // 2) At 2026-12-25 00:01 AM (right at 12:01 AM) -> automatically accrues 1 day (₹30)
-  const at1201 = makeLocalDate(2026, 12, 25, 0, 1);
-  const run1 = storage.runScheduledByajAutoAdd(at1201);
+  // 2) At 2026-12-25 00:00 (exact date change) -> automatically accrues 1 day (₹30) without waiting for time
+  const atMidnight = makeLocalDate(2026, 12, 25, 0, 0);
+  const run1 = storage.runScheduledByajAutoAdd(atMidnight);
   assert.equal(run1.updatedCount, 1);
-  const after1201Entry = storage.getStoredByajLedger()[0];
-  assert.equal(after1201Entry.lastAutoAccrualDate, '2026-12-25');
-  assert.equal(after1201Entry.autoAccruedDays, 1);
-  assert.equal(after1201Entry.autoAccruedInterest, 30);
+  const afterMidnightEntry = storage.getStoredByajLedger()[0];
+  assert.equal(afterMidnightEntry.lastAutoAccrualDate, '2026-12-25');
+  assert.equal(afterMidnightEntry.autoAccruedDays, 1);
+  assert.equal(afterMidnightEntry.autoAccruedInterest, 30);
 
-  const mAt1201 = engine.calculateByajEntryMetrics(after1201Entry, at1201);
-  assert.equal(mAt1201.totalDays, 1);
-  assert.equal(mAt1201.totalAccruedInterest, 30);
-  assert.equal(mAt1201.totalPayable, 30030);
+  const mAtMidnight = engine.calculateByajEntryMetrics(afterMidnightEntry, atMidnight);
+  assert.equal(mAtMidnight.totalDays, 1);
+  assert.equal(mAtMidnight.totalAccruedInterest, 30);
+  assert.equal(mAtMidnight.totalPayable, 30030);
 
   // 3) Re-running on same day at 08:00 AM is idempotent (no duplicate write)
   const runSameDay = storage.runScheduledByajAutoAdd(makeLocalDate(2026, 12, 25, 8, 0));
   assert.equal(runSameDay.updatedCount, 0);
 
-  // 4) Offline for 4 more days, opened on 2026-12-29 00:02 AM -> 5 days = ₹150 automatically!
-  const day5 = makeLocalDate(2026, 12, 29, 0, 2);
+  // 4) Offline for 4 more days, opened on 2026-12-29 00:00 -> 5 days = ₹150 automatically!
+  const day5 = makeLocalDate(2026, 12, 29, 0, 0);
   const runDay5 = storage.runScheduledByajAutoAdd(day5);
   assert.equal(runDay5.updatedCount, 1);
   const updatedDay5 = storage.getStoredByajLedger()[0];
@@ -119,7 +119,7 @@ test('Byaj 12:01 AM (00:01) schedule triggers exact 1-day interest & multi-day o
   assert.equal(mDay5.totalPayable, 30150);
 });
 
-test('Byaj auto-add pause & settled states freeze daily interest cleanly, and fractional 1-day rate stays accurate', () => {
+test('Byaj auto-add stays always active for unsettled accounts (upgrades legacy paused entries) and freezes cleanly when settled', () => {
   memLocal.clear();
 
   const entry = storage.saveByajLedgerEntry({
@@ -131,25 +131,22 @@ test('Byaj auto-add pause & settled states freeze daily interest cleanly, and fr
     isSettled: false,
   });
 
-  // 2026-12-24 00:01 AM -> 4 days accrued = round(33.3333 * 4) = 133
-  const d4 = makeLocalDate(2026, 12, 24, 0, 1);
+  // 2026-12-24 00:00 -> 4 days accrued = round(33.3333 * 4) = 133
+  const d4 = makeLocalDate(2026, 12, 24, 0, 0);
   storage.runScheduledByajAutoAdd(d4);
   const m4 = engine.calculateByajEntryMetrics(storage.getStoredByajLedger()[0], d4);
   assert.ok(Math.abs(m4.dailyInterest - 33.3333333) < 0.01);
   assert.equal(m4.totalDays, 4);
   assert.equal(m4.totalAccruedInterest, 133);
 
-  // Pause auto-add on 2026-12-24 -> remains frozen even 5 days later
-  storage.toggleByajAutoAdd(entry.id, false, d4);
-  const d9 = makeLocalDate(2026, 12, 29, 0, 5);
-  const runWhilePaused = storage.runScheduledByajAutoAdd(d9);
-  assert.equal(runWhilePaused.updatedCount, 0);
-  const mPaused = engine.calculateByajEntryMetrics(storage.getStoredByajLedger()[0], d9);
-  assert.equal(mPaused.totalDays, 4);
-  assert.equal(mPaused.totalAccruedInterest, 133);
-
-  // Resume auto-add on 2026-12-29 -> immediately catches up to 9 days = 300
-  storage.toggleByajAutoAdd(entry.id, true, d9);
+  // Even if legacy data had autoAddDaily: false, date-based scheduler keeps active accounts running
+  const d9 = makeLocalDate(2026, 12, 29, 0, 0);
+  const rawList = JSON.parse(memLocal.getItem('gaule_byaj_ledger_v1') || '[]');
+  if (rawList.length > 0) {
+    rawList[0].autoAddDaily = false;
+    memLocal.setItem('gaule_byaj_ledger_v1', JSON.stringify(rawList));
+  }
+  storage.runScheduledByajAutoAdd(d9);
   const mResumed = engine.calculateByajEntryMetrics(storage.getStoredByajLedger()[0], d9);
   assert.equal(mResumed.totalDays, 9);
   assert.equal(mResumed.totalAccruedInterest, 300);

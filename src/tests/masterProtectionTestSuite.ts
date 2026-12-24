@@ -88,6 +88,7 @@ const {
   computeBackupStatusLabel,
 } = await import('../utils/offlineRoomDb');
 const { syncEngine } = await import('../firebase/syncEngine');
+const { userDriveCrypto } = await import('../security/userDriveCrypto');
 const { resolveStorageBucketFolder } = await import('../firebase/storageUploader');
 const { authManager } = await import('../utils/authManager');
 const { saveNote, getStoredNotes } = await import('../utils/storage');
@@ -166,19 +167,19 @@ test('1. §14 Sync & Backup Status Labels cover all required states', () => {
 // ---------------------------------------------------------------------------
 // Test 2: §8 Exact Hindi Uninstall Warning & Honest Disclosure
 // ---------------------------------------------------------------------------
-test('2. §8 UninstallProtectionBanner contains exact Hindi warning and honest Android OS disclosure', () => {
+test('2. §8 UninstallProtectionBanner contains exact Hindi warning and user-friendly Google Account guidance', () => {
   const bannerPath = path.resolve(process.cwd(), 'src/components/UninstallProtectionBanner.tsx');
   const src = fs.readFileSync(bannerPath, 'utf8');
-  assert.ok(src.includes('आपके कुछ हिसाब अभी Cloud में सुरक्षित नहीं हुए हैं।'));
-  assert.ok(src.includes('कृपया Internet चालू करके Sync पूरा करें या अपने डेटा का सुरक्षित Backup बना लें।'));
-  assert.ok(src.includes('ऐप Uninstall करने पर Pending हिसाब खो सकता है।'));
-  assert.ok(src.includes('Android does not allow apps to block app uninstallation'));
-  assert.ok(src.includes('Retry Sync'));
-  assert.ok(src.includes('Create Backup'));
-  assert.ok(src.includes('Total Pending Records'));
+  assert.ok(src.includes('आपके कुछ हिसाब अभी Google Account में सिंक नहीं हुए हैं।'));
+  assert.ok(src.includes('इंटरनेट आने पर अपने आप सिंक होगा, या आप अभी सुरक्षित बैकअप बना सकते हैं।'));
+  assert.ok(src.includes('ऐप हटाने से पहले सिंक पूरा कर लें ताकि आपका हिसाब सुरक्षित रहे।'));
+  assert.ok(src.includes('Google Account Sync Reminder'));
+  assert.ok(src.includes('Sync Now'));
+  assert.ok(src.includes('Save Backup'));
+  assert.ok(src.includes('Pending Records'));
   assert.ok(src.includes('Last Successful Sync'));
-  assert.ok(src.includes('Backup Status'));
-  assert.ok(src.includes('Pending Sync Status'));
+  assert.ok(src.includes('Google Account Backup'));
+  assert.ok(src.includes('Sync Status'));
 });
 
 // ---------------------------------------------------------------------------
@@ -270,6 +271,7 @@ test('3. §6 1,050-record scale sync, zero duplicate writes on retry, and clean 
 test('4. §7 AES-256-GCM encrypted backup exports pending records, detects tampering, and rejects foreign UID', async () => {
   memLocalStorage.clear();
   offlineRoomDb.clearUidMemoryCache();
+  await userDriveCrypto.purgeUserVault(UID_A);
   setOffline(true);
 
   activateUser(UID_A, 'backup.owner@gmail.com');
@@ -307,12 +309,16 @@ test('4. §7 AES-256-GCM encrypted backup exports pending records, detects tampe
     /Integrity verification failed/
   );
 
-  // Clean reinstall wipe (preserve key? No, simulate vault key exists or re-derived cleanly: keep UID key intact)
-  const dekKey = `ghaule_vault_dek_v2_${UID_A}`;
-  const savedDek = memLocalStorage.getItem(dekKey);
+  // Clean reinstall wipe (preserve Device KEK-wrapped v3 vault metadata / Android Keystore across app data clear)
+  const dekKeyV3 = `ghaule_vault_wrapped_v3_${UID_A}`;
+  const dekKeyV2 = `ghaule_vault_dek_v2_${UID_A}`;
+  const savedVaultV3 = memLocalStorage.getItem(dekKeyV3);
+  const savedDekV2 = memLocalStorage.getItem(dekKeyV2);
   memLocalStorage.clear();
   offlineRoomDb.clearUidMemoryCache();
-  if (savedDek) memLocalStorage.setItem(dekKey, savedDek);
+  userDriveCrypto.clearMemoryCache();
+  if (savedVaultV3) memLocalStorage.setItem(dekKeyV3, savedVaultV3);
+  if (savedDekV2) memLocalStorage.setItem(dekKeyV2, savedDekV2);
   activateUser(UID_A, 'backup.owner@gmail.com');
 
   const restored = await cloudBackupManager.verifyAndImportEncryptedBackup(exported.payloadJson, UID_A);
