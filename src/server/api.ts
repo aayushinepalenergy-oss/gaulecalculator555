@@ -563,9 +563,9 @@ export function evaluateSuperAdminTokenClaims(token: VerifiedFirebaseIdToken): {
   reason: string;
 } {
   const email = (token.email || '').trim().toLowerCase();
-  const hasAdminClaim = token.roleClaim === 'admin';
+  const hasSuperAdminClaim = token.roleClaim === 'admin';
 
-  if (hasAdminClaim && email !== SUPER_ADMIN_EMAIL) {
+  if (hasSuperAdminClaim && email !== SUPER_ADMIN_EMAIL) {
     return {
       authorized: false,
       status: 'email_mismatch',
@@ -575,14 +575,14 @@ export function evaluateSuperAdminTokenClaims(token: VerifiedFirebaseIdToken): {
   if (!token.emailVerified) {
     return {
       authorized: false,
-      status: hasAdminClaim ? 'email_mismatch' : 'unverified_email',
+      status: hasSuperAdminClaim ? 'email_mismatch' : 'unverified_email',
       reason: 'Verified Google email is required for Admin authorization.',
     };
   }
   if (token.signInProvider !== 'google.com') {
     return {
       authorized: false,
-      status: hasAdminClaim ? 'email_mismatch' : 'provider_mismatch',
+      status: hasSuperAdminClaim ? 'email_mismatch' : 'provider_mismatch',
       reason: 'Google Sign-In authentication is required for Admin authorization.',
     };
   }
@@ -593,10 +593,17 @@ export function evaluateSuperAdminTokenClaims(token: VerifiedFirebaseIdToken): {
       reason: 'Account is not authorized for Admin access.',
     };
   }
+  if (!hasSuperAdminClaim) {
+    return {
+      authorized: false,
+      status: 'missing_claim',
+      reason: "Missing required Firebase Custom Claim role='admin'.",
+    };
+  }
   return {
     authorized: true,
     status: 'authorized',
-    reason: 'Verified Admin Google account.',
+    reason: 'Verified Admin Google account with admin custom claim.',
   };
 }
 
@@ -873,7 +880,7 @@ adminApiRouter.post('/auth/logout', (req: Request, res: Response) => {
 
 /**
  * Legacy endpoint hardened: NEVER trusts req.body.email. Requires Bearer Firebase ID Token
- * with verified Google email == gaulecalculator@gmail.com AND role == 'super_admin' custom claim.
+ * with verified Google email == gaulecalculator@gmail.com AND role == 'admin' custom claim.
  */
 adminApiRouter.post('/verify-role', async (req: Request, res: Response) => {
   const authHeader = String(req.headers.authorization || '');

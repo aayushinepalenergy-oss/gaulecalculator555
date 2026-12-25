@@ -71,9 +71,9 @@ export interface SuperAdminClaimEvaluationResult {
 }
 
 /**
- * Pure evaluator for verified Admin Google identity.
- * Only `gaulecalculator@gmail.com` with verified Google Sign-In is authorized as `admin`.
- * No `super_admin` custom claim is required.
+ * Pure evaluator for verified Admin Google identity + Firebase custom claim.
+ * Requires `gaulecalculator@gmail.com`, `emailVerified: true`, `signInProvider === 'google.com'`,
+ * AND Firebase custom claim `role === 'admin'`.
  */
 export function evaluateSuperAdminClaimsSnapshot(
   input: SuperAdminClaimEvaluationInput
@@ -82,7 +82,7 @@ export function evaluateSuperAdminClaimsSnapshot(
   const email = String(input.email || '').trim().toLowerCase();
   const emailVerified = Boolean(input.emailVerified);
   const provider = String(input.signInProvider || '').trim();
-  const hasAdminClaim = input.claimRole === 'admin';
+  const hasSuperAdminClaim = input.claimRole === SUPER_ADMIN_CLAIM_ROLE;
 
   if (!uid || uid.startsWith('guest_')) {
     return {
@@ -95,7 +95,7 @@ export function evaluateSuperAdminClaimsSnapshot(
   }
 
   // Foreign email carrying admin claim -> security alert
-  if (hasAdminClaim && email !== ADMIN_EMAIL) {
+  if (hasSuperAdminClaim && email !== ADMIN_EMAIL) {
     return {
       authorized: false,
       status: 'email_mismatch',
@@ -108,20 +108,20 @@ export function evaluateSuperAdminClaimsSnapshot(
   if (!emailVerified) {
     return {
       authorized: false,
-      status: hasAdminClaim ? 'email_mismatch' : 'unverified_email',
+      status: hasSuperAdminClaim ? 'email_mismatch' : 'unverified_email',
       email,
-      hasSuperAdminClaim: hasAdminClaim,
-      reason: 'Verified Google email is required for Admin access.',
+      hasSuperAdminClaim,
+      reason: 'Verified Google email is required for Super Admin access.',
     };
   }
 
   if (provider && provider !== 'google.com') {
     return {
       authorized: false,
-      status: hasAdminClaim ? 'email_mismatch' : 'provider_mismatch',
+      status: hasSuperAdminClaim ? 'email_mismatch' : 'provider_mismatch',
       email,
-      hasSuperAdminClaim: hasAdminClaim,
-      reason: 'Google Sign-In authentication is required for Admin access.',
+      hasSuperAdminClaim,
+      reason: 'Google Sign-In authentication is required for Super Admin access.',
     };
   }
 
@@ -135,12 +135,22 @@ export function evaluateSuperAdminClaimsSnapshot(
     };
   }
 
+  if (!hasSuperAdminClaim) {
+    return {
+      authorized: false,
+      status: 'missing_claim',
+      email,
+      hasSuperAdminClaim: false,
+      reason: "Missing required Firebase Custom Claim role='admin'.",
+    };
+  }
+
   return {
     authorized: true,
     status: 'authorized',
     email,
     hasSuperAdminClaim: true,
-    reason: 'Verified Google Admin account.',
+    reason: 'Verified Google Admin account with admin custom claim.',
   };
 }
 
@@ -221,7 +231,7 @@ class AdminRoleManager {
   }
 
   /**
-   * Checks strictly in-memory verified session + expiration + exact Admin identity.
+   * Checks strictly in-memory verified session + expiration + exact Super Admin identity.
    */
   public isAdmin(): boolean {
     if (!isAdminAccessEnabledInCurrentPlatform()) {
@@ -348,8 +358,8 @@ class AdminRoleManager {
   /**
    * Synchronizes user role from verified Firebase Google Sign-In + backend token check:
    * - Never trusts localStorage, Guest/Anonymous profiles, or client-writable Firestore docs.
-   * - Verified Google email `gaulecalculator@gmail.com` is granted `admin` (no `super_admin` claim needed).
-   * - Any other email is strictly denied and routed to `'user'`.
+   * - Verified Google email `gaulecalculator@gmail.com` with custom claim `role === 'admin'` is granted `admin`.
+   * - Any other email or missing claim is strictly denied and routed to `'user'`.
    */
   public async verifyAndSyncRole(
     user: UserProfile | null,

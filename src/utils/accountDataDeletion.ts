@@ -29,6 +29,7 @@ import { emitRecycleBinUpdated } from './recycleBinEngine';
 import { userDriveCrypto } from '../security/userDriveCrypto';
 import { keyEscrowManager } from '../security/keyEscrowManager';
 import { clearStorageMonitorCache } from './storageMonitor';
+import { purgeScannedDocumentsForUid } from './docScannerStorage';
 
 export const ACCOUNT_DELETION_CONFIRMATION_WORD = 'DELETE';
 export const DATA_DELETION_NOTIFICATION_TITLE = 'GAULE Calculator – Data Deletion Successful';
@@ -165,6 +166,7 @@ async function wipeLocalUidAppDataOnly(uid: string): Promise<void> {
 
   if (uid.startsWith('guest_')) {
     await offlineRoomDb.purgeGuestLocalData(uid);
+    await purgeScannedDocumentsForUid(uid).catch(() => 0);
     await userDriveCrypto.purgeUserVault(uid).catch(() => {});
     clearStorageMonitorCache(uid);
     if (typeof localStorage !== 'undefined') {
@@ -186,6 +188,7 @@ async function wipeLocalUidAppDataOnly(uid: string): Promise<void> {
     }
   } else {
     syncEngine.cancelAndIsolateForAccountSwitch(uid);
+    await purgeScannedDocumentsForUid(uid).catch(() => 0);
     await userDriveCrypto.purgeUserVault(uid).catch(() => {});
     await offlineRoomDb.purgeUidLocalData(uid, {
       clearTombstones: true,
@@ -199,7 +202,6 @@ async function wipeLocalUidAppDataOnly(uid: string): Promise<void> {
         `ghaule_synced_v_${uid}_`,
         `ghaule_draft_${uid}_`,
         `ghaule_temp_${uid}_`,
-        `ghaule_milk_`,
       ];
       const exactKeys = new Set([
         `ghaule_pending_sync_${uid}`,
@@ -242,7 +244,11 @@ async function wipeLocalUidAppDataOnly(uid: string): Promise<void> {
         ) {
           continue;
         }
-        if (exactKeys.has(key) || uidPrefixes.some((p) => key.startsWith(p))) {
+        if (
+          exactKeys.has(key) ||
+          uidPrefixes.some((p) => key.startsWith(p)) ||
+          (key.startsWith('ghaule_milk_') && (key.endsWith(`_${uid}`) || key.includes(`_${uid}_`)))
+        ) {
           toDelete.push(key);
           continue;
         }

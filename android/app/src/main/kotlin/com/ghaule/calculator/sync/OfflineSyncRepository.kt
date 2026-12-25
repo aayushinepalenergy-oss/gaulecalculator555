@@ -308,7 +308,15 @@ class OfflineSyncRepository(context: Context) {
             val name = child.name
             if (name.contains(uid)) {
                 child.deleteRecursively()
-            } else if (child.isDirectory && (name.equals("temp", ignoreCase = true) || name.equals("temporary", ignoreCase = true))) {
+            } else if (child.isDirectory && (
+                    name.equals("temp", ignoreCase = true) ||
+                    name.equals("temporary", ignoreCase = true) ||
+                    name.equals("gaule_scanner_index", ignoreCase = true) ||
+                    name.equals("scanner_staging", ignoreCase = true) ||
+                    name.equals("scanner_export", ignoreCase = true) ||
+                    name.equals("GAULE Scanner", ignoreCase = true)
+                )
+            ) {
                 purgeDirectoryForUid(child, uid)
             }
         }
@@ -402,9 +410,14 @@ class OfflineSyncRepository(context: Context) {
         val radheUid = "${uid}__radhe_radhe"
         jaapDao.deleteAllSessionsForUid(radheUid)
         jaapDao.deleteSummaryForUid(radheUid)
+        runCatching { db.sharedHisabDao().clearOwnerShares(uid) }
 
         runCatching { purgeDirectoryForUid(appContext.cacheDir, uid) }
         runCatching { purgeDirectoryForUid(appContext.filesDir, uid) }
+        runCatching {
+            val docsDir = appContext.getExternalFilesDir(android.os.Environment.DIRECTORY_DOCUMENTS)
+            purgeDirectoryForUid(docsDir, uid)
+        }
 
         prefs.edit()
             .remove("backup_size_$uid")
@@ -569,7 +582,7 @@ class OfflineSyncRepository(context: Context) {
                             if (record.action == RecordAction.DELETE || record.deletedTombstone) {
                                 val decryptedPayload = crypto.decryptRoomPayloadIfNeeded(record.payloadJson)
                                 val rawJson = parseJsonObjectSafe(decryptedPayload)
-                                val isPermanent = record.module == "recycle_bin" || rawJson.optBoolean("permanentlyDeleted", false)
+                                val isPermanent = (record.module == "recycle_bin" || record.module == "recycleBin") || rawJson.optBoolean("permanentlyDeleted", false)
                                 val existingDoc = runCatching { docRef.get().await() }.getOrNull()
 
                                 if (existingDoc != null && existingDoc.exists()) {
@@ -648,7 +661,7 @@ class OfflineSyncRepository(context: Context) {
                                     val remoteIsDelete = (existingDoc.getBoolean("deleted") == true) ||
                                         existingDoc.getString("action").equals("delete", ignoreCase = true)
 
-                                    if (record.module != "recycle_bin" &&
+                                    if (record.module != "recycle_bin" && record.module != "recycleBin" &&
                                         (remoteUpdatedAt > record.updatedAt ||
                                             (remoteUpdatedAt == record.updatedAt && remoteVersion > record.version))
                                     ) {
@@ -786,11 +799,13 @@ class OfflineSyncRepository(context: Context) {
         }
 
         runCatching {
+            val existingCp = dao.getCheckpoint(currentUid)
             dao.upsertCheckpoint(
                 SyncCheckpointEntity(
                     ownerUid = currentUid,
-                    lastPullAt = dao.getCheckpoint(currentUid)?.lastPullAt ?: 0L,
-                    lastPushAt = System.currentTimeMillis()
+                    lastPullAt = existingCp?.lastPullAt ?: 0L,
+                    lastPushAt = System.currentTimeMillis(),
+                    deletionGeneration = existingCp?.deletionGeneration ?: 0
                 )
             )
         }
@@ -953,7 +968,8 @@ class OfflineSyncRepository(context: Context) {
                 SyncCheckpointEntity(
                     ownerUid = uid,
                     lastPullAt = System.currentTimeMillis(),
-                    lastPushAt = cp?.lastPushAt ?: 0L
+                    lastPushAt = cp?.lastPushAt ?: 0L,
+                    deletionGeneration = maxOf(cp?.deletionGeneration ?: 0, watermark.deletionGeneration.toInt())
                 )
             )
             runCatching {

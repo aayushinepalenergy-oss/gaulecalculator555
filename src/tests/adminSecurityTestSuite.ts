@@ -8,7 +8,7 @@
  * 1. Single Super Admin Role Architecture (gaulecalculator@gmail.com ONLY, zero secondary roles)
  * 2. Static Source Code Audit (zero hardcoded passwords, default PINs, legacy role strings, or public claim grantors)
  * 3. Zero-Trust Client Startup & Anti-Tampering (ignores forged localStorage role keys; no auto-elevation)
- * 4. Firebase Custom Claims & Identity Enforcement (role=super_admin + verified Google gaulecalculator@gmail.com)
+ * 4. Firebase Custom Claims & Identity Enforcement (role=admin + verified Google gaulecalculator@gmail.com)
  * 5. Legacy Password/Offline Vault Bypass Permanently Blocked + Logged
  * 6. Inactivity Timeout & Automatic Session Lock (AUTO_LOCK)
  * 7. Protected App Config Isolation & Offline User Data Preservation
@@ -134,7 +134,7 @@ async function runTestSuite() {
 
   assert(
     SUPER_ADMIN_CLAIM_ROLE === 'admin',
-    'Required Admin role configured accurately',
+    'Required Admin custom claim role configured accurately',
     `Expected admin, got ${SUPER_ADMIN_CLAIM_ROLE}`
   );
 
@@ -227,7 +227,7 @@ async function runTestSuite() {
   });
   assert(
     validClaimEval.authorized === true && validClaimEval.status === 'authorized',
-    'Verified Google gaulecalculator@gmail.com passes Admin check',
+    'Verified Google gaulecalculator@gmail.com with role=admin claim passes check',
     validClaimEval.reason
   );
 
@@ -239,9 +239,22 @@ async function runTestSuite() {
     claimRole: undefined,
   });
   assert(
-    withoutCustomClaimEval.authorized === true && withoutCustomClaimEval.status === 'authorized',
-    'Verified Google gaulecalculator@gmail.com works without any super_admin custom claim',
+    withoutCustomClaimEval.authorized === false && withoutCustomClaimEval.status === 'missing_claim',
+    'Verified Google gaulecalculator@gmail.com WITHOUT role=admin custom claim is rejected (missing_claim)',
     withoutCustomClaimEval.reason
+  );
+
+  const legacySuperAdminClaimEval = evaluateSuperAdminClaimsSnapshot({
+    uid: 'owner-uid-001',
+    email: SUPER_ADMIN_EMAIL,
+    emailVerified: true,
+    signInProvider: 'google.com',
+    claimRole: 'super_admin',
+  });
+  assert(
+    legacySuperAdminClaimEval.authorized === false && legacySuperAdminClaimEval.status === 'missing_claim',
+    'Verified Google gaulecalculator@gmail.com with legacy role=super_admin claim is rejected (requires admin)',
+    legacySuperAdminClaimEval.reason
   );
 
   const imposterClaimEval = evaluateSuperAdminClaimsSnapshot({
@@ -279,7 +292,7 @@ async function runTestSuite() {
   });
   assert(
     nonGoogleProviderEval.authorized === false,
-    'Non-Google sign-in provider is rejected for Admin access',
+    'Non-Google sign-in provider is rejected for Super Admin access',
     nonGoogleProviderEval.reason
   );
 

@@ -2,16 +2,16 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * GAULE CALCULATOR — One-Time Trusted Server-Side Super Admin Provisioning Script
+ * GAULE CALCULATOR — One-Time Trusted Server-Side Admin Provisioning Script
  *
- * Assigns the Firebase Custom Claim `{ role: 'super_admin' }` ONLY to the exact
+ * Assigns the Firebase Custom Claim `{ role: 'admin' }` ONLY to the exact
  * verified Google Firebase Authentication account `gaulecalculator@gmail.com`.
  *
  * Security Rules & Guarantees:
  * - Run strictly by a trusted operator on a secure workstation / server shell.
  * - Uses Application Default Credentials (`GOOGLE_APPLICATION_CREDENTIALS` or `gcloud auth application-default login`).
  * - NEVER embed service account JSON files in the repository, frontend, or Android APK.
- * - Provisions ONLY ONE Super Admin (`gaulecalculator@gmail.com`) and rejects all other emails.
+ * - Provisions ONLY ONE Admin (`gaulecalculator@gmail.com`) and rejects all other emails.
  *
  * Usage:
  *   export GOOGLE_APPLICATION_CREDENTIALS="/path/to/service-account.json"
@@ -29,7 +29,7 @@ import { initializeApp, applicationDefault, getApps } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 
 export const AUTHORIZED_SUPER_ADMIN_EMAIL = 'gaulecalculator@gmail.com';
-export const REQUIRED_CUSTOM_CLAIM_ROLE = 'super_admin';
+export const REQUIRED_CUSTOM_CLAIM_ROLE = 'admin';
 
 function resolveProjectId(): string {
   const fromEnv = (
@@ -62,7 +62,7 @@ async function main() {
     const requestedEmail = emailFlagArg.slice('--email='.length).trim().toLowerCase();
     if (requestedEmail !== AUTHORIZED_SUPER_ADMIN_EMAIL) {
       throw new Error(
-        `Rejected unauthorized email "${requestedEmail}". Only "${AUTHORIZED_SUPER_ADMIN_EMAIL}" may be provisioned as Super Admin.`
+        `Rejected unauthorized email "${requestedEmail}". Only "${AUTHORIZED_SUPER_ADMIN_EMAIL}" may be provisioned as Admin.`
       );
     }
   }
@@ -133,7 +133,7 @@ async function main() {
     throw new Error('Verification readback failed: role custom claim was not persisted.');
   }
 
-  console.log('[Provisioning] SUCCESS: Super Admin custom claim verified.');
+  console.log('[Provisioning] SUCCESS: Admin custom claim (role=admin) verified.');
   console.log(`[Provisioning] UID: ${verifiedRecord.uid}`);
   console.log(`[Provisioning] Email: ${verifiedRecord.email}`);
   console.log(`[Provisioning] Custom Claims: ${JSON.stringify(verifiedRecord.customClaims)}`);

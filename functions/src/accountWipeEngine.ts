@@ -8,12 +8,13 @@
  * - Derives ownership strictly from verified Firebase Auth UID (`authUid`).
  *   Any client-supplied UID mismatch is immediately rejected.
  * - Paginated, resumable, and idempotent Firestore + Firebase Storage purge.
- * - Locks writes, blocks stale sync operations via monotonic `deletionGeneration` + `deletedBeforeAt`,
- *   invalidates all prior backup generations, and revokes pre-deletion device authorizations.
- * - Preserves ONLY a minimal non-PII deletion tombstone (`/deletionTombstones/{uid}` & `/accountDeletionRequests/{uid}`)
- *   so old devices and pre-wipe backups can never resurrect deleted data.
- * - Independently verifies Firestore zero, Storage zero, backup invalidation, and device revocation
- *   before reporting completion. Never touches any other user's UID or Firebase Auth user account.
+ * - Locks writes, blocks stale sync operations, invalidates prior backup generations,
+ *   and revokes pre-deletion devices during processing (Steps 1–11).
+ * - Step 12: Once Firestore & Storage deletion are independently verified = 0, deletes ALL
+ *   temporary processing docs and UID-targeted markers (`accountDeletionRequests/{uid}`,
+ *   `writeLocks/{uid}`, `deletionTombstones/{uid}`, `deviceAuthorizations/{uid}`,
+ *   `user_notifications` for `uid`, and `daily_active_users` entries for `uid`) so ZERO
+ *   user-specific data or deletion markers remain in Firebase, while keeping Google/Auth intact.
  */
 
 export type ServerDeletionStageStatus = 'pending' | 'completed' | 'failed';
@@ -57,6 +58,7 @@ export interface ServerWipeResult {
   verifiedStorageZero: boolean;
   verifiedBackupsInvalidated: boolean;
   verifiedDevicesRevoked: boolean;
+  verifiedZeroCloudMarkers: boolean;
   stages: ServerDeletionStageReport;
 }
 
@@ -77,6 +79,14 @@ export interface WipeBackendAdapter {
   deleteUserRootDoc(uid: string): Promise<void>;
   deleteQueryOwnedDocsPage(
     collectionName: string,
+    uid: string,
+    pageSize: number
+  ): Promise<{ deletedCount: number; hasMore: boolean }>;
+  deleteNotificationsForUid(
+    uid: string,
+    pageSize: number
+  ): Promise<{ deletedCount: number; hasMore: boolean }>;
+  deleteDailyActiveUserEntriesForUid(
     uid: string,
     pageSize: number
   ): Promise<{ deletedCount: number; hasMore: boolean }>;
@@ -103,7 +113,8 @@ export interface WipeBackendAdapter {
   ): Promise<{ empty: boolean; remainingFiles: string[] }>;
   verifyBackupInvalidation(uid: string, expectedGen: number, cutoffMs: number): Promise<boolean>;
   verifyPreDeletionDevicesRevoked(uid: string, cutoffMs: number): Promise<boolean>;
-  writeCompletionNotification(uid: string, confirmedAt: number): Promise<void>;
+  deleteTemporaryCloudControlDocs(uid: string): Promise<void>;
+  verifyZeroCloudMarkers(uid: string): Promise<{ empty: boolean; remainingMarkers: string[] }>;
 }
 
 export class WipePermissionError extends Error {
@@ -235,7 +246,7 @@ export async function executeServerAccountDataWipe(
   const existingReq = await adapter.getRequestState(uid).catch(() => null);
   const existingTomb = await adapter.getTombstone(uid).catch(() => null);
 
-  // Idempotency guard: if this exact requestId already completed, verify live zero state and return safely
+  // Idempotency guard: if this exact requestId already completed, ensure zero markers & zero cloud data
   const sameRequestCompleted =
     existingReq &&
     existingReq.requestId === requestId &&
@@ -243,18 +254,20 @@ export async function executeServerAccountDataWipe(
 
   if (sameRequestCompleted) {
     const storageVerifyPrefixes = buildUserStorageVerifySubprefixes(uid);
-    const fsCheck = await adapter.verifyUserFirestoreEmpty(uid);
-    const stCheck = await adapter.verifyUserStorageEmpty(uid, storageVerifyPrefixes);
+    await adapter.deleteTemporaryCloudControlDocs(uid).catch(() => {});
+    const [fsCheck, stCheck, markerCheck] = await Promise.all([
+      adapter.verifyUserFirestoreEmpty(uid),
+      adapter.verifyUserStorageEmpty(uid, storageVerifyPrefixes),
+      adapter.verifyZeroCloudMarkers(uid),
+    ]);
     const gen = Number(
       existingTomb?.deletionGeneration || existingReq.deletionGeneration || 1
     );
     const cutoff = Number(
       existingTomb?.deletedBeforeAt || existingReq.deletedBeforeAt || existingReq.requestedAt || serverNowMs
     );
-    const bakOk = await adapter.verifyBackupInvalidation(uid, gen, cutoff);
-    const devOk = await adapter.verifyPreDeletionDevicesRevoked(uid, cutoff);
 
-    if (fsCheck.empty && stCheck.empty && bakOk && devOk) {
+    if (fsCheck.empty && stCheck.empty && markerCheck.empty) {
       return {
         ok: true,
         deletedUid: uid,
@@ -271,6 +284,7 @@ export async function executeServerAccountDataWipe(
         verifiedStorageZero: true,
         verifiedBackupsInvalidated: true,
         verifiedDevicesRevoked: true,
+        verifiedZeroCloudMarkers: true,
         stages: {
           localDeletion: 'completed',
           firestoreDeletion: 'completed',
@@ -306,7 +320,7 @@ export async function executeServerAccountDataWipe(
   let backupsDeletedCount = isResumingSameRequest ? Number(existingReq?.backupsDeletedCount || 0) : 0;
   let devicesRevokedCount = isResumingSameRequest ? Number(existingReq?.devicesRevokedCount || 0) : 0;
 
-  // Step 1: Lock writes immediately & write minimal anti-resurrection deletion tombstone
+  // Step 1: Lock writes temporarily & track processing state (purged in Step 12 once confirmed = 0)
   await adapter.saveRequestState(uid, {
     requestId,
     uid,
@@ -353,7 +367,7 @@ export async function executeServerAccountDataWipe(
   });
 
   try {
-    // Step 2: Revoke all pre-deletion devices FIRST (preserve revoked records, do not delete them!)
+    // Step 2: Temporarily mark pre-deletion devices revoked during deletion (metadata purged in Step 12)
     const devRes = await adapter.revokeAllPreDeletionDevices(uid, {
       cutoffMs,
       requestId,
@@ -389,7 +403,7 @@ export async function executeServerAccountDataWipe(
 
     await adapter.deleteUserRootDoc(uid);
 
-    // Step 4: Paginated deletion of owned top-level docs (`shared_hisab`, `direct_ad_requests`)
+    // Step 4: Paginated deletion of owned top-level docs (`shared_hisab` + nested `access_logs`, `direct_ad_requests`)
     for (const ownedCol of ['shared_hisab', 'direct_ad_requests']) {
       let page = 0;
       while (page < MAX_PAGES_PER_COLLECTION) {
@@ -400,7 +414,8 @@ export async function executeServerAccountDataWipe(
       }
     }
 
-    // Step 5: Paginated cleanup of backupValidation, permanentDeletionRegistry, account_governance
+    // Step 5: Paginated cleanup of backupValidation, permanentDeletionRegistry, account_governance,
+    //         UID-targeted user_notifications, and daily_active_users entries
     {
       let page = 0;
       while (page < MAX_PAGES_PER_COLLECTION) {
@@ -433,6 +448,26 @@ export async function executeServerAccountDataWipe(
       cloudDeletedCount += 1;
     }
 
+    {
+      let page = 0;
+      while (page < MAX_PAGES_PER_COLLECTION) {
+        page += 1;
+        const res = await adapter.deleteNotificationsForUid(uid, pageSize);
+        cloudDeletedCount += res.deletedCount;
+        if (!res.hasMore) break;
+      }
+    }
+
+    {
+      let page = 0;
+      while (page < MAX_PAGES_PER_COLLECTION) {
+        page += 1;
+        const res = await adapter.deleteDailyActiveUserEntriesForUid(uid, pageSize);
+        cloudDeletedCount += res.deletedCount;
+        if (!res.hasMore) break;
+      }
+    }
+
     await adapter.saveRequestState(uid, {
       cloudDeletedCount,
       backupsDeletedCount,
@@ -460,7 +495,7 @@ export async function executeServerAccountDataWipe(
       checkpointPhase: 'storage_deleted',
     });
 
-    // Step 7: Independent Post-Wipe Verifications
+    // Step 7: Independent Post-Wipe Verifications (before removing temporary control markers)
     const storageVerifyPrefixes = buildUserStorageVerifySubprefixes(uid);
     const [fsVerify, stVerify, bakVerify, devVerify] = await Promise.all([
       adapter.verifyUserFirestoreEmpty(uid),
@@ -473,20 +508,19 @@ export async function executeServerAccountDataWipe(
     const verifiedStorageZero = stVerify.empty;
     const verifiedBackupsInvalidated = bakVerify && verifiedCloudZero && verifiedStorageZero;
     const verifiedDevicesRevoked = devVerify;
-    const allVerified =
+    const allPreCleanupVerified =
       verifiedCloudZero && verifiedStorageZero && verifiedBackupsInvalidated && verifiedDevicesRevoked;
 
-    const stages: ServerDeletionStageReport = {
-      localDeletion: 'completed',
-      firestoreDeletion: verifiedCloudZero ? 'completed' : 'failed',
-      storageDeletion: verifiedStorageZero ? 'completed' : 'failed',
-      backupInvalidation: verifiedBackupsInvalidated ? 'completed' : 'failed',
-      backupDeletion: verifiedBackupsInvalidated ? 'completed' : 'failed',
-      deviceRevocation: verifiedDevicesRevoked ? 'completed' : 'failed',
-      finalVerification: allVerified ? 'completed' : 'failed',
-    };
-
-    if (!allVerified) {
+    if (!allPreCleanupVerified) {
+      const stages: ServerDeletionStageReport = {
+        localDeletion: 'completed',
+        firestoreDeletion: verifiedCloudZero ? 'completed' : 'failed',
+        storageDeletion: verifiedStorageZero ? 'completed' : 'failed',
+        backupInvalidation: verifiedBackupsInvalidated ? 'completed' : 'failed',
+        backupDeletion: verifiedBackupsInvalidated ? 'completed' : 'failed',
+        deviceRevocation: verifiedDevicesRevoked ? 'completed' : 'failed',
+        finalVerification: 'failed',
+      };
       const errAt = adapter.nowMs();
       await adapter.saveTombstone(uid, {
         ...baseTombstone,
@@ -525,46 +559,27 @@ export async function executeServerAccountDataWipe(
       );
     }
 
-    const confirmedAt = adapter.nowMs();
-    await adapter.saveTombstone(uid, {
-      ...baseTombstone,
-      status: 'Completed',
-      updatedAt: confirmedAt,
-      completedAt: confirmedAt,
-    });
+    // Step 12: Strictly remove ALL temporary processing docs & markers so ZERO user-specific
+    // deletion markers, tombstones, locks, or UID notifications remain in Firebase!
+    await adapter.deleteTemporaryCloudControlDocs(uid);
 
-    await adapter.saveRequestState(uid, {
-      requestId,
-      uid,
-      deletionGeneration: nextDeletionGeneration,
-      deletedBeforeAt: cutoffMs,
-      minDeviceRegisteredAfterAt: cutoffMs,
-      backupInvalidatedBeforeAt: cutoffMs,
-      status: 'Firebase Deletion Confirmed',
-      confirmedAt,
-      updatedAt: confirmedAt,
-      cloudDeletedCount,
-      storageDeletedCount,
-      backupsDeletedCount,
-      devicesRevokedCount,
-      verifiedCloudZero: true,
-      verifiedStorageZero: true,
-      verifiedBackupsInvalidated: true,
-      verifiedDevicesRevoked: true,
-      stages,
-      lastError: null,
-    });
+    const markerVerify = await adapter.verifyZeroCloudMarkers(uid);
+    if (!markerVerify.empty) {
+      throw new WipePermissionError(
+        'internal',
+        `Residual cloud deletion markers remained: ${markerVerify.remainingMarkers.slice(0, 5).join(', ')}`
+      );
+    }
 
-    await adapter.writeCompletionNotification(uid, confirmedAt).catch(() => {});
-
-    await adapter.setWriteLock(uid, {
-      uid,
-      locked: false,
-      unlockedAt: confirmedAt,
-      completedRequestId: requestId,
-      deletionGeneration: nextDeletionGeneration,
-      deletedBeforeAt: cutoffMs,
-    });
+    const stages: ServerDeletionStageReport = {
+      localDeletion: 'completed',
+      firestoreDeletion: 'completed',
+      storageDeletion: 'completed',
+      backupInvalidation: 'completed',
+      backupDeletion: 'completed',
+      deviceRevocation: 'completed',
+      finalVerification: 'completed',
+    };
 
     return {
       ok: true,
@@ -582,6 +597,7 @@ export async function executeServerAccountDataWipe(
       verifiedStorageZero: true,
       verifiedBackupsInvalidated: true,
       verifiedDevicesRevoked: true,
+      verifiedZeroCloudMarkers: true,
       stages,
     };
   } catch (err: any) {

@@ -13,11 +13,9 @@ import {
   Moon,
   Monitor,
   ChevronRight,
+  ChevronDown,
   HardDrive,
   Trash2,
-  UserCircle2,
-  LogIn,
-  LogOut,
   Megaphone,
   Calendar,
   AlertTriangle,
@@ -79,9 +77,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   user,
   onOpenPrivacyModal,
   onOpenDirectAdModal,
-  onOpenProfileModal,
-  onOpenLoginModal,
-  onLogout,
   onOpenRecycleBin,
   onOpenSyncStatus,
   onNavigate,
@@ -135,6 +130,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [isDeletingAllData, setIsDeletingAllData] = useState(false);
   const [deleteAllError, setDeleteAllError] = useState('');
+  const [isDeleteSectionExpanded, setIsDeleteSectionExpanded] = useState(false);
 
   useEffect(() => {
     setDeletionRequest(getStoredAccountDeletionState(activeAccountUid));
@@ -200,7 +196,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const visibleLanguages = SUPPORTED_LANGUAGES;
+  const visibleLanguages = SUPPORTED_LANGUAGES.filter(
+    (opt) => opt.code !== 'bho' && opt.code !== 'mai'
+  );
 
   const handleSaveNewPin = () => {
     if (newPinInput.length < 4) {
@@ -584,123 +582,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* Offline Web App Install Button (auto-hidden inside Android app or already installed) */}
       <PWAInstallButton language={language} />
-
-      {/* 100% Pure Offline Storage & Business Profile Card */}
-      <div className="p-4 rounded-2xl neu-card space-y-3" data-testid="offline-storage-card">
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <span className="text-xs font-bold text-[#18243A] dark:text-[#EFF4FB] flex items-center gap-2">
-            <HardDrive className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF]" />
-            <span>
-              {pick5(language, {
-                en: 'Offline Device Storage',
-                hi: 'ऑफलाइन फोन स्टोरेज',
-                bho: 'ऑफलाइन फोन स्टोरेज',
-                mai: 'ऑफलाइन फोन स्टोरेज',
-                ne: 'अफलाइन फोन भण्डारण',
-              })}
-            </span>
-          </span>
-          <span className="text-[11px] font-bold text-[#027A48] dark:text-[#4ADE80]">
-            {pick5(language, {
-              en: '100% Offline Ready',
-              hi: '१००% ऑफलाइन तैयार',
-              bho: '१००% ऑफलाइन तैयार',
-              mai: '१००% ऑफलाइन तैयार',
-              ne: '१००% अफलाइन तयार',
-            })}
-          </span>
-        </div>
-
-        <p className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8] leading-snug">
-          {pick5(language, {
-            en: 'All calculators, Khata, Milk Ledger, Notes, Bills, and History work 100% offline with zero login or internet required. Every entry stays saved safely on your device.',
-            hi: 'सभी कैलकुलेटर, खाता, दूध हिसाब, नोट्स, बिल और इतिहास बिना किसी लॉगिन या इंटरनेट के १००% ऑफलाइन चलते हैं और इसी फोन में सुरक्षित सेव रहते हैं।',
-            bho: 'सभे कैलकुलेटर, खाता, दूध हिसाब, नोट्स आ बिल बिना लॉगिन आ इंटरनेट के १००% ऑफलाइन चलेला आ एही फोन में सुरक्षित रहेला।',
-            mai: 'सभ कैलकुलेटर, खाता, दूध हिसाब, नोट्स आ बिल बिना लॉगिन आ इंटरनेट के १००% ऑफलाइन चलैत अछि आ एहि फोन मे सुरक्षित रहैत अछि।',
-            ne: 'सबै क्याल्कुलेटर, खाता, दूध हिसाब, नोट्स, बिल र इतिहास बिना लगइन र इन्टरनेट १००% अफलाइन चल्छन् र यसै फोनमा सुरक्षित रहन्छन्।',
-          })}
-        </p>
-
-        <div className="space-y-2">
-          {onOpenProfileModal && (
-            <button
-              type="button"
-              onClick={() => {
-                playTapSound();
-                onOpenProfileModal();
-              }}
-              className="w-full min-h-[44px] px-3.5 py-2 rounded-xl neu-btn text-[#18243A] dark:text-[#EFF4FB] text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <UserCircle2 className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF]" />
-              <span>
-                {user && !user.isGuest && user.name
-                  ? user.name
-                  : pick5(language, {
-                      en: 'My Profile (For Bills & Receipts)',
-                      hi: 'मेरा प्रोफ़ाइल (बिल व रसीद के लिए)',
-                      bho: 'हमार प्रोफाइल (बिल आ रसीद खातिर)',
-                      mai: 'हमर प्रोफाइल (बिल आ रसीद लेल)',
-                      ne: 'मेरो प्रोफाइल (बिल र रसिदको लागि)',
-                    })}
-              </span>
-            </button>
-          )}
-
-          {(!user || user.isGuest) && onOpenLoginModal && (
-            <button
-              type="button"
-              data-testid="settings-login-button"
-              onClick={() => {
-                playTapSound();
-                onOpenLoginModal();
-              }}
-              className="w-full min-h-[44px] px-3.5 py-2 rounded-xl neu-btn-blue text-white text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <LogIn className="w-4 h-4" />
-              <span>
-                {pick5(language, {
-                  en: 'Sign In with Google',
-                  hi: 'गूगल से लॉगिन करें',
-                  bho: 'गूगल से लॉगिन करीं',
-                  mai: 'गूगल सँ लॉगिन करू',
-                  ne: 'गुगलबाट लगइन गर्नुहोस्',
-                })}
-              </span>
-            </button>
-          )}
-
-          {onLogout && (
-            <button
-              type="button"
-              data-testid="settings-logout-button"
-              onClick={() => {
-                playTapSound();
-                void onLogout();
-              }}
-              className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 dark:hover:bg-rose-900/50 border border-rose-200 dark:border-rose-800/70 text-rose-700 dark:text-rose-300 text-xs font-extrabold flex items-center justify-center gap-2 transition-colors cursor-pointer"
-            >
-              <LogOut className="w-4 h-4" />
-              <span>
-                {user && !user.isGuest
-                  ? pick5(language, {
-                      en: 'Log Out',
-                      hi: 'लॉगआउट करें',
-                      bho: 'लॉगआउट करीं',
-                      mai: 'लॉगआउट करू',
-                      ne: 'लगआउट गर्नुहोस्',
-                    })
-                  : pick5(language, {
-                      en: 'Log Out / Switch Account',
-                      hi: 'लॉगआउट / खाता बदलें',
-                      bho: 'लॉगआउट / खाता बदलीं',
-                      mai: 'लॉगआउट / खाता बदलू',
-                      ne: 'लगआउट / खाता बदल्नुहोस्',
-                    })}
-              </span>
-            </button>
-          )}
-        </div>
-      </div>
 
       {/* Appearance (Light / Dark / System Theme) */}
       <div className="p-4 rounded-2xl neu-card space-y-3">
@@ -1395,14 +1276,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* Delete All My Data (ONLY Account Data Deletion Option — Google Account stays intact) */}
       <div
-        className="p-4 rounded-2xl neu-card border border-rose-200/80 dark:border-rose-900/60 space-y-3"
+        className="rounded-2xl neu-card border border-rose-200/80 dark:border-rose-900/60 overflow-hidden transition-all duration-200"
         data-testid="settings-delete-all-data-card"
         data-no-translate="true"
       >
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-extrabold text-rose-700 dark:text-rose-400 flex items-center gap-2">
+        <button
+          type="button"
+          data-testid="settings-delete-all-data-toggle"
+          aria-expanded={isDeleteSectionExpanded}
+          onClick={() => {
+            playTapSound();
+            setIsDeleteSectionExpanded((prev) => !prev);
+          }}
+          className="w-full min-h-[52px] p-4 flex items-center justify-between gap-2 text-left cursor-pointer"
+        >
+          <span className="text-xs font-extrabold text-rose-700 dark:text-rose-400 flex items-center gap-2 min-w-0">
             <Trash2 className="w-4 h-4 shrink-0" />
-            <span>
+            <span className="truncate">
               {pick5(language, {
                 en: 'Delete All My Data',
                 hi: 'मेरा सारा डेटा हटाएँ',
@@ -1412,120 +1302,131 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               })}
             </span>
           </span>
-          {deletionRequest && deletionRequest.state !== 'Not Started' && (
-            <span
-              data-testid="settings-deletion-state-badge"
-              className={`text-[10px] font-extrabold px-2 py-0.5 rounded-lg ${
-                deletionRequest.state === 'Completed'
-                  ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
-                  : deletionRequest.state === 'Partial Failure'
-                  ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
-                  : 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
-              }`}
-            >
-              {deletionRequest.state}
-            </span>
-          )}
-        </div>
-
-        <p className="text-[11px] text-[#68758A] dark:text-[#94A3B8] leading-snug">
-          {pick5(language, {
-            en: 'Permanently delete all your saved records, invoices, khata, dairy, shop, bank, tractor, notes, history, and Recycle Bin data from this phone and cloud backup. Your Google Account will NOT be deleted.',
-            hi: 'इस ऐप से आपका सारा सेव किया डेटा, बिल, खाता, दूध, दुकान, बैंक, ट्रैक्टर, नोट्स, इतिहास और रीसायकल बिन हमेशा के लिए हट जाएगा। आपका Google Account नहीं हटेगा।',
-            bho: 'एह ऐप के राउर सभे रिकॉर्ड, बिल, खाता, दूध, दोकान, बैंक, ट्रैक्टर, नोट्स आ रीसायकल बिन हमेशा खातिर मिट जाई। राउर Google Account सुरक्षित रही।',
-            mai: 'एहि ऐप सँ अहाँक सभ रिकॉर्ड, बिल, खाता, दूध, दोकान, बैंक, ट्रैक्टर, नोट्स आ रीसायकल बिन हमेशा लेल मिटि जाएत। अहाँक Google Account सुरक्षित रहत।',
-            ne: 'यस एपबाट तपाईंको सबै रेकर्ड, बिल, खाता, दूध, पसल, बैंक, ट्याक्टर, नोट्स र रिसाइकल बिन स्थायी रूपमा मेटिनेछन्। तपाईंको Google Account मेटिने छैन।',
-          })}
-        </p>
-
-        {deletionNotification && (
-          <div
-            data-testid="settings-deletion-notification-banner"
-            className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 space-y-1"
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-xs font-extrabold text-emerald-800 dark:text-emerald-300">
-                <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span>{deletionNotification.title}</span>
-              </div>
-              <button
-                type="button"
-                aria-label="Dismiss deletion notification"
-                onClick={() => {
-                  clearDataDeletionNotification(activeAccountUid);
-                  setDeletionNotification(null);
-                }}
-                className="text-emerald-700 dark:text-emerald-300 cursor-pointer"
+          <span className="flex items-center gap-2 shrink-0">
+            {deletionRequest && deletionRequest.state !== 'Not Started' && (
+              <span
+                data-testid="settings-deletion-state-badge"
+                className={`text-[10px] font-extrabold px-2 py-0.5 rounded-lg ${
+                  deletionRequest.state === 'Completed'
+                    ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                    : deletionRequest.state === 'Partial Failure'
+                    ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                    : 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                }`}
               >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-200">
-              {deletionNotification.message}
-            </p>
-          </div>
-        )}
-
-        {deletionRequest?.stages && (
-          <DeletionVerificationPanel
-            request={deletionRequest}
-            uid={activeAccountUid}
-            language={language}
-          />
-        )}
-
-        {(deletionRequest?.state === 'Waiting for Internet' ||
-          deletionRequest?.state === 'Partial Failure') && (
-          <button
-            type="button"
-            disabled={isDeletingAllData}
-            onClick={async () => {
-              setIsDeletingAllData(true);
-              try {
-                const resumed = await resumePendingAccountDeletion(activeAccountUid);
-                if (resumed) {
-                  setDeletionRequest(resumed.request);
-                  if (resumed.notification) setDeletionNotification(resumed.notification);
-                  if (resumed.error) showToast(resumed.error);
-                }
-              } finally {
-                setIsDeletingAllData(false);
-              }
-            }}
-            className="w-full min-h-[40px] px-3 py-2 rounded-xl neu-btn text-amber-700 dark:text-amber-300 text-xs font-extrabold cursor-pointer"
-          >
-            {pick5(language, {
-              en: 'Retry Pending Cloud Deletion Now',
-              hi: 'क्लाउड डेटा हटाना दोबारा शुरू करें',
-              bho: 'क्लाउड डेटा हटावल फिर से शुरू करीं',
-              mai: 'क्लाउड डेटा हटाएब पुनः शुरू करू',
-              ne: 'क्लाउड डेटा मेटाउने प्रयास पुनः गर्नुहोस्',
-            })}
-          </button>
-        )}
-
-        <button
-          type="button"
-          data-testid="settings-delete-all-data-btn"
-          onClick={() => {
-            playTapSound();
-            setDeleteConfirmText('');
-            setDeleteAllError('');
-            setDeleteAllModalOpen(true);
-          }}
-          className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer transition-colors"
-        >
-          <Trash2 className="w-4 h-4" />
-          <span>
-            {pick5(language, {
-              en: 'Delete All My Data',
-              hi: 'मेरा सारा डेटा हटाएँ',
-              bho: 'हमार सभे डेटा हटाईं',
-              mai: 'हमर सभ डेटा हटाबू',
-              ne: 'मेरो सबै डेटा मेटाउनुहोस्',
-            })}
+                {deletionRequest.state}
+              </span>
+            )}
+            <ChevronDown
+              className={`w-4 h-4 text-rose-600 dark:text-rose-400 transition-transform duration-200 ${
+                isDeleteSectionExpanded ? 'rotate-180' : ''
+              }`}
+            />
           </span>
         </button>
+
+        {isDeleteSectionExpanded && (
+          <div className="px-4 pb-4 space-y-3">
+            <p className="text-[11px] text-[#68758A] dark:text-[#94A3B8] leading-snug">
+              {pick5(language, {
+                en: 'Permanently delete all your saved records, invoices, khata, dairy, shop, bank, tractor, notes, history, and Recycle Bin data from this phone and cloud backup. Your Google Account will NOT be deleted.',
+                hi: 'इस ऐप से आपका सारा सेव किया डेटा, बिल, खाता, दूध, दुकान, बैंक, ट्रैक्टर, नोट्स, इतिहास और रीसायकल बिन हमेशा के लिए हट जाएगा। आपका Google Account नहीं हटेगा।',
+                bho: 'एह ऐप के राउर सभे रिकॉर्ड, बिल, खाता, दूध, दोकान, बैंक, ट्रैक्टर, नोट्स आ रीसायकल बिन हमेशा खातिर मिट जाई। राउर Google Account सुरक्षित रही।',
+                mai: 'एहि ऐप सँ अहाँक सभ रिकॉर्ड, बिल, खाता, दूध, दोकान, बैंक, ट्रैक्टर, नोट्स आ रीसायकल बिन हमेशा लेल मिटि जाएत। अहाँक Google Account सुरक्षित रहत।',
+                ne: 'यस एपबाट तपाईंको सबै रेकर्ड, बिल, खाता, दूध, पसल, बैंक, ट्याक्टर, नोट्स र रिसाइकल बिन स्थायी रूपमा मेटिनेछन्। तपाईंको Google Account मेटिने छैन।',
+              })}
+            </p>
+
+            {deletionNotification && (
+              <div
+                data-testid="settings-deletion-notification-banner"
+                className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 space-y-1"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-extrabold text-emerald-800 dark:text-emerald-300">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>{deletionNotification.title}</span>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Dismiss deletion notification"
+                    onClick={() => {
+                      clearDataDeletionNotification(activeAccountUid);
+                      setDeletionNotification(null);
+                    }}
+                    className="text-emerald-700 dark:text-emerald-300 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-200">
+                  {deletionNotification.message}
+                </p>
+              </div>
+            )}
+
+            {deletionRequest?.stages && (
+              <DeletionVerificationPanel
+                request={deletionRequest}
+                uid={activeAccountUid}
+                language={language}
+              />
+            )}
+
+            {(deletionRequest?.state === 'Waiting for Internet' ||
+              deletionRequest?.state === 'Partial Failure') && (
+              <button
+                type="button"
+                disabled={isDeletingAllData}
+                onClick={async () => {
+                  setIsDeletingAllData(true);
+                  try {
+                    const resumed = await resumePendingAccountDeletion(activeAccountUid);
+                    if (resumed) {
+                      setDeletionRequest(resumed.request);
+                      if (resumed.notification) setDeletionNotification(resumed.notification);
+                      if (resumed.error) showToast(resumed.error);
+                    }
+                  } finally {
+                    setIsDeletingAllData(false);
+                  }
+                }}
+                className="w-full min-h-[40px] px-3 py-2 rounded-xl neu-btn text-amber-700 dark:text-amber-300 text-xs font-extrabold cursor-pointer"
+              >
+                {pick5(language, {
+                  en: 'Retry Pending Cloud Deletion Now',
+                  hi: 'क्लाउड डेटा हटाना दोबारा शुरू करें',
+                  bho: 'क्लाउड डेटा हटावल फिर से शुरू करीं',
+                  mai: 'क्लाउड डेटा हटाएब पुनः शुरू करू',
+                  ne: 'क्लाउड डेटा मेटाउने प्रयास पुनः गर्नुहोस्',
+                })}
+              </button>
+            )}
+
+            <button
+              type="button"
+              data-testid="settings-delete-all-data-btn"
+              onClick={() => {
+                playTapSound();
+                setDeleteConfirmText('');
+                setDeleteAllError('');
+                setDeleteAllModalOpen(true);
+              }}
+              className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+            >
+              <Trash2 className="w-4 h-4" />
+              <span>
+                {pick5(language, {
+                  en: 'Delete All My Data',
+                  hi: 'मेरा सारा डेटा हटाएँ',
+                  bho: 'हमार सभे डेटा हटाईं',
+                  mai: 'हमर सभ डेटा हटाबू',
+                  ne: 'मेरो सबै डेटा मेटाउनुहोस्',
+                })}
+              </span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Explicit DELETE Confirmation Dialog */}
@@ -1593,11 +1494,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </p>
               <p>
                 {pick5(language, {
-                  en: 'If you are offline right now, local phone data deletes immediately and cloud deletion resumes once internet returns. Uninstalling while offline or keeping another device offline delays deletion on that copy until online.',
-                  hi: 'यदि अभी इंटरनेट बंद है, तो फोन का डेटा तुरंत हटेगा और इंटरनेट आने पर क्लाउड से हटेगा। ऑफलाइन रहते ऐप हटाने पर जब तक इंटरनेट व लॉगिन न मिले, क्लाउड डेटा बाकी रह सकता है।',
-                  bho: 'अगर अभी इंटरनेट बंद बा त फोन से तुरंत मिट जाई आ इंटरनेट अइला पर क्लाउड से मिटी। ऑफलाइन में ऐप अनइंस्टॉल कइला पर क्लाउड डेटा तब तक बाकी रह सकेला।',
-                  mai: 'यदि एखन इंटरनेट बंद अछि तँ फोनक डेटा तुरंत हटत आ इंटरनेट अयला पर क्लाउड सँ हटत। ऑफलाइन ऐप अनइंस्टॉल कयला पर क्लाउड डेटा बाकी रहि सकैत अछि।',
-                  ne: 'यदि अहिले इन्टरनेट छैन भने फोनको डेटा तुरुन्तै मेटिन्छ र इन्टरनेट आएपछि क्लाउडबाट मेटिन्छ। अफलाइनमै एप हटाएमा क्लाउड डेटा बाँकी रहन सक्छ।',
+                  en: 'If you are offline right now, local phone data deletes immediately and cloud deletion resumes once internet returns. No deletion markers remain in the cloud after completion, so any other offline device must reconnect or be cleared locally before syncing again.',
+                  hi: 'यदि अभी इंटरनेट बंद है, तो फोन का डेटा तुरंत हटेगा और इंटरनेट आने पर क्लाउड से हटेगा। पूरा होने पर क्लाउड में कोई भी डिलीशन मार्कर नहीं बचेगा, इसलिए अन्य ऑफलाइन डिवाइस को दोबारा सिंक से पहले ऑनलाइन आना या लोकल डेटा हटाना होगा।',
+                  bho: 'अगर अभी इंटरनेट बंद बा त फोन से तुरंत मिट जाई आ इंटरनेट अइला पर क्लाउड से मिटी। पूरा भइला पर क्लाउड में कवनो डिलीशन मार्कर ना बची, एहसे दोसर ऑफलाइन डिवाइस के सिंक से पहिले ऑनलाइन आवे के होई।',
+                  mai: 'यदि एखन इंटरनेट बंद अछि तँ फोनक डेटा तुरंत हटत आ इंटरनेट अयला पर क्लाउड सँ हटत। पूर्ण भेल पर क्लाउड मे कोनो डिलीशन मार्कर नहि रहत, ताहि लेल अन्य ऑफलाइन डिवाइस केँ पुनः सिंक सँ पहिने ऑनलाइन आबय पड़त।',
+                  ne: 'यदि अहिले इन्टरनेट छैन भने फोनको डेटा तुरुन्तै मेटिन्छ र इन्टरनेट आएपछि क्लाउडबाट मेटिन्छ। पूरा भएपछि क्लाउडमा कुनै पनि डिलिसन मार्कर बाँकी रहँदैन, त्यसैले अर्को अफलाइन डिभाइस अनलाइन नआउन्जेल स्थानीय डेटा बाँकी रहन सक्छ।',
                 })}
               </p>
             </div>

@@ -344,7 +344,7 @@ test('5. §10 Firebase Storage routes files into users/{uid}/{profile|receipts|d
 // ---------------------------------------------------------------------------
 // Test 6: §12 Cloud Functions Validation & Single Super Admin Claim Safety
 // ---------------------------------------------------------------------------
-test('6. §12 Cloud Functions enforce verified Admin email, governance payload validation & strict record UID ownership', () => {
+test('6. §12 Cloud Functions enforce verified Admin email + role=admin claim, governance payload validation & strict record UID ownership', () => {
   // Unverified email rejected even if role='admin' claim is set
   assert.equal(
     isAuthorizedSuperAdminCaller({
@@ -361,13 +361,21 @@ test('6. §12 Cloud Functions enforce verified Admin email, governance payload v
     }),
     false
   );
-  // Verified gaulecalculator@gmail.com accepted without needing super_admin custom claim
+  // Verified gaulecalculator@gmail.com WITHOUT admin custom claim rejected
   assert.equal(
     isAuthorizedSuperAdminCaller({
       uid: 'sa_no_claim',
       token: { email: 'gaulecalculator@gmail.com', email_verified: true },
     }),
-    true
+    false
+  );
+  // Verified gaulecalculator@gmail.com WITH legacy role='super_admin' instead of 'admin' rejected
+  assert.equal(
+    isAuthorizedSuperAdminCaller({
+      uid: 'sa_legacy_claim',
+      token: { email: 'gaulecalculator@gmail.com', email_verified: true, role: 'super_admin' },
+    }),
+    false
   );
   // Verified gaulecalculator@gmail.com with role='admin' accepted
   assert.equal(

@@ -27,10 +27,10 @@
 12. **Access Log Spoofing & Spying**: Viewer B attempts to `list` or `get` access logs of Owner A's share, OR creates an access log forging `viewerUid: "uid_C"`, OR updates/deletes an existing access log (ALL DENIED).
 
 ## 3. Single Admin Identity & Privacy Isolation Invariants
-1. **Exact Single Admin Identity**: Only verified Google account `gaulecalculator@gmail.com` (`request.auth.token.email == 'gaulecalculator@gmail.com' && request.auth.token.email_verified == true`) is authorized (`isAdmin()`). There is no separate `super_admin` tier.
-2. **No Secondary Admin/Manager Roles & No Client Elevation**: Zero secondary Admin/Manager roles exist. Client code and public Cloud Functions cannot grant admin role claims, and `/users/{uid}` updates cannot alter `role`.
+1. **Exact Single Admin Identity**: Only verified Google account `gaulecalculator@gmail.com` WITH Firebase Custom Claim `role == 'admin'` (`request.auth.token.email == 'gaulecalculator@gmail.com' && request.auth.token.email_verified == true && request.auth.token.role == 'admin'`) is authorized (`isAdmin()`).
+2. **No Secondary Admin/Manager Roles & No Client Elevation**: Zero secondary Admin/Manager roles exist. Client code and public Cloud Functions cannot grant `admin` claims, and `/users/{uid}` updates cannot alter `role`.
 3. **Strict Privacy Isolation**: `isAdmin()` has zero read, list, write, or delete access to any `/users/{userId}` document or `/users/{userId}/{module}/{recordId}` private user data (Khata, Dairy, Byaj, transactions, invoices, notes, photos, backups).
-4. **Claim/Email Mismatch Denial**: Unverified email or any non-matching email fails closed into normal User mode.
+4. **Claim/Email Mismatch Denial**: Unverified email, missing `role == 'admin'` claim, or any non-matching email fails closed into normal User mode.
 
 ## 4. Complete User Accounts Management Invariants
 1. **Non-Private Governance Separation**: Account status, Blue Tick, verification status, non-private identity metadata (name, email, phone if provided, photo URL, app version, registration/login/active dates) live under `/account_governance/{userId}`, completely separate from `/users/{userId}/{module}`.

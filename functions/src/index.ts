@@ -1291,6 +1291,18 @@ function createFirebaseWipeAdapter(db: FirebaseFirestore.Firestore): WipeBackend
       await deleteDocBatch(snap.docs.map((d) => d.ref));
       return { deletedCount: snap.docs.length, hasMore: snap.docs.length >= pageSize };
     },
+    async deleteNotificationsForUid(uid, pageSize) {
+      const snap = await db.collection('user_notifications').where('targetUid', '==', uid).limit(pageSize).get();
+      if (snap.empty) return { deletedCount: 0, hasMore: false };
+      await deleteDocBatch(snap.docs.map((d) => d.ref));
+      return { deletedCount: snap.docs.length, hasMore: snap.docs.length >= pageSize };
+    },
+    async deleteDailyActiveUserEntriesForUid(uid, pageSize) {
+      const snap = await db.collectionGroup('users').where('uid', '==', uid).limit(pageSize).get();
+      if (snap.empty) return { deletedCount: 0, hasMore: false };
+      await deleteDocBatch(snap.docs.map((d) => d.ref));
+      return { deletedCount: snap.docs.length, hasMore: snap.docs.length >= pageSize };
+    },
     async deleteUidSubcollectionTreePage(rootCollection, uid, subcollection, pageSize) {
       if (!subcollection) return { deletedCount: 0, hasMore: false };
       const snap = await db.collection(rootCollection).doc(uid).collection(subcollection).limit(pageSize).get();
@@ -1391,6 +1403,14 @@ function createFirebaseWipeAdapter(db: FirebaseFirestore.Firestore): WipeBackend
       if (adSnap && !adSnap.empty) remainingPaths.push(`direct_ad_requests/${adSnap.docs[0].id}`);
       const bakVal = await db.collection('backupValidation').doc(uid).collection('records').limit(1).get().catch(() => null);
       if (bakVal && !bakVal.empty) remainingPaths.push(`backupValidation/${uid}/records/${bakVal.docs[0].id}`);
+      const permReg = await db.collection('permanentDeletionRegistry').doc(uid).collection('records').limit(1).get().catch(() => null);
+      if (permReg && !permReg.empty) remainingPaths.push(`permanentDeletionRegistry/${uid}/records/${permReg.docs[0].id}`);
+      const govSnap = await db.collection('account_governance').doc(uid).get().catch(() => null);
+      if (govSnap?.exists) remainingPaths.push(`account_governance/${uid}`);
+      const notifSnap = await db.collection('user_notifications').where('targetUid', '==', uid).limit(1).get().catch(() => null);
+      if (notifSnap && !notifSnap.empty) remainingPaths.push(`user_notifications/${notifSnap.docs[0].id}`);
+      const dauSnap = await db.collectionGroup('users').where('uid', '==', uid).limit(1).get().catch(() => null);
+      if (dauSnap && !dauSnap.empty) remainingPaths.push(dauSnap.docs[0].ref.path);
 
       return { empty: remainingPaths.length === 0, remainingPaths };
     },
@@ -1427,18 +1447,52 @@ function createFirebaseWipeAdapter(db: FirebaseFirestore.Firestore): WipeBackend
       const rootAuth = await db.collection('deviceAuthorizations').doc(uid).get().catch(() => null);
       return Number(rootAuth?.data()?.allDevicesRevokedBeforeAt || 0) >= cutoffMs;
     },
-    async writeCompletionNotification(uid, confirmedAt) {
-      const notifId = `del_ok_${confirmedAt}`;
-      await db.collection('user_notifications').doc(notifId).set({
-        id: notifId,
-        title: 'GAULE Calculator – Data Deletion Successful',
-        message: 'All data stored in your GAULE Calculator account has been permanently deleted from Firebase.',
-        type: 'account_data_deletion',
-        targetType: 'single',
-        targetUid: uid,
-        deliveryStatus: 'delivered',
-        createdAt: confirmedAt,
-      });
+    async deleteTemporaryCloudControlDocs(uid) {
+      // Remove all temporary processing markers and registries so ZERO UID records/markers remain in Firebase
+      for (const colName of [
+        'deviceAuthorizations',
+        'deletionTombstones',
+        'writeLocks',
+        'accountDeletionRequests',
+        'backupValidation',
+        'permanentDeletionRegistry',
+      ]) {
+        await recursiveDeleteDoc(db, db.collection(colName).doc(uid)).catch(() => {});
+      }
+    },
+    async verifyZeroCloudMarkers(uid) {
+      const remainingMarkers: string[] = [];
+      for (const colName of [
+        'accountDeletionRequests',
+        'writeLocks',
+        'deletionTombstones',
+        'deviceAuthorizations',
+        'backupValidation',
+        'permanentDeletionRegistry',
+        'account_governance',
+      ]) {
+        const ref = db.collection(colName).doc(uid);
+        const snap = await ref.get().catch(() => null);
+        if (snap?.exists) {
+          remainingMarkers.push(`${colName}/${uid}`);
+        }
+        const subCols = await ref.listCollections().catch(() => []);
+        for (const sub of subCols) {
+          const s = await sub.limit(1).get().catch(() => null);
+          if (s && !s.empty) {
+            remainingMarkers.push(`${colName}/${uid}/${sub.id}/${s.docs[0].id}`);
+          }
+        }
+      }
+      const notifSnap = await db.collection('user_notifications').where('targetUid', '==', uid).limit(1).get().catch(() => null);
+      if (notifSnap && !notifSnap.empty) {
+        remainingMarkers.push(`user_notifications/${notifSnap.docs[0].id}`);
+      }
+      const dauSnap = await db.collectionGroup('users').where('uid', '==', uid).limit(1).get().catch(() => null);
+      if (dauSnap && !dauSnap.empty) {
+        remainingMarkers.push(dauSnap.docs[0].ref.path);
+      }
+      return { empty: remainingMarkers.length === 0, remainingMarkers };
     },
   };
 }

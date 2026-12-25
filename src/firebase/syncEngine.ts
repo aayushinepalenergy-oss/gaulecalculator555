@@ -495,9 +495,36 @@ class SyncEngine {
     }
     this.activeSyncUid = nextUid;
     if (this.activeSyncUid) {
-      offlineRoomDb.recoverStuckSyncingRecords(this.activeSyncUid);
-      offlineRoomDb.repairQueuedRecordsForUid(this.activeSyncUid);
-      this.reconcileFromNativeRoom(this.activeSyncUid);
+      const uidForHydration = this.activeSyncUid;
+      offlineRoomDb.recoverStuckSyncingRecords(uidForHydration);
+      offlineRoomDb.repairQueuedRecordsForUid(uidForHydration);
+      this.reconcileFromNativeRoom(uidForHydration);
+      void offlineRoomDb.hydrateUidFromIndexedDb(uidForHydration).then((hydratedCount) => {
+        if (hydratedCount > 0 && this.activeSyncUid === uidForHydration) {
+          this.notifyListeners();
+          const hydratedCats = new Set<DataUpdateCategory>();
+          for (const rec of offlineRoomDb.getRecordsForUid(uidForHydration)) {
+            const mod = String(rec.module || '');
+            if (
+              mod === 'notes' ||
+              mod === 'history' ||
+              mod === 'customers' ||
+              mod === 'milkDiary' ||
+              mod === 'byaj' ||
+              mod === 'khetJotai' ||
+              mod === 'carBooking' ||
+              mod === 'universalBills' ||
+              mod === 'recycleBin' ||
+              mod === 'hamroPasal' ||
+              mod === 'bankInvestment' ||
+              mod === 'milkManagement'
+            ) {
+              hydratedCats.add(mod as DataUpdateCategory);
+            }
+          }
+          hydratedCats.forEach((cat) => this.notifyDataUpdate(cat));
+        }
+      });
     }
     this.notifyListeners();
   }

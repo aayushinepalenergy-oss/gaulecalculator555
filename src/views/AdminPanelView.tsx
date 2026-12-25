@@ -625,7 +625,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
         <div className="pt-2.5 border-t border-white/15 flex items-center justify-between gap-2 flex-wrap">
           <span className="text-[10px] text-white/85 font-mono truncate">
-            Role: admin • Verified Google Account
+            Role: admin • Verified Google Custom Claim
           </span>
 
           <div className="flex items-center gap-2 shrink-0 flex-wrap">
@@ -974,7 +974,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               </p>
               <p>
                 <strong>Role:</strong>{' '}
-                <span className="font-mono">admin</span> (Single verified Google account only)
+                <span className="font-mono">admin</span> (Single verified Google account + Firebase custom claim)
               </p>
               <p>
                 <strong>Private User Data Isolation:</strong> Enforced — zero access to user Khata, Dairy, Byaj, transactions, photos, notes, or personal backups.

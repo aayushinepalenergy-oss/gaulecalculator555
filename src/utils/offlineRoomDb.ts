@@ -1916,4 +1916,111 @@ export const offlineRoomDb = {
       }
     } catch {}
   },
+
+  /**
+   * Hydrates records, tombstones, and sync queue entries from IndexedDB into the
+   * in-memory mirror for `ownerUid`. Ensures accounts with >350 synced records
+   * (beyond the localStorage quick-cache cap) retain complete local availability
+   * across app reloads without waiting for a cloud round-trip.
+   */
+  async hydrateUidFromIndexedDb(ownerUid: string): Promise<number> {
+    if (!ownerUid || ownerUid.startsWith('guest_')) return 0;
+    const db = await openIdb();
+    if (!db) return 0;
+
+    const readStoreForUid = <T = any>(storeName: string, indexName: string): Promise<T[]> =>
+      new Promise((resolve) => {
+        if (!db.objectStoreNames.contains(storeName)) {
+          resolve([]);
+          return;
+        }
+        try {
+          const tx = db.transaction(storeName, 'readonly');
+          const req = tx.objectStore(storeName).index(indexName).getAll(IDBKeyRange.only(ownerUid));
+          req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+          req.onerror = () => resolve([]);
+        } catch {
+          resolve([]);
+        }
+      });
+
+    const [idbTombstones, idbRecords, idbQueue] = await Promise.all([
+      readStoreForUid<PermanentDeletionTombstone>(STORE_TOMBSTONES, 'ownerUid'),
+      readStoreForUid<OfflineRoomRecord>(STORE_NAME, 'ownerUid'),
+      readStoreForUid<SyncOperation>(STORE_SYNC_QUEUE, 'ownerUid'),
+    ]);
+
+    if (idbTombstones.length > 0) {
+      const tMap = readTombstonesForUid(ownerUid);
+      let tAdded = false;
+      for (const rawT of idbTombstones) {
+        if (!rawT || rawT.ownerUid !== ownerUid || !rawT.recordId) continue;
+        const tKey =
+          rawT.tombstoneKey ||
+          makeTombstoneKey(ownerUid, rawT.moduleName || 'savedRecords', rawT.recordId);
+        if (!tMap.has(tKey)) {
+          tMap.set(tKey, { ...rawT, tombstoneKey: tKey, permanent: true });
+          tAdded = true;
+        }
+      }
+      if (tAdded) {
+        tombstoneMemoryMirror.set(ownerUid, tMap);
+      }
+    }
+
+    if (idbQueue.length > 0) {
+      const curQ = readSyncQueueForUid(ownerUid);
+      const seenOps = new Set(curQ.map((op) => op.operationId));
+      const mergedQ = [...curQ];
+      let qChanged = false;
+      for (const rawOp of idbQueue) {
+        if (!rawOp || rawOp.ownerUid !== ownerUid || !rawOp.operationId) continue;
+        if (!seenOps.has(rawOp.operationId)) {
+          seenOps.add(rawOp.operationId);
+          mergedQ.push(rawOp);
+          qChanged = true;
+        }
+      }
+      if (qChanged) {
+        mergedQ.sort((a, b) => a.createdAt - b.createdAt);
+        queueMemoryMirror.set(ownerUid, mergedQ);
+      }
+    }
+
+    let hydratedCount = 0;
+    if (idbRecords.length > 0) {
+      const map = readUidMapFromStorage(ownerUid);
+      const deletedBeforeAt = this.getDeletedBeforeAt(ownerUid);
+      for (const rawRec of idbRecords) {
+        if (!rawRec || rawRec.ownerUid !== ownerUid || !rawRec.localKey) continue;
+        const rec = normalizeStoredRecord(rawRec);
+        if (deletedBeforeAt > 0 && rec.updatedAt <= deletedBeforeAt && rec.syncState === 'SYNCED') {
+          continue;
+        }
+        if (this.hasTombstone(ownerUid, String(rec.module), rec.recordId) && !rec.deleted) {
+          continue;
+        }
+        const existing = map.get(rec.localKey);
+        if (!existing) {
+          map.set(rec.localKey, rec);
+          hydratedCount += 1;
+        } else {
+          const recIsUnsynced = isUnsyncedState(rec.syncState);
+          const existingIsUnsynced = isUnsyncedState(existing.syncState);
+          if (
+            (recIsUnsynced && !existingIsUnsynced) ||
+            (rec.updatedAt > existing.updatedAt && rec.version >= existing.version)
+          ) {
+            map.set(rec.localKey, rec);
+            hydratedCount += 1;
+          }
+        }
+      }
+      if (hydratedCount > 0) {
+        memoryMirror.set(ownerUid, map);
+      }
+    }
+
+    return hydratedCount;
+  },
 };

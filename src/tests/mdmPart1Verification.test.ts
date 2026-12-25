@@ -14,7 +14,7 @@
  *   G: Delete All My Data offline (immediate local wipe, minimal Waiting for Internet state, auto-resume on reconnect)
  *   H: Account switching (User A -> User B strict UID & queue isolation)
  *   I: Security rules & cross-user rejection (client & Cloud Function ownership validation)
- *   J: Single Admin role enforcement ('admin', gaulecalculator@gmail.com only, no super_admin)
+ *   J: Single Admin role enforcement (role='admin' + verified gaulecalculator@gmail.com)
  *   K: Version history snapshots + purge on permanent delete
  *   L: Backup restore validation blocks permanently deleted tombstones
  *   M: Device registration & authorization metadata
@@ -448,12 +448,19 @@ test('Scenario H, I, J, P, Q: Account switching UID isolation, single Admin iden
   loginAs(UID_A, 'alpha@example.com');
   assert.equal(getStoredNotes()[0].title, 'Alpha Private Note');
 
-  // Single Admin identity ('admin' / verified gaulecalculator@gmail.com, NO super_admin)
+  // Single Admin identity (role='admin' + verified gaulecalculator@gmail.com)
   const validAdmin = inspectSuperAdminAuthCaller({
     uid: 'admin_uid_1',
     token: { email: 'gaulecalculator@gmail.com', email_verified: true, role: 'admin' },
   });
   assert.equal(validAdmin.authorized, true);
+
+  const missingClaim = inspectSuperAdminAuthCaller({
+    uid: 'admin_uid_1',
+    token: { email: 'gaulecalculator@gmail.com', email_verified: true },
+  });
+  assert.equal(missingClaim.authorized, false);
+  assert.equal(missingClaim.status, 'missing_claim');
 
   const rejectedEmail = inspectSuperAdminAuthCaller({
     uid: 'fake_admin',
@@ -490,7 +497,7 @@ test('Scenario H, I, J, P, Q: Account switching UID isolation, single Admin iden
     assert.ok(ALLOWED_CLOUD_MODULES.has(mod), `Cloud Functions must allow module ${mod}`);
   }
 
-  // Verify no super_admin role string remains in firestore.rules
+  // Verify admin custom claim check is enforced in firestore.rules
   const rulesText = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
-  assert.equal(rulesText.includes("'super_admin'"), false);
+  assert.equal(rulesText.includes("request.auth.token.role == 'admin'"), true);
 });

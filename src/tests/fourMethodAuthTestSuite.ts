@@ -255,7 +255,7 @@ async function run() {
   const { adminRoleManager, evaluateSuperAdminClaimsSnapshot, SUPER_ADMIN_EMAIL } = await import(
     '../utils/adminRoleManager'
   );
-  assert('6.1 Only verified Google gaulecalculator@gmail.com passes Admin check',
+  assert('6.1 Only verified Google gaulecalculator@gmail.com WITH role=admin passes Admin check',
     evaluateSuperAdminClaimsSnapshot({
       uid: 'sa-uid-1',
       email: SUPER_ADMIN_EMAIL,
@@ -268,7 +268,7 @@ async function run() {
       email: SUPER_ADMIN_EMAIL,
       emailVerified: true,
       signInProvider: 'google.com',
-    }).authorized === true &&
+    }).authorized === false &&
     evaluateSuperAdminClaimsSnapshot({
       uid: 'other-uid-1',
       email: 'random@gmail.com',

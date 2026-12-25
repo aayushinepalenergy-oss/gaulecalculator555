@@ -5,7 +5,7 @@
  * GAULE CALCULATOR — Complete User Accounts Management Backend API
  *
  * Security & Privacy Guarantees:
- * 1. Every admin route enforces Super Admin cryptographic verification (`gaulecalculator@gmail.com` + `role === 'super_admin'`).
+ * 1. Every admin route enforces Admin cryptographic verification (`gaulecalculator@gmail.com` + `role === 'admin'`).
  * 2. Super Admin endpoints NEVER access, read, list, modify, or download `/users/{uid}` private financial ledgers.
  * 3. Account access restrictions (suspend/block/activate/unblock) are enforced server-side via Firebase Auth
  *    (`updateUser` disabled flag + `revokeRefreshTokens`) and `/account_governance/{uid}`, NEVER deleting user data.

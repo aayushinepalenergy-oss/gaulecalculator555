@@ -996,6 +996,9 @@ class AuthManager {
     }
     this.clearUiCachesForAccountSwitch();
     syncEngine.setActiveUserUid(nextUid);
+    if (nextUid && !nextUid.startsWith('guest_')) {
+      void offlineRoomDb.hydrateUidFromIndexedDb(nextUid);
+    }
     this.notifyListeners();
   }
 

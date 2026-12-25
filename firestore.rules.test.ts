@@ -247,11 +247,11 @@ test('Static Security Rules Audit: firestore.rules & firebase-blueprint.json inv
   assert.ok(
     rulesContent.includes("request.auth.token.email == 'gaulecalculator@gmail.com'") &&
       rulesContent.includes('request.auth.token.email_verified == true') &&
-      !rulesContent.includes("'super_admin'"),
-    'isAdmin must strictly require verified gaulecalculator@gmail.com without super_admin'
+      rulesContent.includes("request.auth.token.role == 'admin'"),
+    'isAdmin must strictly require verified gaulecalculator@gmail.com AND role=admin custom claim'
   );
 
-  // 9. Storage rules cover all required UID namespaces
+  // 9. Storage rules cover all required UID namespaces & strict Admin claim
   const storageRulesContent = fs.readFileSync(path.resolve(process.cwd(), 'storage.rules'), 'utf8');
   for (const prefix of ['profile', 'receipts', 'documents', 'attachments', 'backups']) {
     assert.ok(
@@ -259,6 +259,12 @@ test('Static Security Rules Audit: firestore.rules & firebase-blueprint.json inv
       `storage.rules must isolate /users/{userId}/${prefix}`
     );
   }
+  assert.ok(
+    storageRulesContent.includes("request.auth.token.email == 'gaulecalculator@gmail.com'") &&
+      storageRulesContent.includes('request.auth.token.email_verified == true') &&
+      storageRulesContent.includes("request.auth.token.role == 'admin'"),
+    'storage.rules isAdmin must strictly require verified gaulecalculator@gmail.com AND role=admin custom claim'
+  );
 
   // 10. Default deny fallback present
   assert.match(rulesContent, /match \/\{document=\*\*\}\s*\{\s*allow read, write:\s*if false;\s*\}/);
@@ -573,6 +579,32 @@ test('User-Wise Deletion Tombstones & Temporary Storage UID Isolation Rules', ()
     );
   }
 });
+
+test('Account Lock/Suspension Write Blocking & Permanent Deletion Registry Enforcement in firestore.rules', () => {
+  assert.ok(rulesContent.includes('function isAccountNotWriteLocked(userId)'));
+  assert.ok(rulesContent.includes('function isAccountNotSuspendedOrBlocked(userId)'));
+  assert.ok(rulesContent.includes('function isAccountWritePermitted(userId)'));
+  assert.ok(rulesContent.includes('function isNotInPermanentDeletionRegistry(userId, registryKey, recordId)'));
+  assert.ok(rulesContent.includes('function isNotPreWipeStaleWrite(userId, updatedAtVal)'));
+
+  // Verify writeLocks and account_governance status checks
+  assert.ok(rulesContent.includes('/writeLocks/$(userId)') && rulesContent.includes('.data.locked != true'));
+  assert.ok(
+    rulesContent.includes("/account_governance/$(userId)") &&
+      rulesContent.includes("['suspended', 'blocked', 'locked']")
+  );
+
+  // Verify permanentDeletionRegistry & deletionTombstones guards are wired into user records and versionHistory
+  const moduleMatchBlock = rulesContent.match(/match \/\{module\}\/\{recordId\} \{[\s\S]*?\n      \}/)?.[0] || '';
+  assert.ok(moduleMatchBlock.includes('isAccountWritePermitted(userId)'), 'Module records must block locked/suspended accounts on create/update/delete');
+  assert.ok(moduleMatchBlock.includes('isNotInPermanentDeletionRegistry(userId, module + \'__\' + recordId, recordId)'), 'Module records must block creation/modification of permanently deleted records');
+  assert.ok(moduleMatchBlock.includes('isNotPreWipeStaleWrite(userId, incoming().updatedAt)'), 'Module records must block pre-wipe stale writes');
+
+  const vhMatchBlock = rulesContent.match(/match \/versionHistory\/\{versionId\} \{[\s\S]*?\n      \}/)?.[0] || '';
+  assert.ok(vhMatchBlock.includes('isAccountWritePermitted(userId)'), 'Version history must block locked/suspended accounts');
+  assert.ok(vhMatchBlock.includes('isNotInPermanentDeletionRegistry('), 'Version history must verify permanent deletion registry');
+});
+
 
 
 

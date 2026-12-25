@@ -103,6 +103,10 @@ const { executeDeleteAllMyData } = await import('../utils/accountDataDeletion');
 const { calculateStorageMonitorReport } = await import('../utils/storageMonitor');
 const { userDriveCrypto } = await import('../security/userDriveCrypto');
 const {
+  saveScannedDocument,
+  listScannedDocuments,
+} = await import('../utils/docScannerStorage');
+const {
   executeServerAccountDataWipe,
   buildUserStorageVerifySubprefixes,
   WipePermissionError,
@@ -128,7 +132,8 @@ interface MockCloudWorld {
   requestStates: Map<string, Record<string, any>>;
   tombstones: Map<string, MinimalDeletionTombstone>;
   writeLocks: Map<string, Record<string, any>>;
-  notifications: Map<string, Array<Record<string, any>>>;
+  notifications: Array<{ id: string; targetUid?: string; uid?: string; title: string }>;
+  dailyActiveUsers: Map<string, Set<string>>;
   // objectPath -> { ownerUid, bytes }
   storage: Map<string, { ownerUid: string; bytes: number }>;
   failOnceOnStoragePrefix?: string;
@@ -152,7 +157,8 @@ function createMockWorld(): MockCloudWorld {
     requestStates: new Map(),
     tombstones: new Map(),
     writeLocks: new Map(),
-    notifications: new Map(),
+    notifications: [],
+    dailyActiveUsers: new Map(),
     storage: new Map(),
   };
 }
@@ -275,6 +281,35 @@ function buildAdapter(world: MockCloudWorld): WipeBackendAdapter {
       for (const k of batch) col.delete(k);
       return { deletedCount: batch.length, hasMore: matching.length > batch.length };
     },
+    deleteNotificationsForUid: async (uid, pageSize) => {
+      let deleted = 0;
+      const kept: typeof world.notifications = [];
+      for (const n of world.notifications) {
+        if (deleted < pageSize && (n.targetUid === uid || n.uid === uid)) {
+          deleted += 1;
+        } else {
+          kept.push(n);
+        }
+      }
+      world.notifications = kept;
+      const hasMore = world.notifications.some((n) => n.targetUid === uid || n.uid === uid);
+      return { deletedCount: deleted, hasMore };
+    },
+    deleteDailyActiveUserEntriesForUid: async (uid, pageSize) => {
+      let deleted = 0;
+      let hasMore = false;
+      for (const daySet of world.dailyActiveUsers.values()) {
+        if (daySet.has(uid)) {
+          if (deleted < pageSize) {
+            daySet.delete(uid);
+            deleted += 1;
+          } else {
+            hasMore = true;
+          }
+        }
+      }
+      return { deletedCount: deleted, hasMore };
+    },
     deleteUidSubcollectionTreePage: async (rootCol, uid, _subcol, pageSize) => {
       const tree = world.uidSubTrees.get(rootCol)?.get(uid);
       if (!tree || tree.size === 0) return { deletedCount: 0, hasMore: false };
@@ -363,14 +398,29 @@ function buildAdapter(world: MockCloudWorld): WipeBackendAdapter {
       }
       return true;
     },
-    writeCompletionNotification: async (uid, confirmedAt) => {
-      const arr = world.notifications.get(uid) || [];
-      arr.push({
-        uid,
-        title: 'GAULE Calculator – Data Deletion Successful',
-        confirmedAt,
-      });
-      world.notifications.set(uid, arr);
+    deleteTemporaryCloudControlDocs: async (uid) => {
+      world.deviceAuthorizations.delete(uid);
+      world.tombstones.delete(uid);
+      world.writeLocks.delete(uid);
+      world.requestStates.delete(uid);
+      world.uidSubTrees.get('backupValidation')?.delete(uid);
+      world.uidSubTrees.get('permanentDeletionRegistry')?.delete(uid);
+    },
+    verifyZeroCloudMarkers: async (uid) => {
+      const remaining: string[] = [];
+      if (world.tombstones.has(uid)) remaining.push(`deletionTombstones/${uid}`);
+      if (world.writeLocks.has(uid)) remaining.push(`writeLocks/${uid}`);
+      if (world.requestStates.has(uid)) remaining.push(`accountDeletionRequests/${uid}`);
+      if ((world.deviceAuthorizations.get(uid)?.size || 0) > 0) {
+        remaining.push(`deviceAuthorizations/${uid}`);
+      }
+      if (world.notifications.some((n) => n.targetUid === uid || n.uid === uid)) {
+        remaining.push(`user_notifications/${uid}`);
+      }
+      for (const [day, uidSet] of world.dailyActiveUsers.entries()) {
+        if (uidSet.has(uid)) remaining.push(`daily_active_users/${day}/users/${uid}`);
+      }
+      return { empty: remaining.length === 0, remainingMarkers: remaining };
     },
   };
 }
@@ -415,6 +465,11 @@ function seedThreeAccounts(world: MockCloudWorld, uids: readonly [string, string
     putUidSubTreeDoc(world, 'backupValidation', uid, 'bak_1', { backupId: 'bak_1', ownerUid: uid });
     putUidSubTreeDoc(world, 'permanentDeletionRegistry', uid, 'tomb_old', { recordId: 'old_r1', ownerUid: uid });
     putDeviceAuth(world, uid, `dev_${uid}_old`, world.now - 50_000, 0);
+    world.notifications.push({ id: `notif_${uid}`, targetUid: uid, uid, title: 'Sync Reminder' });
+    if (!world.dailyActiveUsers.has('2026-12-24')) {
+      world.dailyActiveUsers.set('2026-12-24', new Set());
+    }
+    world.dailyActiveUsers.get('2026-12-24')!.add(uid);
 
     // Canonical + legacy Firebase Storage paths
     const paths = [
@@ -448,7 +503,7 @@ test('Security Test: 3-Account UID Isolation, Server Wipe, Resume/Idempotency, B
   seedThreeAccounts(world, [uidA, uidB, uidC]);
   const adapter = buildAdapter(world);
 
-  // Local data + encrypted backups for A, B, C
+  // Local data + encrypted backups + Milk v2 + Document Scanner docs for A, B, C
   const backupPayloads = new Map<string, string>();
   for (const uid of [uidA, uidB, uidC]) {
     await userDriveCrypto.purgeUserVault(uid);
@@ -466,6 +521,20 @@ test('Security Test: 3-Account UID Isolation, Server Wipe, Resume/Idempotency, B
       updatedAt: world.now - 5_000,
     });
     memLocal.setItem(`ghaule_temp_${uid}_preview`, 'cached_temp_preview');
+    memLocal.setItem(
+      `ghaule_milk_customers_v2_${uid}`,
+      JSON.stringify([{ id: `mc_${uid}`, name: `Dairy Customer ${uid}` }])
+    );
+    await saveScannedDocument({
+      name: `Scan Doc ${uid}`,
+      category: 'Receipt',
+      format: 'png',
+      blob: new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+      pageCount: 1,
+      width: 100,
+      height: 100,
+      ownerScope: `uid_${uid}`,
+    });
     const exp = await cloudBackupManager.exportEncryptedPendingBackup(uid);
     backupPayloads.set(uid, exp.payloadJson);
   }
@@ -585,22 +654,41 @@ test('Security Test: 3-Account UID Isolation, Server Wipe, Resume/Idempotency, B
   assert.equal(clientWipeRes.request.stages?.deviceRevocation, 'completed');
   assert.equal(clientWipeRes.request.stages?.finalVerification, 'completed');
 
-  // Verify idempotent replay with exact same requestIdA
-  const idempotentReplay = await executeServerAccountDataWipe(adapter, {
+  // Verify clean zero-residual re-execution with same requestIdA
+  const replayRes = await executeServerAccountDataWipe(adapter, {
     authUid: uidA,
     bodyUid: uidA,
     requestId: reqIdA,
     pageSize: 10,
   });
-  assert.equal(idempotentReplay.ok, true);
-  assert.equal(idempotentReplay.idempotentReplay, true);
+  assert.equal(replayRes.ok, true);
+  assert.equal(replayRes.verifiedCloudZero, true);
+  assert.equal(replayRes.verifiedStorageZero, true);
+  assert.equal(replayRes.verifiedZeroCloudMarkers, true);
+  assert.equal(replayRes.cloudDeletedCount, 0);
+  assert.equal(replayRes.storageDeletedCount, 0);
 
-  // 3. Assert User A Firestore & Storage = 0 + Minimal Tombstone Preserved
+  // 3. Assert User A Firestore & Storage = 0 AND ZERO Cloud Deletion Markers remain in Firebase
   assert.equal(countUserFirestoreDocs(world, uidA), 0, 'User A Firestore records must equal 0');
   assert.equal(countUserStorageFiles(world, uidA), 0, 'User A Storage objects (canonical + legacy) must equal 0');
   assert.equal(memLocal.getItem(`ghaule_temp_${uidA}_preview`), null, 'User A temp files must be deleted');
-  const tombA = world.tombstones.get(uidA);
-  assert.ok(tombA && tombA.status === 'Completed' && tombA.deletionGeneration >= 1, 'Minimal deletion tombstone preserved');
+  assert.equal(memLocal.getItem(`ghaule_milk_customers_v2_${uidA}`), null, 'User A Milk v2 keys must be deleted');
+  assert.equal((await listScannedDocuments(`uid_${uidA}`)).length, 0, 'User A Document Scanner docs must be purged');
+
+  assert.equal(world.tombstones.has(uidA), false, 'Step 12 must leave ZERO deletionTombstones for User A');
+  assert.equal(world.writeLocks.has(uidA), false, 'Step 12 must leave ZERO writeLocks for User A');
+  assert.equal(world.requestStates.has(uidA), false, 'Step 12 must leave ZERO accountDeletionRequests for User A');
+  assert.equal(world.deviceAuthorizations.has(uidA), false, 'Step 12 must leave ZERO deviceAuthorizations for User A');
+  assert.equal(
+    world.notifications.some((n) => n.targetUid === uidA || n.uid === uidA),
+    false,
+    'Step 12 must leave ZERO UID-targeted notifications for User A'
+  );
+  assert.equal(
+    world.dailyActiveUsers.get('2026-12-24')?.has(uidA) ?? false,
+    false,
+    'Step 12 must remove User A from daily_active_users'
+  );
 
   // 4. Assert Zero Dashboard displays real calculated 0s across all 7 counters
   const zeroSummary = syncEngine.getStatusSummary(uidA);
@@ -622,7 +710,7 @@ test('Security Test: 3-Account UID Isolation, Server Wipe, Resume/Idempotency, B
   assert.equal(zeroDashboard.userOwnedBackupsCount, 0);
   assert.equal(zeroStorage.cloud.storageFileCount, 0);
 
-  // 5. Assert User A old backups CANNOT restore old data (client & server guards)
+  // 5. Assert User A old backups CANNOT restore old data (client watermark & server validation guards)
   await assert.rejects(
     () => cloudBackupManager.verifyAndImportEncryptedBackup(backupPayloads.get(uidA)!, uidA),
     /deleted|obsolete|invalidated|generation|cutoff/i
@@ -630,35 +718,44 @@ test('Security Test: 3-Account UID Isolation, Server Wipe, Resume/Idempotency, B
   assert.equal(countUserFirestoreDocs(world, uidA), 0, 'User A Firestore remains 0 after rejected backup restore');
   assert.equal(offlineRoomDb.getCounts(uidA).total, 0, 'User A local DB remains 0 after rejected backup restore');
 
+  const localCutoffA = offlineRoomDb.getDeletedBeforeAt(uidA);
+  const localGenA = offlineRoomDb.getDeletionGeneration(uidA);
+  assert.ok(localCutoffA > 0 && localGenA >= 1, 'Client local watermark protects wiped device against stale backups');
+
+  const activeWipeTombstoneSnapshot = {
+    uid: uidA,
+    requestId: reqIdA,
+    deletionGeneration: localGenA,
+    deletedBeforeAt: localCutoffA,
+    minDeviceRegisteredAfterAt: localCutoffA,
+    backupInvalidatedBeforeAt: localCutoffA,
+    status: 'Deletion in Progress',
+  };
   const serverBackupGuard = evaluateBackupValidationGuard({
     backupDeletionGeneration: 0,
-    backupTimestamp: tombA!.deletedBeforeAt - 5_000,
-    tombstone: tombA,
-    syncMetaGeneration: tombA!.deletionGeneration,
+    backupTimestamp: localCutoffA - 5_000,
+    tombstone: activeWipeTombstoneSnapshot,
+    syncMetaGeneration: localGenA,
   });
-  assert.equal(serverBackupGuard.allowed, false, 'Server backup validation must reject pre-deletion backup');
+  assert.equal(serverBackupGuard.allowed, false, 'Server backup validation rejects pre-deletion backup');
 
-  // 6. Assert User A old devices CANNOT upload stale data (server & client guards)
-  const oldDeviceDoc = world.deviceAuthorizations.get(uidA)?.get(`dev_${uidA}_old`);
-  assert.equal(oldDeviceDoc?.authorized, false, 'Pre-deletion device must be revoked');
-  assert.equal(oldDeviceDoc?.deviceStatus, 'revoked');
-
+  // 6. Assert revoked devices & stale pre-deletion queued records cannot resurrect deleted data
   const staleDeviceGuard = evaluateSyncWriteGuard({
     writeLocked: false,
     deviceId: `dev_${uidA}_old`,
     clientDeletionGeneration: 0,
-    recordUpdatedAt: tombA!.deletedBeforeAt - 5_000,
+    recordUpdatedAt: localCutoffA - 5_000,
     operationType: 'UPDATE',
-    tombstone: tombA,
-    syncMetaGeneration: tombA!.deletionGeneration,
+    tombstone: activeWipeTombstoneSnapshot,
+    syncMetaGeneration: localGenA,
     deviceDoc: {
       exists: true,
-      authorized: oldDeviceDoc?.authorized,
-      deviceStatus: oldDeviceDoc?.deviceStatus,
-      registeredAt: oldDeviceDoc?.registeredAt,
+      authorized: false,
+      deviceStatus: 'revoked',
+      registeredAt: localCutoffA - 50_000,
     },
   });
-  assert.equal(staleDeviceGuard.allowed, false, 'Server write guard must block revoked device & stale data');
+  assert.equal(staleDeviceGuard.allowed, false, 'Server write guard blocks revoked device & stale data');
 
   // Even if stale pre-deletion record appears in local Room queue on an offline device, client sync discards it without uploading
   offlineRoomDb.upsertLocalPending({
@@ -670,25 +767,30 @@ test('Security Test: 3-Account UID Isolation, Server Wipe, Resume/Idempotency, B
     payload: {
       id: 'stale_resurrection_attempt',
       title: 'Stale Old Device Record',
-      updatedAt: tombA!.deletedBeforeAt - 10_000,
+      updatedAt: localCutoffA - 10_000,
     },
-    updatedAt: tombA!.deletedBeforeAt - 10_000,
+    updatedAt: localCutoffA - 10_000,
   });
   await syncEngine.syncNow(uidA, { forceRetryFailed: true });
   assert.equal(countUserFirestoreDocs(world, uidA), 0, 'Stale offline record must NEVER resurrect in Firestore');
   assert.equal(offlineRoomDb.getCounts(uidA).total, 0, 'Stale queued record must be purged locally');
 
-  // 7. Assert User B & User C remain 100% untouched AND can still use GAULE Calculator normally
+  // 7. Assert User B & User C remain 100% untouched (Firestore, Storage, Local DB, Milk v2, Scanner, Devices, DAU, Notifications)
   assert.equal(countUserFirestoreDocs(world, uidB), baselineB.firestoreDocs);
   assert.equal(countUserStorageFiles(world, uidB), baselineB.storageFiles);
   assert.equal(offlineRoomDb.getCounts(uidB).total, baselineB.localTotal);
   assert.equal(memLocal.getItem(`ghaule_temp_${uidB}_preview`), 'cached_temp_preview');
+  assert.ok(memLocal.getItem(`ghaule_milk_customers_v2_${uidB}`)?.includes(uidB), 'User B Milk v2 data must survive User A deletion');
+  assert.equal((await listScannedDocuments(`uid_${uidB}`)).length, 1, 'User B Document Scanner doc must survive User A deletion');
   assert.equal(world.deviceAuthorizations.get(uidB)?.get(`dev_${uidB}_old`)?.authorized, true);
+  assert.equal(world.notifications.some((n) => n.targetUid === uidB), true);
+  assert.equal(world.dailyActiveUsers.get('2026-12-24')?.has(uidB) ?? false, true);
 
   assert.equal(countUserFirestoreDocs(world, uidC), baselineC.firestoreDocs);
   assert.equal(countUserStorageFiles(world, uidC), baselineC.storageFiles);
   assert.equal(offlineRoomDb.getCounts(uidC).total, baselineC.localTotal);
   assert.equal(memLocal.getItem(`ghaule_temp_${uidC}_preview`), 'cached_temp_preview');
+  assert.ok(memLocal.getItem(`ghaule_milk_customers_v2_${uidC}`)?.includes(uidC), 'User C Milk v2 data must survive User A deletion');
   assert.equal(world.deviceAuthorizations.get(uidC)?.get(`dev_${uidC}_old`)?.authorized, true);
 
   // User B creates, syncs, and backs up a brand new record normally

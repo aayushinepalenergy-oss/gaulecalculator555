@@ -66,18 +66,19 @@ function inspectSuperAdminAuthCaller(auth) {
     const uid = String(auth?.uid || '').trim();
     const email = String(auth?.token?.email || '').trim().toLowerCase();
     const emailVerified = auth?.token?.email_verified === true;
-    const hasAdminClaim = auth?.token?.role === exports.SUPER_ADMIN_ROLE_CLAIM;
+    const signInProvider = String(auth?.token?.firebase?.sign_in_provider || '').trim();
+    const hasSuperAdminClaim = auth?.token?.role === exports.SUPER_ADMIN_ROLE_CLAIM;
     if (!auth || !uid || uid.startsWith('guest_')) {
         return {
             authorized: false,
             status: 'unauthenticated',
             uid,
             email,
-            hasSuperAdminClaim: hasAdminClaim,
-            reason: 'Authenticated non-guest Admin session required.',
+            hasSuperAdminClaim,
+            reason: 'Authenticated non-guest Super Admin session required.',
         };
     }
-    if (hasAdminClaim && email !== exports.PRIMARY_SUPER_ADMIN_EMAIL) {
+    if (hasSuperAdminClaim && email !== exports.PRIMARY_SUPER_ADMIN_EMAIL) {
         return {
             authorized: false,
             status: 'email_mismatch',
@@ -90,11 +91,21 @@ function inspectSuperAdminAuthCaller(auth) {
     if (!emailVerified) {
         return {
             authorized: false,
-            status: hasAdminClaim ? 'email_mismatch' : 'unverified_email',
+            status: hasSuperAdminClaim ? 'email_mismatch' : 'unverified_email',
             uid,
             email,
-            hasSuperAdminClaim: hasAdminClaim,
-            reason: 'Verified Google email required for Admin authorization.',
+            hasSuperAdminClaim,
+            reason: 'Verified Google email required for Super Admin authorization.',
+        };
+    }
+    if (signInProvider && signInProvider !== 'google.com') {
+        return {
+            authorized: false,
+            status: hasSuperAdminClaim ? 'email_mismatch' : 'missing_claim',
+            uid,
+            email,
+            hasSuperAdminClaim,
+            reason: 'Google Sign-In authentication is required for Super Admin authorization.',
         };
     }
     if (email !== exports.PRIMARY_SUPER_ADMIN_EMAIL) {
@@ -104,7 +115,17 @@ function inspectSuperAdminAuthCaller(auth) {
             uid,
             email,
             hasSuperAdminClaim: false,
-            reason: 'Caller is not the authorized Admin account.',
+            reason: 'Caller is not the authorized Super Admin account.',
+        };
+    }
+    if (!hasSuperAdminClaim) {
+        return {
+            authorized: false,
+            status: 'missing_claim',
+            uid,
+            email,
+            hasSuperAdminClaim: false,
+            reason: "Missing required Firebase Custom Claim role='admin'.",
         };
     }
     return {
@@ -113,7 +134,7 @@ function inspectSuperAdminAuthCaller(auth) {
         uid,
         email,
         hasSuperAdminClaim: true,
-        reason: 'Verified Admin caller.',
+        reason: 'Verified Admin caller with admin custom claim.',
     };
 }
 function isAuthorizedSuperAdminCaller(auth) {

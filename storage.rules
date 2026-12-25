@@ -31,7 +31,8 @@ service firebase.storage {
     function isAdmin() {
       return isSignedIn() &&
         request.auth.token.email_verified == true &&
-        request.auth.token.email == 'gaulecalculator@gmail.com';
+        request.auth.token.email == 'gaulecalculator@gmail.com' &&
+        request.auth.token.role == 'admin';
     }
 
     function isAllowedDirectAdMedia() {

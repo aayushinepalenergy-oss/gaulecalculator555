@@ -525,6 +525,70 @@ export async function deleteScannedDocument(docId: string, ownerScope?: string):
   return true;
 }
 
+/**
+ * Purges ALL local scanned documents (IndexedDB + native Android scanner index/files)
+ * belonging strictly to `uid`. Never affects any other user's scope.
+ */
+export async function purgeScannedDocumentsForUid(uid: string): Promise<number> {
+  if (!uid) return 0;
+  const scopes = uid.startsWith('guest_')
+    ? Array.from(new Set([uid, 'guest_default']))
+    : [`uid_${uid}`];
+
+  let deleted = 0;
+
+  if (hasAndroidScannerBridge()) {
+    for (const scope of scopes) {
+      try {
+        const docs = await listScannedDocuments(scope);
+        for (const docItem of docs) {
+          const ok = window.AndroidDocScanner!.deleteDocument?.(scope, docItem.id);
+          if (ok) deleted += 1;
+        }
+      } catch {
+        // ignore native cleanup errors
+      }
+    }
+  }
+
+  for (const key of Array.from(memoryFallbackStore.keys())) {
+    const entry = memoryFallbackStore.get(key);
+    if (entry && scopes.includes(entry.ownerScope)) {
+      memoryFallbackStore.delete(key);
+      deleted += 1;
+    }
+  }
+
+  const db = await openScannerIdb();
+  if (db) {
+    for (const scope of scopes) {
+      await new Promise<void>((resolve) => {
+        try {
+          const tx = db.transaction(STORE_DOCS, 'readwrite');
+          const idx = tx.objectStore(STORE_DOCS).index('ownerScope');
+          const cursorReq = idx.openCursor(IDBKeyRange.only(scope));
+          cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (cursor) {
+              cursor.delete();
+              deleted += 1;
+              cursor.continue();
+            }
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        } catch {
+          resolve();
+        }
+      });
+    }
+    db.close();
+  }
+
+  return deleted;
+}
+
 export async function shareScannedDocument(docId: string, ownerScope?: string): Promise<boolean> {
   const scope = ownerScope || getScannerOwnerScope();
   if (hasAndroidScannerBridge() && window.AndroidDocScanner?.shareDocumentNative) {

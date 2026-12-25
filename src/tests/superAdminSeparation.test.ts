@@ -5,9 +5,9 @@
  * GAULE CALCULATOR — Super Admin Login, Custom Claim & Complete Interface Separation Suite
  *
  * Verifies all required cases:
- *  1. Verified Super Admin Google account (gaulecalculator@gmail.com + role='super_admin') -> Super Admin Dashboard ONLY.
- *  2. Authorized email missing role='super_admin' claim -> Denied Super Admin, routed to Normal User Dashboard.
- *  3. Foreign/unverified email carrying role='super_admin' claim -> Denied + Security Event logged.
+ *  1. Verified Admin Google account (gaulecalculator@gmail.com + role='admin') -> Admin Dashboard ONLY.
+ *  2. Authorized email missing role='admin' claim -> Denied Admin, routed to Normal User Dashboard.
+ *  3. Foreign/unverified email carrying role='admin' claim -> Denied + Security Event logged.
  *  4. Normal Google Account -> Normal User Dashboard ONLY (zero Super Admin UI controls anywhere).
  *  5. Unauthorized direct Super Admin URL (/admin, /admin_panel, #/admin, ?view=admin_panel, ?admin=true) -> Access Denied.
  *  6. Account switching (Normal <-> Super Admin) -> Clears role synchronously & routes cleanly.
@@ -98,7 +98,7 @@ function makeUser(uid: string, email: string, overrides: Record<string, any> = {
   } as any;
 }
 
-test('1. Admin Google Account (verified gaulecalculator@gmail.com) -> Admin Dashboard ONLY', () => {
+test('1. Admin Google Account (verified gaulecalculator@gmail.com + role=admin) -> Admin Dashboard ONLY', () => {
   memLocal.clear();
   adminRoleManager.clearRole();
 
@@ -129,6 +129,7 @@ test('1. Admin Google Account (verified gaulecalculator@gmail.com) -> Admin Dash
   );
   assert.equal(granted, true);
   assert.equal(adminRoleManager.isAdmin(), true);
+  assert.equal(adminRoleManager.isSuperAdmin(), true);
   assert.equal(superAdminAuth.isSessionValid(), true);
 
   const mode = resolveAppInterfaceMode({
@@ -143,7 +144,7 @@ test('1. Admin Google Account (verified gaulecalculator@gmail.com) -> Admin Dash
   adminRoleManager.clearRole();
 });
 
-test('2. Verified Admin email works without any super_admin custom claim', () => {
+test('2. Authorized email missing role=admin custom claim -> Denied Admin, routed to Normal User Dashboard', () => {
   const claimEval = evaluateSuperAdminClaimsSnapshot({
     uid: 'uid_admin_exact',
     email: 'gaulecalculator@gmail.com',
@@ -151,13 +152,23 @@ test('2. Verified Admin email works without any super_admin custom claim', () =>
     signInProvider: 'google.com',
     claimRole: undefined,
   });
-  assert.equal(claimEval.authorized, true);
-  assert.equal(claimEval.status, 'authorized');
+  assert.equal(claimEval.authorized, false);
+  assert.equal(claimEval.status, 'missing_claim');
 
-  const unverifiedUser = makeUser('uid_other', 'normal@gmail.com', { role: 'user' });
+  const legacyRoleClaimEval = evaluateSuperAdminClaimsSnapshot({
+    uid: 'uid_admin_exact',
+    email: 'gaulecalculator@gmail.com',
+    emailVerified: true,
+    signInProvider: 'google.com',
+    claimRole: 'super_admin',
+  });
+  assert.equal(legacyRoleClaimEval.authorized, false);
+  assert.equal(legacyRoleClaimEval.status, 'missing_claim');
+
+  const userWithoutClaim = makeUser('uid_admin_exact', 'gaulecalculator@gmail.com', { role: 'user' });
   const mode = resolveAppInterfaceMode({
     allowAdminPlatform: true,
-    user: unverifiedUser,
+    user: userWithoutClaim,
     userRole: 'user',
     isSuperAdminSessionValid: false,
     requestedAdminRoute: false,
@@ -412,15 +423,22 @@ test('7. Cloud Functions expose ZERO public claim-granting endpoint & enforce st
   );
   assert.equal(
     isAuthorizedSuperAdminCaller({
-      uid: 'uid_sa',
+      uid: 'uid_sa_no_claim',
       token: { email: 'gaulecalculator@gmail.com', email_verified: true },
     }),
-    true
+    false
+  );
+  assert.equal(
+    isAuthorizedSuperAdminCaller({
+      uid: 'uid_sa_legacy_claim',
+      token: { email: 'gaulecalculator@gmail.com', email_verified: true, role: 'super_admin' },
+    }),
+    false
   );
   assert.equal(
     isAuthorizedSuperAdminCaller({
       uid: 'uid_other',
-      token: { email: 'someone@gmail.com', email_verified: true },
+      token: { email: 'someone@gmail.com', email_verified: true, role: 'admin' },
     }),
     false
   );

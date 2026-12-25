@@ -293,7 +293,38 @@ service cloud.firestore {
     function isAdmin() {
       return isSignedIn() &&
         request.auth.token.email_verified == true &&
-        request.auth.token.email == 'gaulecalculator@gmail.com';
+        request.auth.token.email == 'gaulecalculator@gmail.com' &&
+        request.auth.token.role == 'admin';
+    }
+
+    // Account lock & suspension guard:
+    // Blocks ALL write operations (create, update, delete) when an account has an active
+    // server write lock (`/writeLocks/{userId}.locked == true`) OR is suspended/blocked/locked
+    // in `/account_governance/{userId}`.
+    function isAccountNotWriteLocked(userId) {
+      return !exists(/databases/$(database)/documents/writeLocks/$(userId)) ||
+        get(/databases/$(database)/documents/writeLocks/$(userId)).data.locked != true;
+    }
+
+    function isAccountNotSuspendedOrBlocked(userId) {
+      return !exists(/databases/$(database)/documents/account_governance/$(userId)) ||
+        !(get(/databases/$(database)/documents/account_governance/$(userId)).data.accountStatus in ['suspended', 'blocked', 'locked']);
+    }
+
+    function isAccountWritePermitted(userId) {
+      return isAccountNotWriteLocked(userId) && isAccountNotSuspendedOrBlocked(userId);
+    }
+
+    // Permanent deletion registry & account-wipe tombstone guard:
+    // Prevents data creation or modification from resurrecting permanently deleted records.
+    function isNotInPermanentDeletionRegistry(userId, registryKey, recordId) {
+      return !exists(/databases/$(database)/documents/permanentDeletionRegistry/$(userId)/records/$(registryKey)) &&
+        !exists(/databases/$(database)/documents/permanentDeletionRegistry/$(userId)/records/$(recordId));
+    }
+
+    function isNotPreWipeStaleWrite(userId, updatedAtVal) {
+      return !exists(/databases/$(database)/documents/deletionTombstones/$(userId)) ||
+        updatedAtVal > get(/databases/$(database)/documents/deletionTombstones/$(userId)).data.deletedBeforeAt;
     }
 
     // Account profile document `/users/{userId}`
@@ -326,6 +357,7 @@ service cloud.firestore {
       (!('name' in data) || (data.name is string && data.name.size() <= 128)) &&
       (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 32)) &&
       (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 1024 && !data.photoURL.matches('^data:image/.*'))) &&
+      (!('accountStatus' in data) || (data.accountStatus is string && data.accountStatus in ['active', 'guest', 'suspended', 'blocked', 'locked'])) &&
       (!('nonSensitiveSettings' in data) || (
         data.nonSensitiveSettings is map &&
         data.nonSensitiveSettings.keys().hasOnly(['language', 'currency', 'pinnedTools', 'driveVisibleExport', 'autoDriveSync'])
@@ -1067,6 +1099,8 @@ service cloud.firestore {
       allow create: if isSignedIn() &&
         isValidShareId(shareId) &&
         isValidSharedHisabPayload(incoming(), shareId) &&
+        isAccountWritePermitted(request.auth.uid) &&
+        isNotInPermanentDeletionRegistry(request.auth.uid, incoming().moduleType + '__' + incoming().originalRecordId, incoming().originalRecordId) &&
         incoming().status == 'active' &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
@@ -1076,6 +1110,8 @@ service cloud.firestore {
         isValidShareId(shareId) &&
         isValidSharedHisabPayload(incoming(), shareId) &&
         existing().ownerUid == request.auth.uid &&
+        isAccountWritePermitted(request.auth.uid) &&
+        isNotInPermanentDeletionRegistry(request.auth.uid, incoming().moduleType + '__' + incoming().originalRecordId, incoming().originalRecordId) &&
         existing().status != 'revoked' &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().shareId == existing().shareId &&
@@ -1116,7 +1152,8 @@ service cloud.firestore {
 
       allow delete: if isSignedIn() &&
         isValidShareId(shareId) &&
-        existing().ownerUid == request.auth.uid;
+        existing().ownerUid == request.auth.uid &&
+        isAccountWritePermitted(request.auth.uid);
 
       // Immutable sharing activity logs (Master Gate on create; owner-only read/list/delete)
       match /access_logs/{logId} {
@@ -1134,6 +1171,7 @@ service cloud.firestore {
           isValidShareId(shareId) &&
           isValidId(logId) &&
           isValidShareAccessLogPayload(incoming(), shareId, logId) &&
+          isAccountWritePermitted(request.auth.uid) &&
           incoming().accessedAt == request.time &&
           exists(/databases/$(database)/documents/shared_hisab/$(shareId)) &&
           get(/databases/$(database)/documents/shared_hisab/$(shareId)).data.ownerUid == incoming().ownerUid &&
@@ -1149,7 +1187,8 @@ service cloud.firestore {
         allow delete: if isSignedIn() &&
           isValidShareId(shareId) &&
           isValidId(logId) &&
-          existing().ownerUid == request.auth.uid;
+          existing().ownerUid == request.auth.uid &&
+          isAccountWritePermitted(request.auth.uid);
       }
     }
 
@@ -1164,14 +1203,25 @@ service cloud.firestore {
       allow create: if isSignedIn() &&
         isValidId(userId) &&
         request.auth.uid == userId &&
+        isValidUserAccountPayload(incoming(), userId) &&
         (!('role' in incoming()) || incoming().role == 'user') &&
-        isValidUserAccountPayload(incoming(), userId);
+        (!('accountStatus' in incoming()) || incoming().accountStatus in ['active', 'guest']) &&
+        isAccountWritePermitted(userId) &&
+        isNotInPermanentDeletionRegistry(userId, 'profile__' + userId, userId);
       allow update: if isSignedIn() &&
         isValidId(userId) &&
         request.auth.uid == userId &&
+        isValidUserAccountPayload(incoming(), userId) &&
+        (!('accountStatus' in existing()) || !(existing().accountStatus in ['suspended', 'blocked', 'locked'])) &&
+        (!('accountStatus' in incoming()) || incoming().accountStatus in ['active', 'guest']) &&
         !incoming().diff(existing()).affectedKeys().hasAny(['role']) &&
-        isValidUserAccountPayload(incoming(), userId);
-      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+        isAccountWritePermitted(userId) &&
+        isNotInPermanentDeletionRegistry(userId, 'profile__' + userId, userId);
+      allow delete: if isSignedIn() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        (!('accountStatus' in existing()) || !(existing().accountStatus in ['suspended', 'blocked', 'locked'])) &&
+        isAccountWritePermitted(userId);
 
       // Per-UID security audit trail (immutable; owner may delete only during full account deletion)
       match /securityAuditLogs/{logId} {
@@ -1181,13 +1231,16 @@ service cloud.firestore {
           isValidId(userId) &&
           isValidId(logId) &&
           request.auth.uid == userId &&
-          isValidUserSecurityAuditPayload(incoming(), userId, logId);
+          isValidUserSecurityAuditPayload(incoming(), userId, logId) &&
+          isAccountWritePermitted(userId) &&
+          isNotInPermanentDeletionRegistry(userId, 'securityAuditLogs__' + logId, logId);
         allow update: if false;
         allow delete: if isSignedIn() &&
           isValidId(userId) &&
           isValidId(logId) &&
           request.auth.uid == userId &&
-          resource.data.ownerUid == request.auth.uid;
+          resource.data.ownerUid == request.auth.uid &&
+          isAccountWritePermitted(userId);
       }
 
       // Per-UID append-only version history snapshots (deleted with record or full wipe)
@@ -1198,13 +1251,17 @@ service cloud.firestore {
           isValidId(userId) &&
           isValidId(versionId) &&
           request.auth.uid == userId &&
-          isValidVersionHistoryPayload(incoming(), userId, versionId);
+          isValidVersionHistoryPayload(incoming(), userId, versionId) &&
+          isAccountWritePermitted(userId) &&
+          isNotInPermanentDeletionRegistry(userId, incoming().moduleName + '__' + incoming().recordId, incoming().recordId) &&
+          isNotPreWipeStaleWrite(userId, incoming().createdAt);
         allow update: if false;
         allow delete: if isSignedIn() &&
           isValidId(userId) &&
           isValidId(versionId) &&
           request.auth.uid == userId &&
-          resource.data.ownerUid == request.auth.uid;
+          resource.data.ownerUid == request.auth.uid &&
+          isAccountWritePermitted(userId);
       }
 
       // Per-UID registered devices
@@ -1215,12 +1272,15 @@ service cloud.firestore {
           isValidId(userId) &&
           isValidId(deviceId) &&
           request.auth.uid == userId &&
-          isValidUserDevicePayload(incoming(), userId, deviceId);
+          isValidUserDevicePayload(incoming(), userId, deviceId) &&
+          isAccountWritePermitted(userId) &&
+          isNotInPermanentDeletionRegistry(userId, 'devices__' + deviceId, deviceId);
         allow delete: if isSignedIn() &&
           isValidId(userId) &&
           isValidId(deviceId) &&
           request.auth.uid == userId &&
-          resource.data.ownerUid == request.auth.uid;
+          resource.data.ownerUid == request.auth.uid &&
+          isAccountWritePermitted(userId);
       }
 
       // Per-UID sync status metadata
@@ -1231,12 +1291,15 @@ service cloud.firestore {
           isValidId(userId) &&
           isValidId(metaId) &&
           request.auth.uid == userId &&
-          isValidUserSyncMetadataPayload(incoming(), userId);
+          isValidUserSyncMetadataPayload(incoming(), userId) &&
+          isAccountWritePermitted(userId) &&
+          isNotInPermanentDeletionRegistry(userId, 'syncMetadata__' + metaId, metaId);
         allow delete: if isSignedIn() &&
           isValidId(userId) &&
           isValidId(metaId) &&
           request.auth.uid == userId &&
-          resource.data.ownerUid == request.auth.uid;
+          resource.data.ownerUid == request.auth.uid &&
+          isAccountWritePermitted(userId);
       }
 
       // Per-UID E2EE wrapped key escrow & ECDH device public keys (strictly rejects plaintext private keys)
@@ -1247,12 +1310,15 @@ service cloud.firestore {
           isValidId(userId) &&
           isValidId(docId) &&
           request.auth.uid == userId &&
-          isValidUserKeyVaultPayload(incoming(), userId, docId);
+          isValidUserKeyVaultPayload(incoming(), userId, docId) &&
+          isAccountWritePermitted(userId) &&
+          isNotInPermanentDeletionRegistry(userId, 'keyVault__' + docId, docId);
         allow delete: if isSignedIn() &&
           isValidId(userId) &&
           isValidId(docId) &&
           request.auth.uid == userId &&
-          resource.data.ownerUid == request.auth.uid;
+          resource.data.ownerUid == request.auth.uid &&
+          isAccountWritePermitted(userId);
       }
 
       match /{module}/{recordId} {
@@ -1271,7 +1337,11 @@ service cloud.firestore {
           isValidId(recordId) &&
           isAllowedUserModule(module) &&
           request.auth.uid == userId &&
-          isValidUserDataRecord(incoming(), userId, module, recordId);
+          isValidUserDataRecord(incoming(), userId, module, recordId) &&
+          isAccountWritePermitted(userId) &&
+          isNotInPermanentDeletionRegistry(userId, module + '__' + recordId, recordId) &&
+          (!('moduleName' in incoming()) || incoming().moduleName == module || !exists(/databases/$(database)/documents/permanentDeletionRegistry/$(userId)/records/$(incoming().moduleName + '__' + recordId))) &&
+          isNotPreWipeStaleWrite(userId, incoming().updatedAt);
         allow update: if isSignedIn() &&
           isValidId(userId) &&
           isValidId(recordId) &&
@@ -1279,13 +1349,18 @@ service cloud.firestore {
           request.auth.uid == userId &&
           existing().ownerUid == request.auth.uid &&
           incoming().ownerUid == existing().ownerUid &&
-          isValidUserDataRecord(incoming(), userId, module, recordId);
+          isValidUserDataRecord(incoming(), userId, module, recordId) &&
+          isAccountWritePermitted(userId) &&
+          isNotInPermanentDeletionRegistry(userId, module + '__' + recordId, recordId) &&
+          (!('moduleName' in incoming()) || incoming().moduleName == module || !exists(/databases/$(database)/documents/permanentDeletionRegistry/$(userId)/records/$(incoming().moduleName + '__' + recordId))) &&
+          isNotPreWipeStaleWrite(userId, incoming().updatedAt);
         allow delete: if isSignedIn() &&
           isValidId(userId) &&
           isValidId(recordId) &&
           isAllowedUserModule(module) &&
           request.auth.uid == userId &&
-          resource.data.ownerUid == request.auth.uid;
+          resource.data.ownerUid == request.auth.uid &&
+          isAccountWritePermitted(userId);
       }
     }
 
@@ -1410,6 +1485,8 @@ service cloud.firestore {
           (
             isSignedIn() &&
             request.auth.uid == userId &&
+            isAccountNotWriteLocked(userId) &&
+            isNotInPermanentDeletionRegistry(userId, 'account_governance__' + userId, userId) &&
             incoming().subscriptionPlan == 'free' &&
             incoming().accountStatus in ['active', 'guest'] &&
             (!('blueTick' in incoming()) || incoming().blueTick == false) &&
@@ -1426,6 +1503,9 @@ service cloud.firestore {
           (
             isSignedIn() &&
             request.auth.uid == userId &&
+            isAccountWritePermitted(userId) &&
+            !(existing().accountStatus in ['suspended', 'blocked', 'locked']) &&
+            isNotInPermanentDeletionRegistry(userId, 'account_governance__' + userId, userId) &&
             !incoming().diff(existing()).affectedKeys().hasAny([
               'accountStatus',
               'accountStatusReason',
@@ -1441,7 +1521,10 @@ service cloud.firestore {
             ])
           )
         );
-      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow delete: if isValidId(userId) && (
+        isAdmin() ||
+        (isSignedIn() && request.auth.uid == userId && isAccountWritePermitted(userId) && !(existing().accountStatus in ['suspended', 'blocked', 'locked']))
+      );
     }
 
     // -------------------------------------------------------------
@@ -1457,8 +1540,13 @@ service cloud.firestore {
         !userId.matches('^guest_.*') &&
         isSignedIn() &&
         request.auth.uid == userId &&
-        isValidDailyActiveUserPayload(incoming(), dateKey, userId);
-      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+        isValidDailyActiveUserPayload(incoming(), dateKey, userId) &&
+        isAccountWritePermitted(userId) &&
+        isNotInPermanentDeletionRegistry(userId, 'daily_active_users__' + userId, userId);
+      allow delete: if isSignedIn() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        isAccountWritePermitted(userId);
     }
 
     // -------------------------------------------------------------
@@ -1552,7 +1640,9 @@ service cloud.firestore {
         incoming().status == 'pending' &&
         incoming().adminNote == '' &&
         incoming().publishedCampaignId == '' &&
-        isValidDirectAdRequestPayload(incoming());
+        isValidDirectAdRequestPayload(incoming()) &&
+        isAccountWritePermitted(request.auth.uid) &&
+        isNotInPermanentDeletionRegistry(request.auth.uid, 'direct_ad_requests__' + requestId, requestId);
       allow update: if isValidId(requestId) &&
         isAdmin() &&
         incoming().id == requestId &&
