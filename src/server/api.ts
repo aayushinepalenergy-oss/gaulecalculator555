@@ -449,7 +449,30 @@ let serverProtectedConfig: any = null;
 let cachedCerts: Record<string, string> = {};
 let certsExpireAt = 0;
 
-async function getFirebasePublicCerts(): Promise<Record<string, string>> {
+export function getFirebaseRuntimeInfo() {
+  return {
+    projectId: FIREBASE_PROJECT_ID,
+    databaseId: FIRESTORE_DATABASE_ID,
+    storageBucket: (APPLET_FIREBASE_CONFIG as any).storageBucket || '',
+    authDomain: (APPLET_FIREBASE_CONFIG as any).authDomain || '',
+    superAdminEmail: SUPER_ADMIN_EMAIL,
+  };
+}
+
+export function getServerProtectedConfig() {
+  return serverProtectedConfig;
+}
+
+export function setServerProtectedConfig(next: any) {
+  serverProtectedConfig = { ...(next || {}), updatedAt: Date.now() };
+  return serverProtectedConfig;
+}
+
+export function getServerSecurityLogs() {
+  return serverSecurityLogs;
+}
+
+export async function getFirebasePublicCerts(): Promise<Record<string, string>> {
   const now = Date.now();
   if (Object.keys(cachedCerts).length > 0 && now < certsExpireAt) {
     return cachedCerts;
@@ -607,7 +630,7 @@ export function evaluateSuperAdminTokenClaims(token: VerifiedFirebaseIdToken): {
   };
 }
 
-function recordServerSecurityEvent(
+export function recordServerSecurityEvent(
   eventType: string,
   details: string,
   email: string,

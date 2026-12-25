@@ -75,6 +75,9 @@ import { pick5 } from '../../utils/i18nHelper';
 import { playTapSound } from '../../utils/audio';
 import { syncEngine } from '../../firebase/syncEngine';
 import { subscribeRecycleBin } from '../../utils/recycleBinEngine';
+import { LazyImage } from '../common/LazyImage';
+import { convertImageToWebP } from '../../utils/imageOptimizer';
+import { useDuplicateSubmitGuard } from '../../utils/formValidation';
 
 interface CarBookingManagerProps {
   language: Language;
@@ -92,49 +95,16 @@ function safeBsDate(adIsoDate: string): string {
   }
 }
 
-function compressCustomerPhoto(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Photo read failed'));
-    reader.onload = () => {
-      const dataUrl = String(reader.result || '');
-      if (typeof Image === 'undefined') {
-        resolve(dataUrl);
-        return;
-      }
-      const img = new Image();
-      img.onerror = () => resolve(dataUrl);
-      img.onload = () => {
-        try {
-          const maxDim = 480;
-          let { width, height } = img;
-          if (width > maxDim || height > maxDim) {
-            if (width >= height) {
-              height = Math.round((height * maxDim) / width);
-              width = maxDim;
-            } else {
-              width = Math.round((width * maxDim) / height);
-              height = maxDim;
-            }
-          }
-          const canvas = document.createElement('canvas');
-          canvas.width = Math.max(1, width);
-          canvas.height = Math.max(1, height);
-          const ctx = canvas.getContext('2d');
-          if (!ctx) {
-            resolve(dataUrl);
-            return;
-          }
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-          resolve(canvas.toDataURL('image/jpeg', 0.78));
-        } catch {
-          resolve(dataUrl);
-        }
-      };
-      img.src = dataUrl;
-    };
-    reader.readAsDataURL(file);
+async function compressCustomerPhoto(file: File): Promise<string> {
+  const result = await convertImageToWebP(file, {
+    maxWidth: 480,
+    maxHeight: 480,
+    quality: 0.8,
   });
+  if (!result.dataUri) {
+    throw new Error('Photo read failed');
+  }
+  return result.dataUri;
 }
 
 function getStatusBadgeStyle(status: CarBookingStatus): string {
@@ -249,11 +219,18 @@ export const CarBookingManager: React.FC<CarBookingManagerProps> = ({
     [records, selectedRecordId]
   );
 
+  const [visibleCount, setVisibleCount] = useState<number>(20);
+  const { isSubmitting: isSavingBooking, runGuarded: runGuardedSaveBooking } = useDuplicateSubmitGuard();
+
   const stats = useMemo(() => computeCarBookingStats(records), [records]);
   const filteredRecords = useMemo(
     () => filterCarBookings(records, searchQuery, statusFilter, dateFilter),
     [records, searchQuery, statusFilter, dateFilter]
   );
+
+  useEffect(() => {
+    setVisibleCount(20);
+  }, [searchQuery, statusFilter, dateFilter]);
 
   const liveBalance = useMemo(
     () => calculateCarBookingBalances(totalAmountInput, advanceAmountInput),
@@ -334,6 +311,7 @@ export const CarBookingManager: React.FC<CarBookingManagerProps> = ({
 
   const handleSaveBooking = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingBooking) return;
     playTapSound();
     const inputPayload = {
       id: editingRecord?.id,
@@ -361,20 +339,22 @@ export const CarBookingManager: React.FC<CarBookingManagerProps> = ({
       return;
     }
 
-    const record = buildCarBookingRecord(inputPayload, ownerUid, {
-      existingRecord: editingRecord,
-    });
+    void runGuardedSaveBooking(() => {
+      const record = buildCarBookingRecord(inputPayload, ownerUid, {
+        existingRecord: editingRecord,
+      });
 
-    const { saved, isUpdate, allRecords } = saveCarBookingRecord(record);
-    setRecords(allRecords);
-    setIsFormOpen(false);
-    setEditingRecord(null);
-    setSelectedRecordId(saved.id);
-    showToast?.(
-      isUpdate
-        ? L({ en: 'Booking updated successfully', hi: 'बुकिंग अपडेट हो गई', ne: 'बुकिङ अपडेट भयो' })
-        : L({ en: `Booking saved (${saved.id})`, hi: `नई बुकिंग सहेजी गई (${saved.id})`, ne: `बुकिङ सेभ भयो (${saved.id})` })
-    );
+      const { saved, isUpdate, allRecords } = saveCarBookingRecord(record);
+      setRecords(allRecords);
+      setIsFormOpen(false);
+      setEditingRecord(null);
+      setSelectedRecordId(saved.id);
+      showToast?.(
+        isUpdate
+          ? L({ en: 'Booking updated successfully', hi: 'बुकिंग अपडेट हो गई', ne: 'बुकिङ अपडेट भयो' })
+          : L({ en: `Booking saved (${saved.id})`, hi: `नई बुकिंग सहेजी गई (${saved.id})`, ne: `बुकिङ सेभ भयो (${saved.id})` })
+      );
+    });
   };
 
   const handleQuickStatusChange = (rec: CarBookingRecord, nextStatus: CarBookingStatus) => {
@@ -723,7 +703,7 @@ export const CarBookingManager: React.FC<CarBookingManagerProps> = ({
         </div>
       ) : (
         <div className="space-y-3" data-testid="cb-booking-list">
-          {filteredRecords.map((rec) => {
+          {filteredRecords.slice(0, visibleCount).map((rec) => {
             const cur = rec.currency || currency;
             const callUrl = formatCarBookingCallUrl(rec.customerMobile);
             return (
@@ -736,7 +716,7 @@ export const CarBookingManager: React.FC<CarBookingManagerProps> = ({
                 <div className="flex items-start justify-between gap-2.5">
                   <div className="flex items-center gap-2.5 min-w-0">
                     {rec.customerPhoto ? (
-                      <img
+                      <LazyImage
                         src={rec.customerPhoto}
                         alt={rec.customerName}
                         className="w-11 h-11 rounded-xl object-cover border border-[#CBD5E1] dark:border-[#334155] shrink-0"
@@ -920,6 +900,24 @@ export const CarBookingManager: React.FC<CarBookingManagerProps> = ({
               </div>
             );
           })}
+          {filteredRecords.length > visibleCount && (
+            <div className="flex justify-center pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  playTapSound();
+                  setVisibleCount((prev) => prev + 20);
+                }}
+                className="min-h-[40px] px-4 py-2 rounded-xl neu-btn text-xs font-extrabold text-[#1D4ED8] dark:text-[#93C5FD] cursor-pointer"
+              >
+                {L({
+                  en: `Show More (${filteredRecords.length - visibleCount} more)`,
+                  hi: `और देखें (${filteredRecords.length - visibleCount} शेष)`,
+                  ne: `थप हेर्नुहोस् (${filteredRecords.length - visibleCount} बाँकी)`,
+                })}
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -981,7 +979,7 @@ export const CarBookingManager: React.FC<CarBookingManagerProps> = ({
                   <div className="relative w-16 h-16 rounded-2xl border-2 border-dashed border-indigo-300 dark:border-indigo-700 bg-white dark:bg-[#0F172A] overflow-hidden flex items-center justify-center shrink-0">
                     {customerPhoto ? (
                       <>
-                        <img src={customerPhoto} alt="Customer preview" className="w-full h-full object-cover" />
+                        <LazyImage src={customerPhoto} alt="Customer preview" className="w-full h-full object-cover" />
                         <button
                           type="button"
                           onClick={() => setCustomerPhoto('')}
@@ -1357,8 +1355,9 @@ export const CarBookingManager: React.FC<CarBookingManagerProps> = ({
                 </button>
                 <button
                   type="submit"
+                  disabled={isSavingBooking}
                   data-testid="cb-save-booking-btn"
-                  className="flex-[2] min-h-[44px] rounded-xl neu-btn-blue text-white text-xs font-extrabold cursor-pointer shadow-sm"
+                  className="flex-[2] min-h-[44px] rounded-xl neu-btn-blue text-white text-xs font-extrabold cursor-pointer shadow-sm disabled:opacity-60"
                 >
                   {editingRecord
                     ? L({ en: 'Update Booking', hi: 'बुकिंग अपडेट करें', ne: 'बुकिङ अपडेट गर्नुहोस्' })
@@ -1408,7 +1407,7 @@ export const CarBookingManager: React.FC<CarBookingManagerProps> = ({
               {/* Customer Photo + Identity */}
               <div className="neu-card rounded-2xl p-3.5 flex items-center gap-3">
                 {selectedRecord.customerPhoto ? (
-                  <img
+                  <LazyImage
                     src={selectedRecord.customerPhoto}
                     alt={selectedRecord.customerName}
                     className="w-16 h-16 rounded-2xl object-cover border border-slate-300 dark:border-slate-700 shrink-0"

@@ -15,6 +15,7 @@ interface ToolsViewProps {
   currency: Currency;
   pinnedIds: string[];
   initialCategory?: ToolCategory;
+  initialSearchQuery?: string;
   onTogglePin: (id: string, e: React.MouseEvent) => void;
   onSelectTool: (toolId: string) => void;
   onOpenHamroPasal?: () => void;
@@ -26,18 +27,25 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
   language,
   pinnedIds,
   initialCategory = 'all',
+  initialSearchQuery = '',
   onTogglePin,
   onSelectTool,
   onOpenHamroPasal,
 }) => {
   const t = translations[language];
   const [activeCategory, setActiveCategory] = useState<ToolCategory>(initialCategory);
-  const [searchQuery, setSearchQuery] = useState('');
+  const [searchQuery, setSearchQuery] = useState(initialSearchQuery);
   const [appConfig, setAppConfig] = useState<ProtectedAppConfig>(() => appConfigManager.getConfig());
 
   useEffect(() => {
     setActiveCategory(initialCategory);
   }, [initialCategory]);
+
+  useEffect(() => {
+    if (initialSearchQuery) {
+      setSearchQuery(initialSearchQuery);
+    }
+  }, [initialSearchQuery]);
 
   useEffect(() => {
     return appConfigManager.subscribe((cfg) => setAppConfig(cfg));
@@ -273,9 +281,9 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
 
       {/* Sub-header */}
       <div className="flex items-center justify-between px-1">
-        <span className="text-[11px] font-extrabold text-[#68758A] dark:text-[#94A3B8] tracking-wider uppercase">
+        <h2 className="text-[11px] font-extrabold text-[#68758A] dark:text-[#94A3B8] tracking-wider uppercase">
           {t.allAvailableTools}
-        </span>
+        </h2>
         <span className="text-[11px] font-bold text-[#68758A] dark:text-[#94A3B8] tabular-nums">
           {localizeNumberString(filteredTools.length, language)} {t.calculatorsCount}
         </span>

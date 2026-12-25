@@ -240,9 +240,20 @@ export interface MaintenanceUpdateConfig {
   updatedBy: string;
 }
 
+export interface FeatureFlagAuditEntry {
+  id: string;
+  changedAt: number;
+  changedBy: string;
+  summary: string;
+  changes: string[];
+}
+
 export interface FeatureAvailabilityConfig {
   disabledToolIds: string[];
   disabledCategories: ToolCategory[];
+  testingToolIds?: string[];
+  remoteConfigFlags?: Record<string, boolean | string | number>;
+  auditHistory?: FeatureFlagAuditEntry[];
   disableHamroPasal: boolean;
   disableBankInvestment: boolean;
   updatedAt: number;

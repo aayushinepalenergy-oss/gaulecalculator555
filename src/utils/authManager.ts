@@ -4267,9 +4267,6 @@ class AuthManager {
         if (cloudData.settings.currency) {
           localStorage.setItem(`${prefix}currency`, cloudData.settings.currency);
         }
-        if (cloudData.settings.language) {
-          localStorage.setItem(`${prefix}lang`, cloudData.settings.language);
-        }
         if (
           cloudData.settings.notificationSettings &&
           !offlineRoomDb.hasUnsyncedLocalRecord(uid, 'settings', 'notification_settings')

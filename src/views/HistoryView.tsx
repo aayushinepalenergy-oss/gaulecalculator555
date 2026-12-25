@@ -42,6 +42,7 @@ import {
 } from '../utils/userIdentityHelper';
 import { syncEngine } from '../firebase/syncEngine';
 import { DirectAdSlot } from '../components/ads/DirectAdSlot';
+import { LazyImage } from '../components/common/LazyImage';
 
 const ISSUER_DETAIL_KEYS = new Set([
   'issuerName',
@@ -76,6 +77,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   const [selectedUniversalBill, setSelectedUniversalBill] = useState<UniversalBill | null>(null);
   const [billSearchQuery, setBillSearchQuery] = useState('');
   const [billStatusFilter, setBillStatusFilter] = useState<'ALL' | 'PAID' | 'PARTIAL' | 'DUE'>('ALL');
+  const [visibleBillsCount, setVisibleBillsCount] = useState(20);
+  const [visibleCalcCount, setVisibleCalcCount] = useState(20);
 
   // Confirmation Dialog State (replaces window.confirm)
   const [confirmState, setConfirmState] = useState<
@@ -83,6 +86,14 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     | { type: 'delete_bill'; id: string }
     | null
   >(null);
+
+  useEffect(() => {
+    setVisibleBillsCount(20);
+  }, [billSearchQuery, billStatusFilter]);
+
+  useEffect(() => {
+    setVisibleCalcCount(20);
+  }, [filterDate]);
 
   useEffect(() => {
     const handleBillsUpdate = () => {
@@ -422,7 +433,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           {/* Bills List */}
           {filteredBills.length > 0 ? (
             <div className="space-y-2.5">
-              {filteredBills.map((b) => (
+              {filteredBills.slice(0, visibleBillsCount).map((b) => (
                 <div
                   key={b.id}
                   onClick={() => {
@@ -541,6 +552,24 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                   </div>
                 </div>
               ))}
+              {filteredBills.length > visibleBillsCount && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    playTapSound();
+                    setVisibleBillsCount((prev) => prev + 20);
+                  }}
+                  className="w-full min-h-[42px] py-2.5 px-4 rounded-xl neu-btn text-xs font-extrabold text-[#2455C5] dark:text-[#7BA5FF] cursor-pointer"
+                >
+                  {pick5(language, {
+                    en: `Show More (${filteredBills.length - visibleBillsCount} remaining)`,
+                    hi: `और दिखाएँ (${filteredBills.length - visibleBillsCount} शेष)`,
+                    bho: `अउर देखीं (${filteredBills.length - visibleBillsCount} बाकी)`,
+                    mai: `आओर देखू (${filteredBills.length - visibleBillsCount} शेष)`,
+                    ne: `थप हेर्नुहोस् (${localizeNumberString(filteredBills.length - visibleBillsCount, language)} बाँकी)`,
+                  })}
+                </button>
+              )}
             </div>
           ) : (
             <div className="p-8 text-center neu-card rounded-2xl space-y-2.5">
@@ -685,7 +714,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             </div>
           ) : (
             <div className="space-y-3">
-              {filteredHistory.map((item) => (
+              {filteredHistory.slice(0, visibleCalcCount).map((item) => (
                 <div
                   key={item.id}
                   className="p-4 rounded-2xl neu-card space-y-3"
@@ -745,9 +774,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                         {(issuerName || issuerPhone || issuerAddress || issuerPhoto) && (
                           <div className="flex items-center gap-2.5 px-2.5 py-2 rounded-xl bg-[#F7F9FC] dark:bg-[#17243D] border border-[#E4EAF2] dark:border-[#22314F] text-[10px]">
                             {issuerPhoto && (
-                              <img
+                              <LazyImage
                                 src={issuerPhoto}
-                                alt={issuerName || 'User'}
+                                alt={issuerName || 'User profile'}
                                 className="w-7 h-7 rounded-full object-cover border border-[#155EEF] shrink-0"
                               />
                             )}
@@ -817,6 +846,24 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                   </div>
                 </div>
               ))}
+              {filteredHistory.length > visibleCalcCount && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    playTapSound();
+                    setVisibleCalcCount((prev) => prev + 20);
+                  }}
+                  className="w-full min-h-[42px] py-2.5 px-4 rounded-xl neu-btn text-xs font-extrabold text-[#2455C5] dark:text-[#7BA5FF] cursor-pointer"
+                >
+                  {pick5(language, {
+                    en: `Show More (${filteredHistory.length - visibleCalcCount} remaining)`,
+                    hi: `और दिखाएँ (${filteredHistory.length - visibleCalcCount} शेष)`,
+                    bho: `अउर देखीं (${filteredHistory.length - visibleCalcCount} बाकी)`,
+                    mai: `आओर देखू (${filteredHistory.length - visibleCalcCount} शेष)`,
+                    ne: `थप हेर्नुहोस् (${localizeNumberString(filteredHistory.length - visibleCalcCount, language)} बाँकी)`,
+                  })}
+                </button>
+              )}
             </div>
           )}
         </div>

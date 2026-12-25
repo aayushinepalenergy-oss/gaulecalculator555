@@ -29,9 +29,8 @@ test('App shell, Header, BottomNav, NavigationDrawer, and LoginModal apply safe-
   assert.ok(app.includes('env(safe-area-inset-bottom'));
 
   const header = read('src/components/Header.tsx');
-  assert.ok(header.includes('header-language-button'));
-  assert.ok(header.includes('header-language-menu'));
-  assert.ok(header.includes('onLanguageChange'));
+  assert.ok(!header.includes('header-language-button'));
+  assert.ok(header.includes('header-profile-button'));
   assert.ok(header.includes('env(safe-area-inset-top'));
 
   const bottomNav = read('src/components/BottomNav.tsx');

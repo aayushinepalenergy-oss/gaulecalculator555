@@ -281,41 +281,17 @@ export function drawUserPhotoOnJsPdf(
   return false;
 }
 
-export function compressAvatarImage(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    if (!file || !file.type.startsWith('image/')) {
-      reject(new Error('Please select a valid image file.'));
-      return;
-    }
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Failed to read image file.'));
-    reader.onload = () => {
-      const src = String(reader.result || '');
-      const img = new Image();
-      img.onerror = () => reject(new Error('Invalid image format.'));
-      img.onload = () => {
-        const size = 240;
-        const canvas = document.createElement('canvas');
-        canvas.width = size;
-        canvas.height = size;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(src);
-          return;
-        }
-        // Center-crop square cover
-        const minSide = Math.min(img.width, img.height);
-        const sx = (img.width - minSide) / 2;
-        const sy = (img.height - minSide) / 2;
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, size, size);
-        ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size);
-        const compressed = canvas.toDataURL('image/jpeg', 0.82);
-        preloadUserPhotoForCanvas(compressed);
-        resolve(compressed);
-      };
-      img.src = src;
-    };
-    reader.readAsDataURL(file);
+export async function compressAvatarImage(file: File): Promise<string> {
+  if (!file || !file.type.startsWith('image/')) {
+    throw new Error('Please select a valid image file.');
+  }
+  const { convertImageToWebP } = await import('./imageOptimizer');
+  const optimized = await convertImageToWebP(file, {
+    maxWidth: 240,
+    maxHeight: 240,
+    quality: 0.82,
+    squareCrop: true,
   });
+  preloadUserPhotoForCanvas(optimized.dataUri);
+  return optimized.dataUri;
 }

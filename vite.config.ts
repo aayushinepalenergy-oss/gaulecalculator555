@@ -130,7 +130,17 @@ export default defineConfig(() => {
                 cleanupOutdatedCaches: true,
                 clientsClaim: false,
                 skipWaiting: false,
-                navigateFallbackDenylist: [/^\/api\//, /^\/__/],
+                navigateFallbackDenylist: [
+                  /^\/api\//,
+                  /^\/__/,
+                  /^\/sitemap\.xml$/,
+                  /^\/robots\.txt$/,
+                  /^\/llms\.txt$/,
+                  /^\/ai\.txt$/,
+                  /^\/BingSiteAuth\.xml$/,
+                  /^\/google[a-zA-Z0-9_-]+\.html$/,
+                  /^\/auth-relay\.html$/,
+                ],
                 runtimeCaching: [
                   {
                     urlPattern: ({ url }) =>

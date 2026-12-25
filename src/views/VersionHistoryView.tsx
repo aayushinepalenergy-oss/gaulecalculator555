@@ -83,12 +83,14 @@ export const VersionHistoryView: React.FC<VersionHistoryViewProps> = ({
   const [restoreConfirmTarget, setRestoreConfirmTarget] = useState<VersionHistoryEntry | null>(null);
   const [isRestoring, setIsRestoring] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [visibleLimit, setVisibleLimit] = useState(20);
 
   const reload = () => {
     setEntries(uid ? listFilteredVersionHistory(uid, { moduleFilter, searchQuery }) : []);
   };
 
   useEffect(() => {
+    setVisibleLimit(20);
     reload();
   }, [uid, moduleFilter, searchQuery]);
 
@@ -250,7 +252,7 @@ export const VersionHistoryView: React.FC<VersionHistoryViewProps> = ({
             </div>
           ) : (
             <div className="space-y-2.5">
-              {entries.map((entry) => {
+              {entries.slice(0, visibleLimit).map((entry) => {
                 const recordName =
                   entry.recordName ||
                   extractRecordDisplayName(entry.moduleName, entry.recordId, entry.snapshot);
@@ -312,6 +314,24 @@ export const VersionHistoryView: React.FC<VersionHistoryViewProps> = ({
                   </div>
                 );
               })}
+              {entries.length > visibleLimit && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    playTapSound();
+                    setVisibleLimit((prev) => prev + 20);
+                  }}
+                  className="w-full min-h-[42px] py-2.5 px-4 rounded-xl neu-btn text-xs font-extrabold text-[#2455C5] dark:text-[#7BA5FF] cursor-pointer"
+                >
+                  {p(
+                    `Show More (${entries.length - visibleLimit} remaining)`,
+                    `और दिखाएँ (${entries.length - visibleLimit} शेष)`,
+                    `अउर देखीं (${entries.length - visibleLimit} बाकी)`,
+                    `आओर देखू (${entries.length - visibleLimit} शेष)`,
+                    `थप हेर्नुहोस् (${localizeNumberString(entries.length - visibleLimit, language)} बाँकी)`
+                  )}
+                </button>
+              )}
             </div>
           )}
         </>

@@ -149,6 +149,20 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     };
 
     if (!ver.isPhoneLocked && draftPhone.trim()) {
+      const cleanedDigits = draftPhone.replace(/\D/g, '');
+      if (cleanedDigits.length < 7 || cleanedDigits.length > 15) {
+        setIdentitySaving(false);
+        setIdentityError(
+          p(
+            'Please enter a valid phone number (7-15 digits).',
+            'कृपया सही मोबाइल नंबर दर्ज करें (7-15 अंक)।',
+            'कृपया सही मोबाइल नंबर डालीं (7-15 अंक)।',
+            'कृपया सही मोबाइल नंबर लिखू (7-15 अंक)।',
+            'कृपया सही मोबाइल नम्बर लेख्नुहोस् (७-१५ अंक)।'
+          )
+        );
+        return;
+      }
       payload.phoneNumber = normalizePhoneNumber(draftDialCode, draftPhone.trim());
     }
 
@@ -280,6 +294,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                   <img
                     src={activePhotoPreview}
                     alt={displayName}
+                    loading="lazy"
+                    decoding="async"
                     className="w-full h-full object-cover rounded-full"
                     onError={() => setPhotoLoadFailed(true)}
                   />
@@ -493,7 +509,10 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                     <input
                       type="text"
                       value={draftName}
-                      onChange={(e) => setDraftName(e.target.value)}
+                      onChange={(e) => {
+                        setDraftName(e.target.value);
+                        setIdentityError(null);
+                      }}
                       placeholder={p('Enter your name or shop name', 'अपना नाम या दुकान का नाम लिखें', 'आपन नाम भा दुकान के नाम लिखीं', 'अपन नाम वा दोकानक नाम लिखू', 'आफ्नो नाम वा पसलको नाम लेख्नुहोस्')}
                       className="w-full h-10 px-3 rounded-lg border border-[#E4EAF2] dark:border-[#22314F] bg-[#F7F9FC] dark:bg-[#0D1526] text-xs font-semibold text-[#172B4D] dark:text-[#EFF4FB] focus:border-[#155EEF] outline-none"
                     />
@@ -513,7 +532,10 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                       <div className="flex gap-1.5">
                         <select
                           value={draftDialCode}
-                          onChange={(e) => setDraftDialCode(e.target.value)}
+                          onChange={(e) => {
+                            setDraftDialCode(e.target.value);
+                            setIdentityError(null);
+                          }}
                           className="h-10 px-2 rounded-lg border border-[#E4EAF2] dark:border-[#22314F] bg-[#F7F9FC] dark:bg-[#0D1526] text-xs font-semibold text-[#172B4D] dark:text-[#EFF4FB] outline-none"
                         >
                           {COUNTRY_CODES.map((c) => (
@@ -525,7 +547,10 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                         <input
                           type="tel"
                           value={draftPhone}
-                          onChange={(e) => setDraftPhone(e.target.value)}
+                          onChange={(e) => {
+                            setDraftPhone(e.target.value);
+                            setIdentityError(null);
+                          }}
                           placeholder={p('Enter mobile number', 'मोबाइल नंबर दर्ज करें', 'मोबाइल नंबर डालीं', 'मोबाइल नंबर लिखू', 'मोबाइल नम्बर लेख्नुहोस्')}
                           className="flex-1 h-10 px-3 rounded-lg border border-[#E4EAF2] dark:border-[#22314F] bg-[#F7F9FC] dark:bg-[#0D1526] text-xs font-semibold text-[#172B4D] dark:text-[#EFF4FB] focus:border-[#155EEF] outline-none tabular-nums"
                         />
@@ -541,7 +566,10 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                     <input
                       type="text"
                       value={draftAddress}
-                      onChange={(e) => setDraftAddress(e.target.value)}
+                      onChange={(e) => {
+                        setDraftAddress(e.target.value);
+                        setIdentityError(null);
+                      }}
                       placeholder={p('Village / City / Shop Address', 'गाँव / शहर / दुकान का पता', 'गाँव / शहर / दुकान के पता', 'गाम / शहर / दोकान के पता', 'गाउँ / सहर / पसलको ठेगाना')}
                       className="w-full h-10 px-3 rounded-lg border border-[#E4EAF2] dark:border-[#22314F] bg-[#F7F9FC] dark:bg-[#0D1526] text-xs font-semibold text-[#172B4D] dark:text-[#EFF4FB] focus:border-[#155EEF] outline-none"
                     />

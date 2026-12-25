@@ -96,11 +96,11 @@ function migrateLegacyIfPresent(legacyKey: string, newKey: string) {
 }
 
 export function getStoredLanguage(): Language {
-  if (typeof window === 'undefined') return 'hi';
+  if (typeof window === 'undefined') return 'en';
   migrateLegacyIfPresent('ghaule_lang', getKey(BASE_KEYS.LANGUAGE));
   return (localStorage.getItem(getKey(BASE_KEYS.LANGUAGE)) as Language) ||
     (localStorage.getItem('ghaule_lang') as Language) ||
-    'hi';
+    'en';
 }
 
 export function setStoredLanguage(lang: Language): void {
@@ -494,32 +494,58 @@ export function saveByajLedgerEntry(
 
   if (id) {
     const existing = entries.find((e) => e.id === id);
-    const prevHistory: ByajEditLog[] = Array.isArray(existing?.editHistory)
-      ? existing.editHistory
-      : Array.isArray(entry.editHistory)
-      ? entry.editHistory
-      : [];
-    const changes = existing ? buildByajEditChanges(existing, entry) : [];
-    const nextHistory: ByajEditLog[] =
-      changes.length > 0
+    if (existing) {
+      // Saved Byaj accounts are immutable after creation: only new photos may be appended.
+      const existingPhotos = [
+        ...(existing.photoUrl ? [existing.photoUrl] : []),
+        ...(Array.isArray(existing.attachments) ? existing.attachments : []),
+      ].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+      const incomingPhotos = [
+        ...(entry.photoUrl ? [entry.photoUrl] : []),
+        ...(Array.isArray(entry.attachments) ? entry.attachments : []),
+      ].filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+      const mergedPhotos = Array.from(new Set([...existingPhotos, ...incomingPhotos]));
+      const prevHistory: ByajEditLog[] = Array.isArray(existing.editHistory)
+        ? existing.editHistory
+        : [];
+      const photoAdded = mergedPhotos.length > existingPhotos.length;
+      const nextHistory: ByajEditLog[] = photoAdded
         ? [
             {
               id: `edit_${now}_${Math.random().toString(36).substr(2, 4)}`,
               editedAt: now,
-              changes,
+              changes: [
+                {
+                  field: 'photos',
+                  oldValue: String(existingPhotos.length),
+                  newValue: String(mergedPhotos.length),
+                },
+              ],
             },
             ...prevHistory,
           ]
         : prevHistory;
 
+      updatedEntry = {
+        ...existing,
+        photoUrl: mergedPhotos[0] || undefined,
+        attachments: mergedPhotos.length > 0 ? mergedPhotos : undefined,
+        ...(nextHistory.length > 0 ? { editHistory: nextHistory } : {}),
+        updatedAt: now,
+      };
+      const updated = entries.map((e) => (e.id === id ? updatedEntry : e));
+      localStorage.setItem(getKey(BASE_KEYS.BYAJ_LEDGER), JSON.stringify(updated));
+      persistRecordForActiveUser('savedRecords', updatedEntry.id, updatedEntry, 'set');
+      return updatedEntry;
+    }
+
     const draft: ByajLedgerEntry = {
       ...entry,
-      ...(nextHistory.length > 0 ? { editHistory: nextHistory } : {}),
       autoAddDaily,
       autoAddTime,
       pausedAtDate: undefined,
       id,
-      createdAt: existing ? existing.createdAt : now,
+      createdAt: now,
       updatedAt: now,
     };
     const m = calculateByajEntryMetrics(draft, nowDate);
@@ -529,7 +555,7 @@ export function saveByajLedgerEntry(
       autoAccruedDays: m.totalDays,
       autoAccruedInterest: m.totalAccruedInterest,
     };
-    const updated = entries.map((e) => (e.id === id ? updatedEntry : e));
+    const updated = [updatedEntry, ...entries];
     localStorage.setItem(getKey(BASE_KEYS.BYAJ_LEDGER), JSON.stringify(updated));
   } else {
     const draft: ByajLedgerEntry = {
@@ -554,6 +580,65 @@ export function saveByajLedgerEntry(
 
   persistRecordForActiveUser('savedRecords', updatedEntry.id, updatedEntry, 'set');
 
+  return updatedEntry;
+}
+
+export function addByajPhotos(
+  entryId: string,
+  newPhotos: string[]
+): ByajLedgerEntry | null {
+  const cleanIncoming = (Array.isArray(newPhotos) ? newPhotos : []).filter(
+    (src): src is string => typeof src === 'string' && src.trim().length > 0
+  );
+  if (cleanIncoming.length === 0) return null;
+
+  const entries = getStoredByajLedger();
+  const existing = entries.find((e) => e.id === entryId);
+  if (!existing) return null;
+
+  const existingPhotos = Array.from(
+    new Set(
+      [
+        ...(existing.photoUrl ? [existing.photoUrl] : []),
+        ...(Array.isArray(existing.attachments) ? existing.attachments : []),
+      ].filter((src): src is string => typeof src === 'string' && src.trim().length > 0)
+    )
+  );
+  const mergedPhotos = Array.from(new Set([...existingPhotos, ...cleanIncoming]));
+  if (mergedPhotos.length === existingPhotos.length) {
+    return existing;
+  }
+
+  const now = Date.now();
+  const prevHistory: ByajEditLog[] = Array.isArray(existing.editHistory)
+    ? existing.editHistory
+    : [];
+  const nextHistory: ByajEditLog[] = [
+    {
+      id: `edit_${now}_${Math.random().toString(36).substr(2, 4)}`,
+      editedAt: now,
+      changes: [
+        {
+          field: 'photos',
+          oldValue: String(existingPhotos.length),
+          newValue: String(mergedPhotos.length),
+        },
+      ],
+    },
+    ...prevHistory,
+  ];
+
+  const updatedEntry: ByajLedgerEntry = {
+    ...existing,
+    photoUrl: mergedPhotos[0] || undefined,
+    attachments: mergedPhotos,
+    editHistory: nextHistory,
+    updatedAt: now,
+  };
+
+  const updated = entries.map((e) => (e.id === entryId ? updatedEntry : e));
+  localStorage.setItem(getKey(BASE_KEYS.BYAJ_LEDGER), JSON.stringify(updated));
+  persistRecordForActiveUser('savedRecords', updatedEntry.id, updatedEntry, 'set');
   return updatedEntry;
 }
 

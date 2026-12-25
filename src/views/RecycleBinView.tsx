@@ -92,6 +92,11 @@ export const RecycleBinView: React.FC<RecycleBinViewProps> = ({
   const [confirmEmptyOpen, setConfirmEmptyOpen] = useState(false);
   const [conflictState, setConflictState] = useState<ConflictDialogState | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [visibleLimit, setVisibleLimit] = useState(20);
+
+  useEffect(() => {
+    setVisibleLimit(20);
+  }, [searchQuery, moduleFilter, dateFilter, exactDate]);
 
   const reloadItems = () => {
     setItems(getRecycleBinItems({ uid: activeUid }));
@@ -573,7 +578,7 @@ export const RecycleBinView: React.FC<RecycleBinViewProps> = ({
         </section>
       ) : (
         <ul className="space-y-3" data-testid="recycle-bin-list">
-          {filteredItems.map((item) => {
+          {filteredItems.slice(0, visibleLimit).map((item) => {
             const retention = getRemainingRetentionInfo(item, nowMs);
             const isBusy = busyRecordId === item.recordId || busyRecordId === '__all__';
             const childCount = item.cascadeChildren?.length || 0;
@@ -749,6 +754,26 @@ export const RecycleBinView: React.FC<RecycleBinViewProps> = ({
               </li>
             );
           })}
+          {filteredItems.length > visibleLimit && (
+            <li>
+              <button
+                type="button"
+                onClick={() => {
+                  playTapSound();
+                  setVisibleLimit((prev) => prev + 20);
+                }}
+                className="w-full min-h-[42px] py-2.5 px-4 rounded-xl neu-btn text-xs font-extrabold text-[#2455C5] dark:text-[#7BA5FF] cursor-pointer"
+              >
+                {pick5(language, {
+                  en: `Show More (${filteredItems.length - visibleLimit} remaining)`,
+                  hi: `और दिखाएँ (${filteredItems.length - visibleLimit} शेष)`,
+                  bho: `अउर देखीं (${filteredItems.length - visibleLimit} बाकी)`,
+                  mai: `आओर देखू (${filteredItems.length - visibleLimit} शेष)`,
+                  ne: `थप हेर्नुहोस् (${localizeNumberString(filteredItems.length - visibleLimit, language)} बाँकी)`,
+                })}
+              </button>
+            </li>
+          )}
         </ul>
       )}
 

@@ -31,6 +31,7 @@ const STATIC_VIEWS = new Set([
   'backup_restore',
   'data_migration',
   'settings',
+  'privacy',
   'hamro_pasal',
   'admin_panel',
 ]);

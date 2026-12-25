@@ -24,6 +24,9 @@ import { ShopProfile, MenuItemOrProduct } from '../types';
 import { pasalStorage } from '../storage/pasalStorage';
 import { playTapSound, playSuccessSound } from '../../utils/audio';
 import { ConfirmDialog } from '../../components/common/ConfirmDialog';
+import { LazyImage } from '../../components/common/LazyImage';
+import { convertImageToWebP } from '../../utils/imageOptimizer';
+import { useDuplicateSubmitGuard } from '../../utils/formValidation';
 
 interface ProductInventoryViewProps {
   shop: ShopProfile;
@@ -50,6 +53,8 @@ export const ProductInventoryView: React.FC<ProductInventoryViewProps> = ({ shop
   const [isAvailable, setIsAvailable] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [deleteProductTarget, setDeleteProductTarget] = useState<MenuItemOrProduct | null>(null);
+  const [visibleCount, setVisibleCount] = useState<number>(20);
+  const { isSubmitting: isSavingProduct, runGuarded: runGuardedSaveProduct } = useDuplicateSubmitGuard();
 
   useEffect(() => {
     const unsub = pasalStorage.subscribe(() => {
@@ -57,6 +62,10 @@ export const ProductInventoryView: React.FC<ProductInventoryViewProps> = ({ shop
     });
     return unsub;
   }, [shop.id]);
+
+  useEffect(() => {
+    setVisibleCount(20);
+  }, [selectedCategory, searchQuery]);
 
   const categories = ['All', ...Array.from(new Set(products.map((p) => p.category)))];
 
@@ -68,6 +77,7 @@ export const ProductInventoryView: React.FC<ProductInventoryViewProps> = ({ shop
       p.category.toLowerCase().includes(searchQuery.toLowerCase());
     return matchesCat && matchesQ;
   });
+  const paginatedProducts = filteredProducts.slice(0, visibleCount);
 
   const handleOpenAddModal = () => {
     playTapSound();
@@ -122,6 +132,7 @@ export const ProductInventoryView: React.FC<ProductInventoryViewProps> = ({ shop
 
   const handleSaveProduct = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingProduct) return;
     if (!name.trim()) {
       setError('कृपया परिकार वा सामानको नाम लेख्नुहोस्');
       return;
@@ -132,28 +143,30 @@ export const ProductInventoryView: React.FC<ProductInventoryViewProps> = ({ shop
       return;
     }
 
-    const costPrice = parseFloat(costPriceStr) || Math.round(price * 0.6);
-    const stockQty = parseInt(stockQtyStr, 10) || 99;
+    void runGuardedSaveProduct(() => {
+      const costPrice = parseFloat(costPriceStr) || Math.round(price * 0.6);
+      const stockQty = parseInt(stockQtyStr, 10) || 99;
 
-    const toSave: MenuItemOrProduct = {
-      id: editingProduct ? editingProduct.id : 'item_' + Date.now(),
-      shopId: shop.id,
-      name: name.trim(),
-      category: category.trim() || 'General',
-      price,
-      costPrice,
-      unit: unit.trim() || 'pcs',
-      stockQty,
-      imageUrl: imageUrl.trim() || undefined,
-      description: description.trim() || undefined,
-      isAvailable,
-      createdAt: editingProduct ? editingProduct.createdAt : Date.now(),
-      updatedAt: Date.now(),
-    };
+      const toSave: MenuItemOrProduct = {
+        id: editingProduct ? editingProduct.id : 'item_' + Date.now(),
+        shopId: shop.id,
+        name: name.trim(),
+        category: category.trim() || 'General',
+        price,
+        costPrice,
+        unit: unit.trim() || 'pcs',
+        stockQty,
+        imageUrl: imageUrl.trim() || undefined,
+        description: description.trim() || undefined,
+        isAvailable,
+        createdAt: editingProduct ? editingProduct.createdAt : Date.now(),
+        updatedAt: Date.now(),
+      };
 
-    pasalStorage.saveProduct(toSave);
-    playSuccessSound();
-    setIsModalOpen(false);
+      pasalStorage.saveProduct(toSave);
+      playSuccessSound();
+      setIsModalOpen(false);
+    });
   };
 
   return (
@@ -211,7 +224,7 @@ export const ProductInventoryView: React.FC<ProductInventoryViewProps> = ({ shop
 
       {/* Products & Food List */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        {filteredProducts.map((p) => (
+        {paginatedProducts.map((p) => (
           <div
             key={p.id}
             className="p-3.5 rounded-2xl bg-white dark:bg-[#111B2E] border border-[#E4EAF2] dark:border-[#22314F] flex items-center justify-between gap-3"
@@ -219,7 +232,7 @@ export const ProductInventoryView: React.FC<ProductInventoryViewProps> = ({ shop
             <div className="flex items-center gap-3 min-w-0">
               <div className="w-14 h-14 rounded-xl bg-[#F7F9FC] dark:bg-[#17243D] overflow-hidden flex items-center justify-center flex-shrink-0 border border-[#E4EAF2] dark:border-[#22314F]">
                 {p.imageUrl ? (
-                  <img src={p.imageUrl} alt={p.name} className="w-full h-full object-cover" />
+                  <LazyImage src={p.imageUrl} alt={p.name} className="w-full h-full object-cover" />
                 ) : (
                   <span className="text-2xl">🍲</span>
                 )}
@@ -276,6 +289,21 @@ export const ProductInventoryView: React.FC<ProductInventoryViewProps> = ({ shop
         ))}
       </div>
 
+      {filteredProducts.length > visibleCount && (
+        <div className="flex justify-center pt-1">
+          <button
+            type="button"
+            onClick={() => {
+              playTapSound();
+              setVisibleCount((prev) => prev + 20);
+            }}
+            className="min-h-[40px] px-4 py-2 rounded-xl bg-white dark:bg-[#111B2E] border border-[#D5DFEE] dark:border-[#293A5C] text-xs font-extrabold text-[#155EEF] dark:text-[#93C5FD] hover:bg-[#EFF4FF] dark:hover:bg-[#17243D] transition cursor-pointer"
+          >
+            थप हेर्नुहोस् ({filteredProducts.length - visibleCount} बाँकी)
+          </button>
+        </div>
+      )}
+
       {/* Add / Edit Modal */}
       {isModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/60">
@@ -300,7 +328,10 @@ export const ProductInventoryView: React.FC<ProductInventoryViewProps> = ({ shop
                 <input
                   type="text"
                   value={name}
-                  onChange={(e) => setName(e.target.value)}
+                  onChange={(e) => {
+                    setName(e.target.value);
+                    setError(null);
+                  }}
                   placeholder="उदा: Buff Momo / Chicken Khana"
                   className="w-full min-h-[40px] bg-[#F7F9FC] dark:bg-[#17243D] border border-[#D5DFEE] dark:border-[#293A5C] rounded-xl p-2.5 text-xs font-bold text-[#172B4D] dark:text-[#EFF4FB] outline-none focus:border-[#155EEF] dark:focus:border-[#3B82F6]"
                 />
@@ -337,7 +368,10 @@ export const ProductInventoryView: React.FC<ProductInventoryViewProps> = ({ shop
                   <input
                     type="number"
                     value={priceStr}
-                    onChange={(e) => setPriceStr(e.target.value)}
+                    onChange={(e) => {
+                      setPriceStr(e.target.value);
+                      setError(null);
+                    }}
                     placeholder="250"
                     className="w-full min-h-[40px] bg-[#F7F9FC] dark:bg-[#17243D] border border-[#D5DFEE] dark:border-[#293A5C] rounded-xl p-2.5 text-xs font-black text-[#155EEF] dark:text-[#93C5FD] tabular-nums outline-none focus:border-[#155EEF] dark:focus:border-[#3B82F6]"
                   />
@@ -359,16 +393,18 @@ export const ProductInventoryView: React.FC<ProductInventoryViewProps> = ({ shop
                 <input
                   type="file"
                   accept="image/*"
-                  onChange={(e) => {
+                  onChange={async (e) => {
                     const file = e.target.files?.[0];
+                    e.target.value = '';
                     if (!file) return;
-                    const reader = new FileReader();
-                    reader.onload = () => {
-                      if (typeof reader.result === 'string') {
-                        setImageUrl(reader.result);
-                      }
-                    };
-                    reader.readAsDataURL(file);
+                    const result = await convertImageToWebP(file, {
+                      maxWidth: 800,
+                      maxHeight: 800,
+                      quality: 0.82,
+                    });
+                    if (result.dataUri) {
+                      setImageUrl(result.dataUri);
+                    }
                   }}
                   className="w-full min-h-[38px] bg-[#F7F9FC] dark:bg-[#17243D] border border-[#D5DFEE] dark:border-[#293A5C] rounded-xl p-2 text-xs text-[#172B4D] dark:text-[#EFF4FB] outline-none focus:border-[#155EEF] dark:focus:border-[#3B82F6]"
                 />
@@ -400,7 +436,8 @@ export const ProductInventoryView: React.FC<ProductInventoryViewProps> = ({ shop
               <div className="pt-2 flex items-center gap-2">
                 <button
                   type="submit"
-                  className="flex-1 min-h-[42px] py-2.5 px-4 rounded-xl bg-[#155EEF] dark:bg-[#2563EB] hover:bg-[#1249C4] dark:hover:bg-[#1D4ED8] active:scale-95 text-white font-extrabold text-xs transition cursor-pointer"
+                  disabled={isSavingProduct}
+                  className="flex-1 min-h-[42px] py-2.5 px-4 rounded-xl bg-[#155EEF] dark:bg-[#2563EB] hover:bg-[#1249C4] dark:hover:bg-[#1D4ED8] active:scale-95 text-white font-extrabold text-xs transition cursor-pointer disabled:opacity-60"
                 >
                   सुरक्षित गर्नुहोस् (Save)
                 </button>

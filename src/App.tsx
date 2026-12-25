@@ -8,7 +8,6 @@ import { lazyWithRetry } from './utils/lazyWithRetry';
 import { Lock, Fingerprint, ShieldCheck, Wrench, Sparkles, RefreshCw } from 'lucide-react';
 import { Language, Currency, UserProfile, ToolCategory, ProtectedAppConfig } from './types';
 import {
-  getStoredLanguage,
   setStoredLanguage,
   getStoredCurrency,
   setStoredCurrency,
@@ -41,7 +40,8 @@ import { Header } from './components/Header';
 import { BottomNav } from './components/BottomNav';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { FriendlyErrorBanner } from './components/FriendlyErrorBanner';
-import { sanitizeUserFacingMessage } from './utils/errorSystem';
+import { installGlobalErrorHandlers, sanitizeUserFacingMessage } from './utils/errorSystem';
+import { incrementSessionCrashCount, startClientPerfMonitoring } from './utils/perfMonitor';
 import { HomeView } from './views/HomeView';
 import { WelcomeSplash, WELCOME_SHOWN_SESSION_KEY } from './components/WelcomeSplash';
 import { playTapSound } from './utils/audio';
@@ -70,6 +70,8 @@ import { runSafeMdmSchemaMigration } from './utils/schemaMigration';
 import { syncEngine } from './firebase/syncEngine';
 import { keyEscrowManager } from './security/keyEscrowManager';
 import { resumePendingAccountDeletionIfAny } from './utils/accountDataDeletion';
+import { getPathForView, resolveRouteFromLocation } from './seo/seoConfig';
+import { useSeoMeta } from './seo/useSeoMeta';
 import './utils/androidBridge';
 
 // Core tab & top calculator loaders (idle-preloaded after splash for instant first-tap opening)
@@ -117,6 +119,8 @@ const SyncStatusModal = lazyWithRetry(() => import('./components/SyncStatusModal
 const DeviceLimitModal = lazyWithRetry(() => import('./components/DeviceLimitModal').then((m) => ({ default: m.DeviceLimitModal })));
 const NewPhoneRestoreModal = lazyWithRetry(() => import('./components/NewPhoneRestoreModal').then((m) => ({ default: m.NewPhoneRestoreModal })));
 const PasalMainView = lazyWithRetry(() => import('./hamroPasal/views/PasalMainView').then((m) => ({ default: m.PasalMainView })));
+const NotFoundView = lazyWithRetry(() => import('./views/NotFoundView').then((m) => ({ default: m.NotFoundView })));
+const PrivacyPolicyView = lazyWithRetry(() => import('./views/PrivacyPolicyView').then((m) => ({ default: m.PrivacyPolicyView })));
 
 export default function App() {
   const allowAdminPlatform = isAdminAccessEnabledInCurrentPlatform();
@@ -131,8 +135,23 @@ export default function App() {
     });
   }
 
-  const [currentView, setCurrentView] = useState<string>(() =>
-    initialAdminRoute ? 'admin_panel' : initialNavSessionRef.current!.currentView
+  const initialUrlRoute =
+    typeof window !== 'undefined' && !isAndroidNativeWebView()
+      ? resolveRouteFromLocation(window.location.pathname, window.location.search)
+      : null;
+
+  const [currentView, setCurrentView] = useState<string>(() => {
+    if (initialAdminRoute) return 'admin_panel';
+    if (initialUrlRoute && window.location.pathname !== '/' && window.location.pathname !== '/index.html') {
+      if (initialUrlRoute.view === 'admin_panel' && !allowAdminPlatform) {
+        return 'not_found';
+      }
+      return initialUrlRoute.view;
+    }
+    return initialNavSessionRef.current!.currentView;
+  });
+  const [initialToolsSearchQuery, setInitialToolsSearchQuery] = useState<string>(
+    () => initialUrlRoute?.searchQuery || ''
   );
   const [isAdminVerified, setIsAdminVerified] = useState<boolean>(() => superAdminAuth.isSessionValid());
   const [isCheckingAdmin, setIsCheckingAdmin] = useState<boolean>(false);
@@ -140,7 +159,12 @@ export default function App() {
   const [goldSilverInitialMetal, setGoldSilverInitialMetal] = useState<'gold' | 'silver'>(
     () => initialNavSessionRef.current!.goldSilverInitialMetal
   );
-  const [language, setLanguage] = useState<Language>(getStoredLanguage());
+  const [language, setLanguage] = useState<Language>(() => {
+    setStoredLanguage('en');
+    return 'en';
+  });
+  const activeLanguageRef = useRef<Language>(language);
+  activeLanguageRef.current = language;
   const [currency, setCurrency] = useState<Currency>(getStoredCurrency());
   const [pinnedIds, setPinnedIds] = useState<string[]>(getStoredPinnedTools());
   const [recentIds, setRecentIds] = useState<string[]>(getStoredRecentTools());
@@ -197,10 +221,26 @@ export default function App() {
     const active = authManager.getCurrentUser();
     if (active && !active.isGuest) {
       await authManager.logout();
-      showToast('सफलतापूर्वक लॉगआउट हो गया। आपका डेटा सुरक्षित है।');
+      showToast(
+        pick5(language, {
+          en: 'Signed out successfully. Your data is safe.',
+          hi: 'सफलतापूर्वक लॉगआउट हो गया। आपका डेटा सुरक्षित है।',
+          ne: 'सफलतापूर्वक लगआउट भयो। तपाईंको डेटा सुरक्षित छ।',
+          bho: 'सफलतापूर्वक लॉगआउट भइल। रउआ डेटा सुरक्षित बा।',
+          mai: 'सफलतापूर्वक लॉगआउट भेल। अहाँक डेटा सुरक्षित अछि।',
+        })
+      );
     } else {
       // Guest user: never wipe local data silently; open Login/Switch Account screen safely
-      showToast('खाता बदलने के लिए लॉगिन चुनें। आपका डेटा सुरक्षित है।');
+      showToast(
+        pick5(language, {
+          en: 'Sign in to switch accounts. Your data is safe.',
+          hi: 'खाता बदलने के लिए लॉगिन चुनें। आपका डेटा सुरक्षित है।',
+          ne: 'खाता फेर्न लगइन छान्नुहोस्। तपाईंको डेटा सुरक्षित छ।',
+          bho: 'खाता बदले खातिर लॉगिन चुनीं। रउआ डेटा सुरक्षित बा।',
+          mai: 'खाता बदलबाक लेल लॉगिन चुनू। अहाँक डेटा सुरक्षित अछि।',
+        })
+      );
     }
     setIsProfileModalOpen(false);
     setIsDrawerOpen(false);
@@ -214,6 +254,10 @@ export default function App() {
   useEffect(() => {
     disableSensitiveProductionLogs();
     appLockManager.applyNativeScreenSecurityOnLaunch();
+    installGlobalErrorHandlers();
+    const onWindowCrash = () => incrementSessionCrashCount();
+    window.addEventListener('error', onWindowCrash);
+    const stopPerfMonitoring = startClientPerfMonitoring();
     const startupTimer = setTimeout(() => {
       const runCloudBootSync = () => {
         appConfigManager.startCloudSync();
@@ -289,7 +333,7 @@ export default function App() {
         setPinnedIds(getStoredPinnedTools());
         setRecentIds(getStoredRecentTools());
         setCurrency(getStoredCurrency());
-        setLanguage(getStoredLanguage());
+        setStoredLanguage(activeLanguageRef.current);
         setAccountEpoch(Date.now());
         setDeviceLimitConflict(
           resolvedUser && !resolvedUser.isGuest ? getPendingDeviceLimitConflict(resolvedUser.uid) : null
@@ -412,6 +456,8 @@ export default function App() {
     return () => {
       clearTimeout(startupTimer);
       clearInterval(milkAutoAddInterval);
+      stopPerfMonitoring();
+      window.removeEventListener('error', onWindowCrash);
       window.removeEventListener('online', handleOnlineRecovery);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       unsubConfig();
@@ -452,16 +498,21 @@ export default function App() {
 
   // Persist current tool/view and navigation history across temporary interruptions
   useEffect(() => {
-    persistNavigationSession({
-      currentView,
-      navHistory,
-      goldSilverInitialMetal,
-      toolsCategoryFilter,
-      ownerUid: user?.uid || null,
-      updatedAt: Date.now(),
-    });
+    if (currentView !== 'not_found') {
+      persistNavigationSession({
+        currentView,
+        navHistory,
+        goldSilverInitialMetal,
+        toolsCategoryFilter,
+        ownerUid: user?.uid || null,
+        updatedAt: Date.now(),
+      });
+    }
     admobConfigManager.notifyScreen(currentView);
   }, [currentView, navHistory, goldSilverInitialMetal, toolsCategoryFilter, user?.uid]);
+
+  // Synchronize page-specific SEO metadata, canonical URL, robots & JSON-LD
+  useSeoMeta(currentView, language);
 
   // Global full-APK + saved-data language translation
   useGlobalLanguageTranslator(language);
@@ -556,6 +607,13 @@ export default function App() {
       const next = popNavigationView(navStateRef.current);
       setNavHistory(next.navHistory);
       setCurrentView(next.currentView);
+      if (!isAndroidNativeWebView()) {
+        try {
+          window.history.replaceState({ ghauleView: next.currentView }, '', getPathForView(next.currentView));
+        } catch {
+          // ignore history error
+        }
+      }
       window.scrollTo({ top: 0, behavior: 'instant' });
     },
   };
@@ -578,12 +636,12 @@ export default function App() {
       return false;
     };
 
-    const handlePopState = () => {
+    const handlePopState = (event: PopStateEvent) => {
       if (isAndroidNativeWebView()) return;
       const ctx = backContextRef.current;
       if (ctx.closeTopModalIfOpen()) {
         try {
-          window.history.pushState({ ghauleView: ctx.currentView }, '');
+          window.history.pushState({ ghauleView: ctx.currentView }, '', getPathForView(ctx.currentView));
         } catch {
           // ignore history error
         }
@@ -593,15 +651,24 @@ export default function App() {
       const notCancelled = window.dispatchEvent(ev);
       if (!notCancelled || ev.defaultPrevented) {
         try {
-          window.history.pushState({ ghauleView: ctx.currentView }, '');
+          window.history.pushState({ ghauleView: ctx.currentView }, '', getPathForView(ctx.currentView));
         } catch {
           // ignore history error
         }
         return;
       }
-      if (ctx.currentView !== 'home') {
-        ctx.goBack();
+      const stateView = (event.state as { ghauleView?: string } | null)?.ghauleView;
+      if (stateView) {
+        setCurrentView(stateView);
+        window.scrollTo({ top: 0, behavior: 'instant' });
+        return;
       }
+      const resolved = resolveRouteFromLocation(window.location.pathname, window.location.search);
+      setCurrentView(resolved.view);
+      if (resolved.searchQuery !== undefined) {
+        setInitialToolsSearchQuery(resolved.searchQuery || '');
+      }
+      window.scrollTo({ top: 0, behavior: 'instant' });
     };
 
     window.addEventListener('popstate', handlePopState);
@@ -685,11 +752,27 @@ export default function App() {
     if (!allowAdminPlatform) return;
     if (!user || user.isGuest) {
       setIsLoginModalOpen(true);
-      showToast('Admin Panel के लिए कृपया Google से लॉगिन करें।');
+      showToast(
+        pick5(language, {
+          en: 'Please sign in with Google to open Admin Panel.',
+          hi: 'Admin Panel के लिए कृपया Google से लॉगिन करें।',
+          ne: 'Admin Panel का लागि कृपया Google बाट लगइन गर्नुहोस्।',
+          bho: 'Admin Panel खातिर कृपया Google से लॉगिन करीं।',
+          mai: 'Admin Panel लेल कृपया Google सँ लॉगिन करू।',
+        })
+      );
       return;
     }
     if (!adminRoleManager.isAuthorizedAdminIdentity(user.email)) {
-      showToast('Access Denied: केवल अधिकृत Admin खाता ही खोल सकता है।');
+      showToast(
+        pick5(language, {
+          en: 'Access Denied: Only an authorized Admin account can open this.',
+          hi: 'Access Denied: केवल अधिकृत Admin खाता ही खोल सकता है।',
+          ne: 'Access Denied: केवल अधिकृत Admin खाताले मात्र खोल्न सक्छ।',
+          bho: 'Access Denied: केवल अधिकृत Admin खाता ही खोल सकेला।',
+          mai: 'Access Denied: केवल अधिकृत Admin खाता मात्र खोलि सकैत अछि।',
+        })
+      );
       return;
     }
     if (!isAdminVerified) {
@@ -713,9 +796,9 @@ export default function App() {
     const next = pushNavigationView(navStateRef.current, view);
     setNavHistory(next.navHistory);
     setCurrentView(next.currentView);
-    if (!isAndroidNativeWebView() && next.currentView !== 'home') {
+    if (!isAndroidNativeWebView()) {
       try {
-        window.history.pushState({ ghauleView: next.currentView }, '');
+        window.history.pushState({ ghauleView: next.currentView }, '', getPathForView(next.currentView));
       } catch {
         // ignore browser history errors
       }
@@ -727,6 +810,13 @@ export default function App() {
     const next = popNavigationView(navStateRef.current);
     setNavHistory(next.navHistory);
     setCurrentView(next.currentView);
+    if (!isAndroidNativeWebView()) {
+      try {
+        window.history.replaceState({ ghauleView: next.currentView }, '', getPathForView(next.currentView));
+      } catch {
+        // ignore browser history errors
+      }
+    }
     window.scrollTo({ top: 0, behavior: 'instant' });
   };
 
@@ -828,6 +918,10 @@ export default function App() {
               ? language === 'en'
                 ? 'Milk Hisab'
                 : 'दूध हिसाब'
+              : currentView === 'privacy'
+              ? 'Privacy Policy'
+              : currentView === 'not_found'
+              ? '404 – Page Not Found'
               : currentView === 'notebook_car'
               ? pick5(language, {
                   en: 'Car Booking',
@@ -1001,6 +1095,7 @@ export default function App() {
                 currency={currency}
                 pinnedIds={pinnedIds}
                 initialCategory={toolsCategoryFilter}
+                initialSearchQuery={initialToolsSearchQuery}
                 onTogglePin={handleTogglePin}
                 onSelectTool={handleSelectTool}
                 onOpenHamroPasal={() => navigateTo('hamro_pasal')}
@@ -1105,6 +1200,22 @@ export default function App() {
                 user={user}
                 onBack={handleBack}
                 showToast={showToast}
+              />
+            )}
+
+            {currentView === 'privacy' && (
+              <PrivacyPolicyView
+                language={language}
+                onNavigateHome={() => navigateTo('home')}
+              />
+            )}
+
+            {currentView === 'not_found' && (
+              <NotFoundView
+                language={language}
+                onNavigateHome={() => navigateTo('home')}
+                onNavigateTools={() => navigateTo('tools')}
+                onSelectTool={(toolId) => handleSelectTool(toolId)}
               />
             )}
 

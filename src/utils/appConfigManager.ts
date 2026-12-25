@@ -51,6 +51,15 @@ export const DEFAULT_PROTECTED_CONFIG: ProtectedAppConfig = {
   features: {
     disabledToolIds: [],
     disabledCategories: [],
+    testingToolIds: [],
+    remoteConfigFlags: {
+      enableWebpOptimization: true,
+      enableLazyImageLoading: true,
+      enableCursorPagination: true,
+      paginationPageSize: 20,
+      enablePerfTelemetry: true,
+    },
+    auditHistory: [],
     disableHamroPasal: false,
     disableBankInvestment: false,
     updatedAt: 0,
@@ -131,6 +140,18 @@ class AppConfigManager {
         disabledCategories: Array.isArray(raw.features?.disabledCategories)
           ? raw.features.disabledCategories
           : base.features.disabledCategories,
+        testingToolIds: Array.isArray(raw.features?.testingToolIds)
+          ? raw.features.testingToolIds
+          : base.features.testingToolIds,
+        remoteConfigFlags: {
+          ...(base.features.remoteConfigFlags || {}),
+          ...((raw.features?.remoteConfigFlags && typeof raw.features.remoteConfigFlags === 'object')
+            ? raw.features.remoteConfigFlags
+            : {}),
+        },
+        auditHistory: Array.isArray(raw.features?.auditHistory)
+          ? raw.features.auditHistory.slice(0, 50)
+          : base.features.auditHistory,
       },
       securityPolicy: { ...base.securityPolicy, ...(raw.securityPolicy || {}) },
       backupPolicy: { ...base.backupPolicy, ...(raw.backupPolicy || {}) },
@@ -460,11 +481,46 @@ class AppConfigManager {
 
     const now = Date.now();
     const next = this.cloneConfig(this.config);
+    const prevFeatures = next.features;
+    const nextDisabledTools = updates.disabledToolIds ?? prevFeatures.disabledToolIds;
+    const nextDisabledCategories = updates.disabledCategories ?? prevFeatures.disabledCategories;
+    const nextTestingTools = updates.testingToolIds ?? prevFeatures.testingToolIds ?? [];
+    const nextRemoteFlags = updates.remoteConfigFlags
+      ? { ...(prevFeatures.remoteConfigFlags || {}), ...updates.remoteConfigFlags }
+      : prevFeatures.remoteConfigFlags || {};
+    const nextDisablePasal = updates.disableHamroPasal ?? prevFeatures.disableHamroPasal;
+    const nextDisableBank = updates.disableBankInvestment ?? prevFeatures.disableBankInvestment;
+
+    const changes: string[] = [];
+    if (nextDisablePasal !== prevFeatures.disableHamroPasal) {
+      changes.push(`Hamro Pasal=${nextDisablePasal ? 'DISABLED' : 'ENABLED'}`);
+    }
+    if (nextDisabledTools.length !== prevFeatures.disabledToolIds.length) {
+      changes.push(`disabledToolIds=${nextDisabledTools.length}`);
+    }
+    if (nextTestingTools.length !== (prevFeatures.testingToolIds || []).length) {
+      changes.push(`testingToolIds=${nextTestingTools.length}`);
+    }
+    if (updates.remoteConfigFlags) {
+      changes.push(`remoteFlags=${Object.keys(updates.remoteConfigFlags).join(',')}`);
+    }
+
+    const auditEntry = {
+      id: `ff_${now}_${Math.random().toString(36).slice(2, 6)}`,
+      changedAt: now,
+      changedBy: authCheck.actorEmail,
+      summary: changes.length > 0 ? changes.join(' | ') : 'Updated feature availability',
+      changes,
+    };
+
     next.features = {
-      disabledToolIds: updates.disabledToolIds ?? next.features.disabledToolIds,
-      disabledCategories: updates.disabledCategories ?? next.features.disabledCategories,
-      disableHamroPasal: updates.disableHamroPasal ?? next.features.disableHamroPasal,
-      disableBankInvestment: updates.disableBankInvestment ?? next.features.disableBankInvestment,
+      disabledToolIds: nextDisabledTools,
+      disabledCategories: nextDisabledCategories,
+      testingToolIds: nextTestingTools,
+      remoteConfigFlags: nextRemoteFlags,
+      auditHistory: [auditEntry, ...(prevFeatures.auditHistory || [])].slice(0, 50),
+      disableHamroPasal: nextDisablePasal,
+      disableBankInvestment: nextDisableBank,
       updatedAt: now,
       updatedBy: authCheck.actorEmail,
     };
@@ -474,7 +530,7 @@ class AppConfigManager {
 
     return this.persistUpdate(
       next,
-      `Updated feature flags (disabledTools=${next.features.disabledToolIds.length}, disabledCategories=${next.features.disabledCategories.length})`
+      `Updated feature flags (disabledTools=${next.features.disabledToolIds.length}, disabledCategories=${next.features.disabledCategories.length}, testingTools=${nextTestingTools.length})`
     );
   }
 

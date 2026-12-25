@@ -230,6 +230,17 @@ class AdminRoleManager {
     return this.activeSession?.sessionToken;
   }
 
+  public async getFreshAdminAuthToken(): Promise<string | null> {
+    if (!this.isAdmin()) return null;
+    const fbUser = auth?.currentUser;
+    if (!fbUser) return null;
+    try {
+      return await fbUser.getIdToken(false);
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Checks strictly in-memory verified session + expiration + exact Super Admin identity.
    */

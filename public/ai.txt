@@ -1,0 +1,31 @@
+# ai.txt for GAULE Calculator (https://gaulecalculator.com)
+# Specification: AI crawler permissions and discovery references
+
+User-Agent: *
+Allow: /
+Allow: /tools
+Allow: /tools/
+Allow: /privacy
+Allow: /hamro-pasal
+
+Disallow: /admin
+Disallow: /admin_panel
+Disallow: /admin-panel
+Disallow: /api/
+Disallow: /notebook
+Disallow: /notebook-dudh
+Disallow: /notebook-car
+Disallow: /history
+Disallow: /recycle-bin
+Disallow: /settings
+Disallow: /backup-restore
+Disallow: /connected-devices
+Disallow: /storage-monitor
+Disallow: /version-history
+Disallow: /data-manager
+Disallow: /data-migration
+Disallow: /shared-hisab
+Disallow: /shared/
+
+LLMs: https://gaulecalculator.com/llms.txt
+Sitemap: https://gaulecalculator.com/sitemap.xml

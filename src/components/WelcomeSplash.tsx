@@ -160,9 +160,9 @@ export const WelcomeSplash: React.FC<WelcomeSplashProps> = ({
         </div>
 
         <div className="space-y-2">
-          <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-white [text-wrap:balance]">
+          <p className="text-2xl sm:text-3xl font-extrabold tracking-tight text-white [text-wrap:balance]">
             {title}
-          </h1>
+          </p>
           <p className="text-sm font-medium text-[#DCE7FF] leading-relaxed max-w-xs mx-auto">
             {subtitle}
           </p>

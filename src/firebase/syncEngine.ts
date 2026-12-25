@@ -163,9 +163,54 @@ type DataUpdateCallback = (type: DataUpdateCategory) => void;
 const RETRY_DELAYS_MS = [5000, 15000, 30000, 60000];
 const SYNC_HEARTBEAT_INTERVAL_MS = 25000;
 const UPLOAD_CONCURRENCY = 4;
+const QUERY_BATCH_CONCURRENCY = 5;
 const FIRESTORE_PAGE_SIZE = 400;
 const LAST_PULL_PREFIX = 'ghaule_firebase_last_pull_v1_';
 const LAST_BACKUP_PREFIX = 'ghaule_firebase_last_backup_v1_';
+
+let firestoreReadOps = 0;
+let firestoreWriteOps = 0;
+let firestoreLatencyTotalMs = 0;
+let firestoreLatencySamples = 0;
+
+export function recordFirestoreOpMetric(kind: 'read' | 'write', durationMs: number): void {
+  if (kind === 'read') firestoreReadOps += 1;
+  else firestoreWriteOps += 1;
+  if (Number.isFinite(durationMs) && durationMs >= 0) {
+    firestoreLatencyTotalMs += durationMs;
+    firestoreLatencySamples += 1;
+  }
+}
+
+export function getFirestoreSessionTelemetry(): {
+  reads: number;
+  writes: number;
+  avgQueryMs: number;
+  samples: number;
+} {
+  return {
+    reads: firestoreReadOps,
+    writes: firestoreWriteOps,
+    avgQueryMs:
+      firestoreLatencySamples > 0 ? Math.round(firestoreLatencyTotalMs / firestoreLatencySamples) : 0,
+    samples: firestoreLatencySamples,
+  };
+}
+
+async function processInChunks<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = [];
+  const step = Math.max(1, concurrency);
+  for (let i = 0; i < items.length; i += step) {
+    const chunk = items.slice(i, i + step);
+    const settled = await Promise.all(chunk.map((item) => worker(item)));
+    results.push(...settled);
+  }
+  return results;
+}
 
 const USER_SYNC_MODULES = [
   'recycle_bin',
@@ -207,6 +252,44 @@ function sanitizeRecordId(rawId: string): string {
 function getTestTransport(): TestFirestoreTransport | null {
   const t = (globalThis as any).__GHAULE_TEST_FIRESTORE_TRANSPORT__;
   return t && typeof t.writeRecord === 'function' && typeof t.listModuleRecords === 'function' ? t : null;
+}
+
+export async function fetchPaginatedUserModuleRecords(
+  uid: string,
+  moduleName: string,
+  pageSize = 20,
+  cursorDoc: QueryDocumentSnapshot | null = null
+): Promise<{
+  items: Array<Record<string, any>>;
+  lastDoc: QueryDocumentSnapshot | null;
+  hasMore: boolean;
+}> {
+  if (!uid || uid.startsWith('guest_')) {
+    return { items: [], lastDoc: null, hasMore: false };
+  }
+  const safeLimit = Math.min(Math.max(1, pageSize), FIRESTORE_PAGE_SIZE);
+  const colRef = collection(db, 'users', uid, moduleName);
+  const startedAt = Date.now();
+  const constraints: any[] = [orderBy('updatedAt', 'desc')];
+  if (cursorDoc) constraints.push(startAfter(cursorDoc));
+  constraints.push(limit(safeLimit));
+  let snap;
+  try {
+    snap = await getDocs(query(colRef, ...constraints));
+  } catch {
+    const fallbackConstraints: any[] = [];
+    if (cursorDoc) fallbackConstraints.push(startAfter(cursorDoc));
+    fallbackConstraints.push(limit(safeLimit));
+    snap = await getDocs(query(colRef, ...fallbackConstraints));
+  }
+  recordFirestoreOpMetric('read', Date.now() - startedAt);
+  const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  const lastDoc = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+  return {
+    items,
+    lastDoc,
+    hasMore: snap.docs.length >= safeLimit,
+  };
 }
 
 class SyncEngine {
@@ -1225,6 +1308,7 @@ class SyncEngine {
 
     this.stopLiveMultiDeviceSync();
     this.activeSyncUid = uid;
+    const capturedEpoch = this.syncEpoch;
 
     // Firebase Cloud Firestore is the PRIMARY cloud database (per-UID isolated).
     if (
@@ -1235,8 +1319,15 @@ class SyncEngine {
     ) {
       void (async () => {
         const availability = await checkFirestoreDatabaseAvailability();
-        if (!availability.firestoreAvailable || this.activeSyncUid !== uid) return;
+        if (
+          !availability.firestoreAvailable ||
+          this.activeSyncUid !== uid ||
+          capturedEpoch !== this.syncEpoch
+        ) {
+          return;
+        }
         for (const mod of USER_SYNC_MODULES) {
+          if (this.activeSyncUid !== uid || capturedEpoch !== this.syncEpoch) break;
           try {
             const unsub = onSnapshot(
               collection(db, 'users', uid, mod),
@@ -1540,12 +1631,18 @@ class SyncEngine {
         }
       }
 
-      let remoteCount = 0;
       if (!force && !getTestTransport()) {
-        for (const mod of USER_SYNC_MODULES) {
-          const snap = await getDocs(collection(db, 'users', uid, mod));
-          remoteCount += snap.size;
-          if (remoteCount > 0) {
+        for (let i = 0; i < USER_SYNC_MODULES.length; i += QUERY_BATCH_CONCURRENCY) {
+          const chunk = USER_SYNC_MODULES.slice(i, i + QUERY_BATCH_CONCURRENCY);
+          const snaps = await Promise.all(
+            chunk.map(async (mod) => {
+              const startedAt = Date.now();
+              const snap = await getDocs(query(collection(db, 'users', uid, mod), limit(1)));
+              recordFirestoreOpMetric('read', Date.now() - startedAt);
+              return snap;
+            })
+          );
+          if (snaps.some((s) => !s.empty)) {
             this.backfilledUids.add(uid);
             return 0;
           }
@@ -1899,13 +1996,13 @@ class SyncEngine {
    */
   public buildFirebaseAccountPayload(user: UserProfile): Record<string, any> {
     const prefix = `ghaule_u_${user.uid}_`;
-    let language = 'ne';
+    let language = 'en';
     let currency = 'NPR';
     let pinnedTools: string[] = [];
 
     if (typeof localStorage !== 'undefined') {
       try {
-        language = localStorage.getItem(`${prefix}lang`) || localStorage.getItem('ghaule_lang') || 'ne';
+        language = localStorage.getItem(`${prefix}lang`) || localStorage.getItem('ghaule_lang') || 'en';
         currency = localStorage.getItem(`${prefix}currency`) || localStorage.getItem('ghaule_currency') || 'NPR';
         const pinnedRaw = localStorage.getItem(`${prefix}pinned_tools`);
         if (pinnedRaw) {
@@ -2162,7 +2259,9 @@ class SyncEngine {
     }
     const safeId = sanitizeRecordId(recordId);
     const cleanEnvelope = sanitizeForFirestore(envelope);
+    const startedAt = Date.now();
     await setDoc(doc(db, 'users', uid, moduleName, safeId), cleanEnvelope);
+    recordFirestoreOpMetric('write', Date.now() - startedAt);
   }
 
   private async deleteEnvelopeFromFirestore(
@@ -2212,10 +2311,14 @@ class SyncEngine {
 
     const docRef = doc(db, 'users', uid, moduleName, safeId);
     try {
+      const startedAt = Date.now();
       if (isPermanent) {
         const snap = await getDoc(docRef);
+        recordFirestoreOpMetric('read', Date.now() - startedAt);
         if (snap.exists()) {
+          const delStart = Date.now();
           await deleteDoc(docRef);
+          recordFirestoreOpMetric('write', Date.now() - delStart);
         }
       } else {
         const tombstoneEnvelope = buildSanitizedUserRecordEnvelope({
@@ -2230,6 +2333,7 @@ class SyncEngine {
           deleted: true,
         });
         await setDoc(docRef, tombstoneEnvelope);
+        recordFirestoreOpMetric('write', Date.now() - startedAt);
       }
     } catch (err: any) {
       if (err?.code === 'not-found') return;
@@ -2912,10 +3016,11 @@ class SyncEngine {
       let snapshotBackupCount = 0;
 
       if (testTransport) {
-        for (const mod of USER_SYNC_MODULES) {
+        const counts = await processInChunks(USER_SYNC_MODULES, QUERY_BATCH_CONCURRENCY, async (mod) => {
           const items = await testTransport.listModuleRecords(uid, mod, 0);
-          totalRemoteRecords += items.length;
-        }
+          return items.length;
+        });
+        totalRemoteRecords = counts.reduce((sum, c) => sum + c, 0);
         snapshotBackupCount = (await testTransport.listModuleRecords(uid, 'backups', 0)).length;
       } else {
         const availability = await checkFirestoreDatabaseAvailability();
@@ -2925,11 +3030,21 @@ class SyncEngine {
               'Cloud sync service is temporarily unavailable. Your records remain safely saved on this device.'
           );
         }
-        for (const mod of USER_SYNC_MODULES) {
-          const snap = await getDocs(collection(db, 'users', uid, mod));
-          totalRemoteRecords += snap.size;
-        }
-        const backupsSnap = await getDocs(collection(db, 'users', uid, 'backups'));
+        const [moduleCounts, backupsSnap] = await Promise.all([
+          processInChunks(USER_SYNC_MODULES, QUERY_BATCH_CONCURRENCY, async (mod) => {
+            const startedAt = Date.now();
+            const snap = await getDocs(query(collection(db, 'users', uid, mod), limit(FIRESTORE_PAGE_SIZE)));
+            recordFirestoreOpMetric('read', Date.now() - startedAt);
+            return snap.size;
+          }),
+          (async () => {
+            const startedAt = Date.now();
+            const snap = await getDocs(query(collection(db, 'users', uid, 'backups'), limit(FIRESTORE_PAGE_SIZE)));
+            recordFirestoreOpMetric('read', Date.now() - startedAt);
+            return snap;
+          })(),
+        ]);
+        totalRemoteRecords = moduleCounts.reduce((sum, c) => sum + c, 0);
         snapshotBackupCount = backupsSnap.size;
       }
 
@@ -3024,9 +3139,9 @@ class SyncEngine {
       const pulledEnvelopes: Array<{ module: string; docId: string; raw: Record<string, any> }> = [];
 
       if (testTransport) {
-        for (const mod of USER_SYNC_MODULES) {
+        await processInChunks(USER_SYNC_MODULES, QUERY_BATCH_CONCURRENCY, async (mod) => {
           if (capturedEpoch !== this.syncEpoch || !this.isAuthorizedFirebaseUser(uid)) {
-            return result;
+            return;
           }
           const items = await testTransport.listModuleRecords(uid, mod, modifiedAfterMs);
           items.forEach((raw) => {
@@ -3036,15 +3151,15 @@ class SyncEngine {
               raw,
             });
           });
-        }
+        });
       } else {
         const availability = await checkFirestoreDatabaseAvailability();
         if (!availability.firestoreAvailable) {
           return result;
         }
-        for (const mod of USER_SYNC_MODULES) {
+        await processInChunks(USER_SYNC_MODULES, QUERY_BATCH_CONCURRENCY, async (mod) => {
           if (capturedEpoch !== this.syncEpoch || !this.isAuthorizedFirebaseUser(uid)) {
-            return result;
+            return;
           }
           const colRef = collection(db, 'users', uid, mod);
           let cursorDoc: QueryDocumentSnapshot | null = null;
@@ -3052,7 +3167,7 @@ class SyncEngine {
 
           while (hasMore) {
             if (capturedEpoch !== this.syncEpoch || !this.isAuthorizedFirebaseUser(uid)) {
-              return result;
+              return;
             }
             const constraints: any[] = [];
             if (modifiedAfterMs > 0) {
@@ -3064,14 +3179,16 @@ class SyncEngine {
             }
             constraints.push(limit(FIRESTORE_PAGE_SIZE));
 
+            const startedAt = Date.now();
             let snap;
             try {
               snap = await getDocs(query(colRef, ...constraints));
             } catch {
-              // Fallback if a legacy subcollection contains docs without indexed updatedAt
-              snap = await getDocs(colRef);
+              // Bounded fallback if a legacy subcollection contains docs without indexed updatedAt
+              snap = await getDocs(query(colRef, limit(FIRESTORE_PAGE_SIZE)));
               hasMore = false;
             }
+            recordFirestoreOpMetric('read', Date.now() - startedAt);
 
             snap.forEach((docSnap) => {
               const raw = docSnap.data() as Record<string, any>;
@@ -3088,7 +3205,7 @@ class SyncEngine {
               cursorDoc = snap.docs[snap.docs.length - 1];
             }
           }
-        }
+        });
       }
 
       if (capturedEpoch !== this.syncEpoch || !this.isAuthorizedFirebaseUser(uid)) {
@@ -3506,7 +3623,7 @@ class SyncEngine {
     if (this.isOnline()) {
       await keyEscrowManager.purgeCloudKeyVault(uid).catch(() => 0);
 
-      for (const mod of allModulesToPurge) {
+      await processInChunks(allModulesToPurge, QUERY_BATCH_CONCURRENCY, async (mod) => {
         try {
           if (testTransport) {
             const recs = await testTransport.listModuleRecords(uid, mod, 0);
@@ -3521,7 +3638,9 @@ class SyncEngine {
             const colRef = collection(db, 'users', uid, mod);
             let more = true;
             while (more) {
+              const readStart = Date.now();
               const snap = await getDocs(query(colRef, limit(FIRESTORE_PAGE_SIZE)));
+              recordFirestoreOpMetric('read', Date.now() - readStart);
               if (snap.empty) {
                 more = false;
                 break;
@@ -3531,7 +3650,9 @@ class SyncEngine {
                 batch.delete(docSnap.ref);
                 deletedDocs += 1;
               });
+              const writeStart = Date.now();
               await batch.commit();
+              recordFirestoreOpMetric('write', Date.now() - writeStart);
               if (snap.docs.length < FIRESTORE_PAGE_SIZE) {
                 more = false;
               }
@@ -3540,7 +3661,7 @@ class SyncEngine {
         } catch {
           // Continue purging remaining modules cleanly
         }
-      }
+      });
 
       try {
         if (testTransport?.deleteUserRoot) {

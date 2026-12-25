@@ -294,7 +294,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
       {normalizedQuery ? (
         <div className="neu-card rounded-2xl p-4 space-y-3">
           <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#C5CFDD]/60 dark:border-white/10">
-            <h4 className="text-xs font-bold text-[#18243A] dark:text-[#EFF4FB] tabular-nums">
+            <h2 className="text-xs font-bold text-[#18243A] dark:text-[#EFF4FB] tabular-nums">
               {pick5(language, {
                 en: 'Search Results',
                 ne: 'खोजिएका क्याल्कुलेटरहरू',
@@ -305,7 +305,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               <span className="text-[#2455C5] dark:text-[#7BA5FF]">
                 ({localizeNumberString(filteredTools.length, language)})
               </span>
-            </h4>
+            </h2>
             <button
               type="button"
               onClick={() => {

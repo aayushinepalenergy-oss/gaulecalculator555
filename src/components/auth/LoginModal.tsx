@@ -1144,7 +1144,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                       inputMode="tel"
                       autoComplete="tel-national"
                       value={phoneNumber}
-                      onChange={(e) => setPhoneNumber(e.target.value.replace(/[^\d+\-\s]/g, ''))}
+                      onChange={(e) => {
+                        setPhoneNumber(e.target.value.replace(/[^\d+\-\s]/g, ''));
+                        setErrorMessage(null);
+                      }}
                       placeholder={p(
                         'Enter mobile number',
                         'मोबाइल नंबर दर्ज करें',
@@ -1228,7 +1231,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                     autoComplete="one-time-code"
                     maxLength={6}
                     value={otpCode}
-                    onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    onChange={(e) => {
+                      setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+                      setErrorMessage(null);
+                    }}
                     placeholder="••••••"
                     className="w-full h-14 px-4 rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0D1526] text-center text-2xl font-extrabold tracking-[0.45em] text-[#18243A] dark:text-[#EFF4FB] focus:bg-white dark:focus:bg-[#111B2E] focus:border-[#2455C5] focus:ring-2 focus:ring-[#2455C5]/15 outline-none tabular-nums"
                   />
@@ -1281,7 +1287,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                     type="text"
                     autoComplete="name"
                     value={fullName}
-                    onChange={(e) => setFullName(e.target.value)}
+                    onChange={(e) => {
+                      setFullName(e.target.value);
+                      setErrorMessage(null);
+                    }}
                     placeholder={p('Enter full name', 'पूरा नाम दर्ज करें', 'पूरा नाम डालीं', 'पूरा नाम लिखू', 'पूरा नाम लेख्नुहोस्')}
                     className="w-full h-11 px-3.5 rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0D1526] text-sm text-[#18243A] dark:text-[#EFF4FB] placeholder-[#94A3B8] focus:bg-white dark:focus:bg-[#111B2E] focus:border-[#2455C5] outline-none"
                   />
@@ -1295,7 +1304,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                     type="email"
                     autoComplete="email"
                     value={email}
-                    onChange={(e) => setEmail(e.target.value)}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      setErrorMessage(null);
+                    }}
                     placeholder="name@gmail.com"
                     className="w-full h-11 px-3.5 rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0D1526] text-sm text-[#18243A] dark:text-[#EFF4FB] placeholder-[#94A3B8] focus:bg-white dark:focus:bg-[#111B2E] focus:border-[#2455C5] outline-none"
                   />
@@ -1310,7 +1322,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                       type={showPassword ? 'text' : 'password'}
                       autoComplete="new-password"
                       value={password}
-                      onChange={(e) => setPassword(e.target.value)}
+                      onChange={(e) => {
+                        setPassword(e.target.value);
+                        setErrorMessage(null);
+                      }}
                       placeholder="••••••••"
                       className="w-full h-11 pl-3.5 pr-11 rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0D1526] text-sm text-[#18243A] dark:text-[#EFF4FB] placeholder-[#94A3B8] focus:bg-white dark:focus:bg-[#111B2E] focus:border-[#2455C5] outline-none"
                     />
@@ -1358,7 +1373,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                       type={showConfirmPassword ? 'text' : 'password'}
                       autoComplete="new-password"
                       value={confirmPassword}
-                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      onChange={(e) => {
+                        setConfirmPassword(e.target.value);
+                        setErrorMessage(null);
+                      }}
                       placeholder="••••••••"
                       className={`w-full h-11 pl-3.5 pr-11 rounded-xl border bg-[#F8FAFC] dark:bg-[#0D1526] text-sm text-[#18243A] dark:text-[#EFF4FB] outline-none ${
                         passwordsMismatch
@@ -1519,7 +1537,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                     type="email"
                     autoComplete="email"
                     value={email}
-                    onChange={(e) => setEmail(e.target.value)}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      setErrorMessage(null);
+                    }}
                     placeholder="name@gmail.com"
                     className="w-full h-12 px-3.5 rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0D1526] text-sm text-[#18243A] dark:text-[#EFF4FB] placeholder-[#94A3B8] focus:bg-white dark:focus:bg-[#111B2E] focus:border-[#2455C5] outline-none"
                   />
@@ -1554,7 +1575,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                       type={showPassword ? 'text' : 'password'}
                       autoComplete="new-password"
                       value={password}
-                      onChange={(e) => setPassword(e.target.value)}
+                      onChange={(e) => {
+                        setPassword(e.target.value);
+                        setErrorMessage(null);
+                      }}
                       placeholder="••••••••"
                       className="w-full h-11 pl-3.5 pr-11 rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0D1526] text-sm text-[#18243A] dark:text-[#EFF4FB] focus:border-[#2455C5] outline-none"
                     />
@@ -1582,7 +1606,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                     type={showConfirmPassword ? 'text' : 'password'}
                     autoComplete="new-password"
                     value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    onChange={(e) => {
+                      setConfirmPassword(e.target.value);
+                      setErrorMessage(null);
+                    }}
                     placeholder="••••••••"
                     className="w-full h-11 px-3.5 rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0D1526] text-sm text-[#18243A] dark:text-[#EFF4FB] focus:border-[#2455C5] outline-none"
                   />

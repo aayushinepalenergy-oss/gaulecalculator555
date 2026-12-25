@@ -20,10 +20,22 @@ import {
 } from './src/server/userAccountsAdminApi';
 import { sharedHisabApiRouter } from './src/server/sharedHisabApi';
 import {
+  apiTelemetryMiddleware,
+  telemetryApiRouter,
+  systemManagementAdminRouter,
+} from './src/server/systemManagementApi';
+import {
   classifyFirestoreProbeResponse,
   FirestoreAvailabilityInfo,
 } from './src/firebase/databaseStatus';
 import { resolveServerListenConfig } from './src/server/serverConfig';
+import {
+  generateAiTxt,
+  generateLlmsTxt,
+  generateRobotsTxt,
+  generateSitemapXml,
+} from './src/seo/seoConfig';
+import { injectSeoIntoHtml, isPageHtmlRequest } from './src/seo/serverSeo';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -36,14 +48,20 @@ const isProduction = process.env.NODE_ENV === 'production';
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
-// Security & hardening headers
+// Security, private API no-store cache headers & real latency telemetry middleware
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-XSS-Protection', '1; mode=block');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'geolocation=(), camera=*, microphone=*, payment=()');
+  if (req.path.startsWith('/api/')) {
+    res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+  }
   next();
 });
+app.use(apiTelemetryMiddleware);
 
 // Health check endpoint
 app.get('/api/health', (req: Request, res: Response) => {
@@ -138,12 +156,80 @@ app.use('/api/v1/calendar', calendarApiRouter);
 // Mount Admin & RBAC Security REST API v1
 app.use('/api/v1/admin', adminApiRouter);
 app.use('/api/v1/admin', userAccountsAdminRouter);
+app.use('/api/v1/admin/system', systemManagementAdminRouter);
+
+// Mount Client Redacted Error & Performance Telemetry API v1
+app.use('/api/v1/telemetry', telemetryApiRouter);
 
 // Mount Authenticated User Operational Heartbeat & Status API v1
 app.use('/api/v1/account', accountGovernanceUserRouter);
 
 // Mount Trusted Read-Only Shared Hisab API v1 (Firebase RS256 ID Token verified)
 app.use('/api/v1/shared-hisab', sharedHisabApiRouter);
+
+// Dynamic SEO & AI Crawler Endpoints (https://gaulecalculator.com)
+app.get('/sitemap.xml', (_req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.send(generateSitemapXml());
+});
+
+app.get('/robots.txt', (_req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.send(generateRobotsTxt());
+});
+
+app.get('/llms.txt', (_req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.send(generateLlmsTxt());
+});
+
+app.get('/ai.txt', (_req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.send(generateAiTxt());
+});
+
+// Bing Webmaster Tools XML verification file support (only active when configured)
+app.get('/BingSiteAuth.xml', (_req: Request, res: Response) => {
+  const staticPath = path.resolve(__dirname, 'public', 'BingSiteAuth.xml');
+  if (fs.existsSync(staticPath)) {
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.sendFile(staticPath);
+    return;
+  }
+  const bingUserId = String(process.env.BING_VERIFICATION_USER_ID || '').trim();
+  if (/^[a-zA-Z0-9_-]{8,128}$/.test(bingUserId)) {
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.send(
+      `<?xml version="1.0"?>\n<users>\n  <user>${bingUserId}</user>\n</users>\n`
+    );
+    return;
+  }
+  res.status(404).type('text/plain').send('BingSiteAuth.xml is not configured.');
+});
+
+// Google Search Console HTML verification file support (only active when configured)
+app.get(/^\/(google[a-zA-Z0-9_-]{8,64}\.html)$/, (req: Request, res: Response) => {
+  const requestedFile = req.path.replace(/^\/+/, '');
+  const staticPath = path.resolve(__dirname, 'public', requestedFile);
+  if (fs.existsSync(staticPath)) {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.sendFile(staticPath);
+    return;
+  }
+  const envFile = String(process.env.GOOGLE_VERIFICATION_FILE || '')
+    .trim()
+    .replace(/^\/+/, '');
+  if (envFile && envFile === requestedFile) {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(`google-site-verification: ${envFile}`);
+    return;
+  }
+  res.status(404).type('text/plain').send('Not Found');
+});
 
 function mountStaticDist(distPath: string) {
   // Ensure PWA manifest & service worker are accessible to PWABuilder / browsers with proper headers
@@ -163,6 +249,12 @@ function mountStaticDist(distPath: string) {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     } else if (req.path === '/sw.js' || req.path === '/registerSW.js') {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    } else if (
+      req.path.startsWith('/assets/') ||
+      /\.(js|css|webp|png|jpg|jpeg|svg|woff2?)$/i.test(req.path)
+    ) {
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Vary', 'Accept-Encoding');
     }
     next();
   });
@@ -178,9 +270,22 @@ function mountStaticDist(distPath: string) {
     res.status(404).json({ error: 'Manifest not found' });
   });
 
-  app.use(express.static(distPath));
-  app.get('*', (_req: Request, res: Response) => {
-    res.sendFile(path.resolve(distPath, 'index.html'));
+  app.use(express.static(distPath, { index: false, etag: true, lastModified: true }));
+  app.get('*', (req: Request, res: Response) => {
+    const indexPath = path.resolve(distPath, 'index.html');
+    if (!fs.existsSync(indexPath)) {
+      res.status(404).send('Not Found');
+      return;
+    }
+    const rawHtml = fs.readFileSync(indexPath, 'utf8');
+    const { html, status } = injectSeoIntoHtml(rawHtml, req.path, req.originalUrl);
+    if (status === 404 || html.includes('content="noindex')) {
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+      res.setHeader('Cache-Control', 'private, no-store, must-revalidate');
+    } else {
+      res.setHeader('Cache-Control', 'public, max-age=0, must-revalidate');
+    }
+    res.status(status).setHeader('Content-Type', 'text/html; charset=utf-8').send(html);
   });
 }
 
@@ -210,7 +315,7 @@ async function startServer() {
           ws: enableHmr ? undefined : false,
           watch: enableHmr ? undefined : { ignored: ['**/*'] },
         },
-        appType: 'spa',
+        appType: 'custom',
       });
       if (!enableHmr) {
         app.get('/@vite/client', async (_req, res, next) => {
@@ -230,6 +335,24 @@ async function startServer() {
         });
       }
       app.use(vite.middlewares);
+      app.get('*', async (req: Request, res: Response, next) => {
+        if (!isPageHtmlRequest(req.path, req.headers.accept)) {
+          return next();
+        }
+        try {
+          const indexPath = path.resolve(__dirname, 'index.html');
+          const rawTemplate = fs.readFileSync(indexPath, 'utf8');
+          const transformed = await vite.transformIndexHtml(req.originalUrl, rawTemplate);
+          const { html, status } = injectSeoIntoHtml(transformed, req.path, req.originalUrl);
+          if (status === 404 || html.includes('content="noindex')) {
+            res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+          }
+          res.status(status).setHeader('Content-Type', 'text/html; charset=utf-8').send(html);
+        } catch (err) {
+          vite.ssrFixStacktrace(err as Error);
+          next(err);
+        }
+      });
       console.log('⚡ Vite dev server middleware mounted');
     } catch (e) {
       console.warn('Vite middleware could not be loaded directly, falling back to static/API mode', e);

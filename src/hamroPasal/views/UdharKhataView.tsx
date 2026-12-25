@@ -57,6 +57,9 @@ import { pick5 } from '../../utils/i18nHelper';
 import { NepaliBSDatePicker } from '../../components/common/NepaliBSDatePicker';
 import { copyTextSafe, shareTextNative } from '../../utils/androidBridge';
 import { ConfirmDialog } from '../../components/common/ConfirmDialog';
+import { LazyImage } from '../../components/common/LazyImage';
+import { convertImageToWebP } from '../../utils/imageOptimizer';
+import { useDuplicateSubmitGuard } from '../../utils/formValidation';
 
 interface UdharKhataViewProps {
   shop: ShopProfile;
@@ -103,6 +106,9 @@ export const UdharKhataView: React.FC<UdharKhataViewProps> = ({
   const [confirmClearAllData, setConfirmClearAllData] = useState<boolean>(false);
   const [addUdharError, setAddUdharError] = useState<string | null>(null);
   const [adjustmentError, setAdjustmentError] = useState<string | null>(null);
+  const [visibleCustomerCount, setVisibleCustomerCount] = useState<number>(20);
+  const { isSubmitting: isSavingUdhar, runGuarded: runGuardedUdharSave } = useDuplicateSubmitGuard();
+  const { isSubmitting: isSavingAdjustment, runGuarded: runGuardedAdjustmentSave } = useDuplicateSubmitGuard();
 
   // Add Udhar Form State
   const [newCustomerName, setNewCustomerName] = useState<string>('');
@@ -116,48 +122,14 @@ export const UdharKhataView: React.FC<UdharKhataViewProps> = ({
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
   const [udharNotes, setUdharNotes] = useState<string>('');
 
-  // Robust image compression for gallery & camera photos (resizes to max 800px, quality 0.8 JPEG)
-  const compressAndProcessImage = (file: File): Promise<string> => {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        const img = new Image();
-        img.onload = () => {
-          try {
-            const canvas = document.createElement('canvas');
-            let width = img.width;
-            let height = img.height;
-            const maxDim = 800; // Optimal for customer avatars without exceeding storage limits
-            if (width > height && width > maxDim) {
-              height = Math.round((height * maxDim) / width);
-              width = maxDim;
-            } else if (height > maxDim) {
-              width = Math.round((width * maxDim) / height);
-              height = maxDim;
-            }
-            canvas.width = width;
-            canvas.height = height;
-            const ctx = canvas.getContext('2d');
-            if (ctx) {
-              ctx.drawImage(img, 0, 0, width, height);
-              const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.82);
-              resolve(compressedDataUrl);
-            } else {
-              resolve(event.target?.result as string);
-            }
-          } catch {
-            resolve(event.target?.result as string);
-          }
-        };
-        img.onerror = () => {
-          // If image decoding fails, fallback to raw data URL
-          resolve(event.target?.result as string);
-        };
-        img.src = event.target?.result as string;
-      };
-      reader.onerror = (err) => reject(err);
-      reader.readAsDataURL(file);
+  // Image compression using Canvas WebP optimizer (with automatic JPEG fallback if WebP unsupported)
+  const compressAndProcessImage = async (file: File): Promise<string> => {
+    const res = await convertImageToWebP(file, {
+      maxWidth: 800,
+      maxHeight: 800,
+      quality: 0.82,
     });
+    return res.dataUri;
   };
 
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -218,6 +190,10 @@ export const UdharKhataView: React.FC<UdharKhataViewProps> = ({
       setSelectedCustomerId(initialCustomerId);
     }
   }, [initialCustomerId]);
+
+  useEffect(() => {
+    setVisibleCustomerCount(20);
+  }, [searchQuery, activeFilter, sortBy]);
 
   // Derived Udhar Khata Dashboard Metrics
   const metrics = pasalStorage.getUdharKhataMetrics(shop.id);
@@ -305,11 +281,13 @@ export const UdharKhataView: React.FC<UdharKhataViewProps> = ({
     const price = typeof updated[index].unitPrice === 'number' ? updated[index].unitPrice : parseFloat(updated[index].unitPrice as any) || 0;
     updated[index].total = Math.round(qty * price * 100) / 100;
     setLineItems(updated);
+    setAddUdharError(null);
   };
 
   // Submit Add Udhar
   const handleSaveAddUdhar = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingUdhar) return;
     setAddUdharError(null);
     if (udharSubtotal <= 0) {
       setAddUdharError(p('Please enter at least one item and its amount.', 'कृपया कम से कम एक सामान और उसकी राशि दर्ज करें।', 'कृपया कम से कम एक सामान आ ओकर रकम भरीं।', 'कृपया कम सँ कम एकटा सामान आ ओकर राशि दर्ज करू।', 'कृपया कम्तीमा एउटा सामान र त्यसको रकम प्रविष्ट गर्नुहोस्।'));
@@ -363,47 +341,49 @@ export const UdharKhataView: React.FC<UdharKhataViewProps> = ({
       return;
     }
 
-    // Save order
-    const createdOrder = pasalStorage.createOrder({
-      shopId: shop.id,
-      orderType: 'dine_in',
-      customerId: customerToUse.id,
-      customerName: customerToUse.name,
-      customerMobile: customerToUse.mobile,
-      items: validItems,
-      subtotal: udharSubtotal,
-      discount: 0,
-      taxAmount: 0,
-      serviceChargeAmount: 0,
-      totalBill: udharSubtotal,
-      amountReceived: amountReceived || 0,
-      remainingBalance: udharRemainingDue,
-      paymentMethod: paymentMethod,
-      status: 'completed',
-      notes: udharNotes.trim() ? `[Udhar] ${udharNotes.trim()}` : '[Udhar Khata]',
-      createdAt: udharDate ? new Date(udharDate).getTime() : Date.now(),
-    } as any);
+    void runGuardedUdharSave(() => {
+      // Save order
+      const createdOrder = pasalStorage.createOrder({
+        shopId: shop.id,
+        orderType: 'dine_in',
+        customerId: customerToUse.id,
+        customerName: customerToUse.name,
+        customerMobile: customerToUse.mobile,
+        items: validItems,
+        subtotal: udharSubtotal,
+        discount: 0,
+        taxAmount: 0,
+        serviceChargeAmount: 0,
+        totalBill: udharSubtotal,
+        amountReceived: amountReceived || 0,
+        remainingBalance: udharRemainingDue,
+        paymentMethod: paymentMethod,
+        status: 'completed',
+        notes: udharNotes.trim() ? `[Udhar] ${udharNotes.trim()}` : '[Udhar Khata]',
+        createdAt: udharDate ? new Date(udharDate).getTime() : Date.now(),
+      } as any);
 
-    // Cloud Firestore sync
-    pasalFirestoreSync.syncOrderToCloud(createdOrder);
-    pasalFirestoreSync.syncCustomerToCloud(customerToUse);
+      // Cloud Firestore sync
+      pasalFirestoreSync.syncOrderToCloud(createdOrder);
+      pasalFirestoreSync.syncCustomerToCloud(customerToUse);
 
-    // Reset and close
-    setIsAddUdharModalOpen(false);
-    setSelectedCustomerId(customerToUse.id);
-    setLineItems([{ productId: 'custom_1', productName: '', unitPrice: 0, quantity: 1, unit: 'pcs', total: 0 }]);
-    setAmountReceived(0);
-    setUdharNotes('');
-    setNewCustomerName('');
-    setNewCustomerMobile('');
-    setNewCustomerAddress('');
-    setNewCustomerPhoto('');
+      // Reset and close
+      setIsAddUdharModalOpen(false);
+      setSelectedCustomerId(customerToUse.id);
+      setLineItems([{ productId: 'custom_1', productName: '', unitPrice: 0, quantity: 1, unit: 'pcs', total: 0 }]);
+      setAmountReceived(0);
+      setUdharNotes('');
+      setNewCustomerName('');
+      setNewCustomerMobile('');
+      setNewCustomerAddress('');
+      setNewCustomerPhoto('');
+    });
   };
 
   // Submit Safe Audit Adjustment
   const handleSaveAdjustment = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedCustomer) return;
+    if (!selectedCustomer || isSavingAdjustment) return;
     setAdjustmentError(null);
     if (adjAmount <= 0) {
       setAdjustmentError(p('Please enter a valid adjustment amount.', 'कृपया मान्य समायोजन राशि दर्ज करें।', 'कृपया सही सुधार रकम भरीं।', 'कृपया मान्य समायोजन राशि दर्ज करू।', 'कृपया मान्य समायोजन रकम प्रविष्ट गर्नुहोस्।'));
@@ -414,18 +394,20 @@ export const UdharKhataView: React.FC<UdharKhataViewProps> = ({
       return;
     }
 
-    const adj = pasalStorage.recordAuditAdjustment(
-      selectedCustomer.id,
-      adjAmount,
-      adjType,
-      adjReason.trim(),
-      shop.id
-    );
+    void runGuardedAdjustmentSave(() => {
+      const adj = pasalStorage.recordAuditAdjustment(
+        selectedCustomer.id,
+        adjAmount,
+        adjType,
+        adjReason.trim(),
+        shop.id
+      );
 
-    pasalFirestoreSync.syncPaymentToCloud(adj);
-    setIsAdjustmentModalOpen(false);
-    setAdjAmount(0);
-    setAdjReason('');
+      pasalFirestoreSync.syncPaymentToCloud(adj);
+      setIsAdjustmentModalOpen(false);
+      setAdjAmount(0);
+      setAdjReason('');
+    });
   };
 
   // WhatsApp bill statement generator
@@ -539,7 +521,7 @@ export const UdharKhataView: React.FC<UdharKhataViewProps> = ({
                 </p>
               </div>
             ) : (
-              filteredCustomers.map((cust) => {
+              filteredCustomers.slice(0, visibleCustomerCount).map((cust) => {
                 const isSelected = selectedCustomerId === cust.id;
                 const hasDue = (cust.outstandingBalance || 0) > 0;
 
@@ -567,7 +549,7 @@ export const UdharKhataView: React.FC<UdharKhataViewProps> = ({
                           }`}
                         >
                           {cust.photoUrl ? (
-                            <img src={cust.photoUrl} alt={trData(cust.name)} className="w-full h-full object-cover" />
+                            <LazyImage src={cust.photoUrl} alt={trData(cust.name)} className="w-full h-full object-cover" />
                           ) : (
                             (trData(cust.name) || cust.name).charAt(0).toUpperCase()
                           )}
@@ -630,7 +612,7 @@ export const UdharKhataView: React.FC<UdharKhataViewProps> = ({
                           <div className="flex items-center gap-3">
                             <div className="relative group w-12 h-12 rounded-xl bg-[#155EEF] dark:bg-[#2563EB] text-white font-black text-lg flex items-center justify-center overflow-hidden flex-shrink-0">
                               {selectedCustomer.photoUrl ? (
-                                <img src={selectedCustomer.photoUrl} alt={trData(selectedCustomer.name)} className="w-full h-full object-cover" />
+                                <LazyImage src={selectedCustomer.photoUrl} alt={trData(selectedCustomer.name)} className="w-full h-full object-cover" />
                               ) : (
                                 (trData(selectedCustomer.name) || selectedCustomer.name).charAt(0).toUpperCase()
                               )}
@@ -924,6 +906,26 @@ export const UdharKhataView: React.FC<UdharKhataViewProps> = ({
                 );
               })
             )}
+            {filteredCustomers.length > visibleCustomerCount && (
+              <div className="flex justify-center pt-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    playTapSound();
+                    setVisibleCustomerCount((prev) => prev + 20);
+                  }}
+                  className="min-h-[38px] px-4 py-1.5 rounded-xl bg-white dark:bg-[#111B2E] border border-[#D5DFEE] dark:border-[#293A5C] text-xs font-extrabold text-[#155EEF] dark:text-[#93C5FD] hover:bg-[#EFF4FF] dark:hover:bg-[#17243D] transition cursor-pointer"
+                >
+                  {p(
+                    `Show More (${filteredCustomers.length - visibleCustomerCount} more)`,
+                    `और देखें (${filteredCustomers.length - visibleCustomerCount} शेष)`,
+                    `अउर देखीं (${filteredCustomers.length - visibleCustomerCount} बाकी)`,
+                    `आओर देखू (${filteredCustomers.length - visibleCustomerCount} शेष)`,
+                    `थप हेर्नुहोस् (${trNum(filteredCustomers.length - visibleCustomerCount)} बाँकी)`
+                  )}
+                </button>
+              </div>
+            )}
           </div>
         </div>
 
@@ -936,7 +938,7 @@ export const UdharKhataView: React.FC<UdharKhataViewProps> = ({
                 <div className="flex items-center gap-3">
                   <div className="relative group w-12 h-12 rounded-xl bg-[#155EEF] dark:bg-[#2563EB] text-white font-black text-lg flex items-center justify-center overflow-hidden flex-shrink-0">
                     {selectedCustomer.photoUrl ? (
-                      <img src={selectedCustomer.photoUrl} alt={trData(selectedCustomer.name)} className="w-full h-full object-cover" />
+                      <LazyImage src={selectedCustomer.photoUrl} alt={trData(selectedCustomer.name)} className="w-full h-full object-cover" />
                     ) : (
                       (trData(selectedCustomer.name) || selectedCustomer.name).charAt(0).toUpperCase()
                     )}
@@ -1381,7 +1383,10 @@ export const UdharKhataView: React.FC<UdharKhataViewProps> = ({
                         type="text"
                         placeholder={p('Enter customer name', 'ग्राहक का नाम लिखें', 'ग्राहक के नाम डालीं', 'ग्राहकक नाम लिखू', 'ग्राहकको नाम लेख्नुहोस्')}
                         value={newCustomerName}
-                        onChange={(e) => setNewCustomerName(e.target.value)}
+                        onChange={(e) => {
+                          setNewCustomerName(e.target.value);
+                          setAddUdharError(null);
+                        }}
                         required
                         className="w-full bg-white dark:bg-[#111B2E] border border-[#D5DFEE] dark:border-[#293A5C] rounded-xl p-2 font-bold text-[#172B4D] dark:text-[#EFF4FB] outline-none focus:border-[#155EEF] dark:focus:border-[#3B82F6]"
                       />
@@ -1610,7 +1615,8 @@ export const UdharKhataView: React.FC<UdharKhataViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="min-h-[40px] px-5 py-2 rounded-xl bg-rose-700 hover:bg-rose-800 text-white font-black transition active:scale-95 cursor-pointer"
+                  disabled={isSavingUdhar}
+                  className="min-h-[40px] px-5 py-2 rounded-xl bg-rose-700 hover:bg-rose-800 text-white font-black transition active:scale-95 cursor-pointer disabled:opacity-60"
                 >
                   {p('Save to Udhar Khata ✓', 'उधार खाते में सेव करें ✓', 'उधार खाता में सेव करीं ✓', 'उधार खाता मे सेव करू ✓', 'उधारो खातामा सेभ गर्नुहोस् ✓')}
                 </button>
@@ -1697,7 +1703,10 @@ export const UdharKhataView: React.FC<UdharKhataViewProps> = ({
                   min="1"
                   step="any"
                   value={adjAmount || ''}
-                  onChange={(e) => setAdjAmount(parseFloat(e.target.value) || 0)}
+                  onChange={(e) => {
+                    setAdjAmount(parseFloat(e.target.value) || 0);
+                    setAdjustmentError(null);
+                  }}
                   placeholder="200"
                   required
                   className="w-full bg-[#F7F9FC] dark:bg-[#17243D] border border-[#D5DFEE] dark:border-[#293A5C] rounded-xl p-2.5 font-black text-[#172B4D] dark:text-[#EFF4FB] tabular-nums text-sm outline-none focus:border-[#155EEF] dark:focus:border-[#3B82F6]"
@@ -1711,7 +1720,10 @@ export const UdharKhataView: React.FC<UdharKhataViewProps> = ({
                 <input
                   type="text"
                   value={adjReason}
-                  onChange={(e) => setAdjReason(e.target.value)}
+                  onChange={(e) => {
+                    setAdjReason(e.target.value);
+                    setAdjustmentError(null);
+                  }}
                   placeholder={p('e.g. Discount on bill #102', 'उदा. बिल छूट, हिसाब सुधार...', 'जइसे: बिल में छूट, हिसाब सुधार...', 'जेना: बिल मे छूट, हिसाब सुधार...', 'उदा. बिल मा हिसाब छुट...')}
                   required
                   className="w-full bg-[#F7F9FC] dark:bg-[#17243D] border border-[#D5DFEE] dark:border-[#293A5C] rounded-xl p-2.5 font-medium text-[#172B4D] dark:text-[#EFF4FB] outline-none focus:border-[#155EEF] dark:focus:border-[#3B82F6]"
@@ -1737,7 +1749,8 @@ export const UdharKhataView: React.FC<UdharKhataViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="min-h-[40px] px-5 py-2 rounded-xl bg-[#155EEF] dark:bg-[#2563EB] hover:bg-[#1249C4] dark:hover:bg-[#1D4ED8] text-white font-black transition active:scale-95 cursor-pointer"
+                  disabled={isSavingAdjustment}
+                  className="min-h-[40px] px-5 py-2 rounded-xl bg-[#155EEF] dark:bg-[#2563EB] hover:bg-[#1249C4] dark:hover:bg-[#1D4ED8] text-white font-black transition active:scale-95 cursor-pointer disabled:opacity-60"
                 >
                   {p('Save Adjustment ✓', 'समायोजन दर्ज करें ✓', 'सुधार सेव करीं ✓', 'समायोजन सेव करू ✓', 'समायोजन रेकर्ड गर्नुहोस् ✓')}
                 </button>

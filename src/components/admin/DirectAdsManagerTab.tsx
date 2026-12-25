@@ -489,7 +489,7 @@ export const DirectAdsManagerTab: React.FC<DirectAdsManagerTabProps> = ({ showTo
                   {req.mediaType === 'video' ? (
                     <video src={req.mediaUrl} controls className="w-full max-h-44 object-contain bg-black" />
                   ) : (
-                    <img src={req.mediaUrl} alt={req.adTitle} className="w-full max-h-40 object-contain" />
+                    <img src={req.mediaUrl} alt={req.adTitle} loading="lazy" decoding="async" className="w-full max-h-40 object-contain" />
                   )}
                 </div>
               )}
@@ -577,7 +577,7 @@ export const DirectAdsManagerTab: React.FC<DirectAdsManagerTabProps> = ({ showTo
                     {c.mediaType === 'video' ? (
                       <video src={c.mediaUrl} controls className="w-full max-h-40 object-contain bg-black" />
                     ) : (
-                      <img src={c.mediaUrl} alt={c.adTitle} className="w-full max-h-36 object-contain" />
+                      <img src={c.mediaUrl} alt={c.adTitle} loading="lazy" decoding="async" className="w-full max-h-36 object-contain" />
                     )}
                   </div>
                 )}

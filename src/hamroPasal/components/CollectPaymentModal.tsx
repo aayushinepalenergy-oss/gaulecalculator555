@@ -17,6 +17,8 @@ import { translateUserData, localizeNumberString } from '../../utils/universalTr
 import { pick5 } from '../../utils/i18nHelper';
 
 import { NepaliBSDatePicker } from '../../components/common/NepaliBSDatePicker';
+import { LazyImage } from '../../components/common/LazyImage';
+import { useDuplicateSubmitGuard } from '../../utils/formValidation';
 
 interface CollectPaymentModalProps {
   isOpen: boolean;
@@ -46,6 +48,7 @@ export const CollectPaymentModal: React.FC<CollectPaymentModalProps> = ({
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
   const [notes, setNotes] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
+  const { isSubmitting, runGuarded } = useDuplicateSubmitGuard();
 
   if (!isOpen) return null;
 
@@ -61,32 +64,35 @@ export const CollectPaymentModal: React.FC<CollectPaymentModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     if (amount <= 0) {
       setError(p('Please enter payment amount', 'कृपया भुगतान राशि दर्ज करें', 'कृपया पइसा के रकम भरीं', 'कृपया भुगतान राशि दर्ज करू', 'कृपया भुक्तानी रकम प्रविष्ट गर्नुहोस्'));
       return;
     }
 
-    try {
-      const customTime = paymentDate ? new Date(paymentDate).getTime() : Date.now();
-      const paymentRec = pasalStorage.collectCustomerPayment(
-        customer.id,
-        amount,
-        paymentMethod,
-        notes || 'Debt repayment',
-        customer.shopId,
-        customTime
-      );
-      pasalFirestoreSync.syncPaymentToCloud(paymentRec);
-      const updatedCust = pasalStorage.getCustomerById(customer.id, customer.shopId);
-      if (updatedCust) {
-        pasalFirestoreSync.syncCustomerToCloud(updatedCust);
+    void runGuarded(() => {
+      try {
+        const customTime = paymentDate ? new Date(paymentDate).getTime() : Date.now();
+        const paymentRec = pasalStorage.collectCustomerPayment(
+          customer.id,
+          amount,
+          paymentMethod,
+          notes || 'Debt repayment',
+          customer.shopId,
+          customTime
+        );
+        pasalFirestoreSync.syncPaymentToCloud(paymentRec);
+        const updatedCust = pasalStorage.getCustomerById(customer.id, customer.shopId);
+        if (updatedCust) {
+          pasalFirestoreSync.syncCustomerToCloud(updatedCust);
+        }
+        playSuccessSound();
+        if (onPaymentCollected) onPaymentCollected();
+        onClose();
+      } catch (err: any) {
+        setError(err?.message || p('Could not save payment', 'भुगतान दर्ज नहीं हो सका', 'भुगतान सेव ना हो सकल', 'भुगतान दर्ज नहि भ सकल', 'भुक्तानी दर्ता गर्न सकिएन'));
       }
-      playSuccessSound();
-      if (onPaymentCollected) onPaymentCollected();
-      onClose();
-    } catch (err: any) {
-      setError(err?.message || p('Could not save payment', 'भुगतान दर्ज नहीं हो सका', 'भुगतान सेव ना हो सकल', 'भुगतान दर्ज नहि भ सकल', 'भुक्तानी दर्ता गर्न सकिएन'));
-    }
+    });
   };
 
   return (
@@ -96,7 +102,7 @@ export const CollectPaymentModal: React.FC<CollectPaymentModalProps> = ({
         <div className="bg-[#12316B] dark:bg-[#0F1B33] text-white p-4 border-b border-[#0E2654] dark:border-[#1E325C] flex items-center justify-between">
           <div className="flex items-center gap-2.5 min-w-0">
             {customer.photoUrl ? (
-              <img src={customer.photoUrl} alt={trData(customer.name)} className="w-9 h-9 rounded-xl object-cover border border-white/20 flex-shrink-0" />
+              <LazyImage src={customer.photoUrl} alt={trData(customer.name)} className="w-9 h-9 rounded-xl object-cover border border-white/20 flex-shrink-0" />
             ) : (
               <div className="w-9 h-9 rounded-xl bg-white/15 border border-white/20 text-white font-black text-sm flex items-center justify-center flex-shrink-0">
                 {(trData(customer.name) || customer.name).charAt(0).toUpperCase()}
@@ -245,7 +251,8 @@ export const CollectPaymentModal: React.FC<CollectPaymentModalProps> = ({
           <div className="pt-2 flex items-center gap-2">
             <button
               type="submit"
-              className="flex-1 min-h-[42px] py-2.5 px-4 rounded-xl bg-[#155EEF] dark:bg-[#2563EB] hover:bg-[#1249C4] dark:hover:bg-[#1D4ED8] active:scale-95 text-white font-extrabold text-xs transition flex items-center justify-center gap-2 cursor-pointer"
+              disabled={isSubmitting}
+              className="flex-1 min-h-[42px] py-2.5 px-4 rounded-xl bg-[#155EEF] dark:bg-[#2563EB] hover:bg-[#1249C4] dark:hover:bg-[#1D4ED8] active:scale-95 text-white font-extrabold text-xs transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
             >
               <Check className="w-4 h-4 stroke-[3]" />
               <span>{p('Save Payment', 'भुगतान सुरक्षित करें', 'भुगतान सेव करीं', 'भुगतान सुरक्षित करू', 'भुक्तानी सुरक्षित गर्नुहोस्')}</span>

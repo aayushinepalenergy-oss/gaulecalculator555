@@ -44,6 +44,7 @@ import {
   ArrowRightLeft,
   Megaphone,
   Briefcase,
+  Activity,
 } from 'lucide-react';
 import { collection } from 'firebase/firestore';
 import { db } from '../firebase/config';
@@ -75,6 +76,7 @@ import { ConfirmDialog } from '../components/common/ConfirmDialog';
 import { UserAccountsManagementTab } from '../components/admin/UserAccountsManagementTab';
 import { AdMobAdsManagerTab } from '../components/admin/AdMobAdsManagerTab';
 import { DirectAdsManagerTab } from '../components/admin/DirectAdsManagerTab';
+import { SystemManagementTab } from '../components/admin/SystemManagementTab';
 
 // Preserved non-private governance collection accessor
 export const getAccountGovernanceCollection = () => collection(db, 'account_governance');
@@ -88,7 +90,7 @@ interface AdminPanelViewProps {
   showToast: (msg: string) => void;
 }
 
-type AdminTab = 'calendar' | 'branding' | 'admob' | 'direct_ads' | 'security' | 'backups' | 'accounts' | 'audit';
+type AdminTab = 'system' | 'calendar' | 'branding' | 'admob' | 'direct_ads' | 'security' | 'backups' | 'accounts' | 'audit';
 
 export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   language,
@@ -673,6 +675,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       <div className="neu-inset flex rounded-2xl p-1.5 gap-1 overflow-x-auto scrollbar-none">
         {(
           [
+            { id: 'system', icon: Activity, label: 'SYSTEM MANAGEMENT' },
             { id: 'branding', icon: Palette, label: 'Branding & Features' },
             { id: 'admob', icon: Megaphone, label: 'AdMob Ads Manager' },
             { id: 'direct_ads', icon: Briefcase, label: 'Direct Ads Manager' },
@@ -1466,6 +1469,11 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       {/* TAB 7: DIRECT ADVERTISEMENT MANAGEMENT SYSTEM (SEPARATE FROM ADMOB) */}
       {activeTab === 'direct_ads' && (
         <DirectAdsManagerTab language={language} user={adminActor} showToast={showToast} />
+      )}
+
+      {/* TAB 8: SUPER ADMIN SYSTEM MANAGEMENT (9 ENTERPRISE MODULES) */}
+      {activeTab === 'system' && (
+        <SystemManagementTab language={language} showToast={showToast} />
       )}
 
       {/* MODALS */}

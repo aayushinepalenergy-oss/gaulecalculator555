@@ -144,12 +144,12 @@ function readActiveLanguage(explicit?: Language): 'hi' | 'en' | 'ne' {
   const lang =
     explicit ||
     (typeof localStorage !== 'undefined'
-      ? (localStorage.getItem('ghaule_language') as Language | null)
+      ? ((localStorage.getItem('ghaule_lang') || localStorage.getItem('ghaule_language')) as Language | null)
       : null) ||
-    'hi';
-  if (lang === 'en') return 'en';
+    'en';
+  if (lang === 'hi' || lang === 'bho' || lang === 'mai') return 'hi';
   if (lang === 'ne') return 'ne';
-  return 'hi';
+  return 'en';
 }
 
 export function getFriendlyMessage(
@@ -457,7 +457,7 @@ export function redactSensitiveText(input: string): string {
   out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED_TOKEN]');
   // Key=value secrets/passwords/tokens
   out = out.replace(
-    /\b(password|passcode|pin|secret|apikey|api_key|access_token|refresh_token|id_token)\s*[:=]\s*[^\s,;}"']+/gi,
+    /\b(password|passcode|pin|secret|token|apikey|api_key|access_token|refresh_token|id_token)\s*[:=]\s*[^\s,;}"']+/gi,
     '$1=[REDACTED]'
   );
   // Emails (Gmail, etc.)
@@ -581,6 +581,86 @@ function decryptDiagnosticPayload(cipher: string, salt: string): string | null {
   }
 }
 
+const telemetrySentRecent = new Map<string, number>();
+
+function mapCategoryToSystemTelemetry(
+  cat: AppErrorCategory,
+  context: string
+): 'app' | 'firebase' | 'auth' | 'database' | 'storage' | 'api' | 'network' | 'other' {
+  const ctx = context.toLowerCase();
+  if (cat === 'network_offline') return 'network';
+  if (cat === 'google_login_failed' || cat === 'session_expired') return 'auth';
+  if (cat === 'database_unavailable') return 'database';
+  if (cat === 'room_storage_error' || ctx.includes('storage')) return 'storage';
+  if (cat === 'cloud_sync_failed' || ctx.includes('firestore') || ctx.includes('firebase')) return 'firebase';
+  if (ctx.includes('api')) return 'api';
+  if (cat === 'unknown' || ctx.includes('window') || ctx.includes('promise')) return 'app';
+  return 'other';
+}
+
+function forwardAnonymizedErrorTelemetry(entry: DiagnosticLogEntry, classified: ClassifiedAppError): void {
+  if (typeof window === 'undefined') return;
+  if ((globalThis as any).__GHAULE_OFFLINE_TEST__) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  const proto = window.location?.protocol || '';
+  if (proto !== 'http:' && proto !== 'https:') return;
+  if (window.location?.hostname === 'appassets.androidplatform.net') return;
+
+  // Respect remote error tracking flag if configured
+  try {
+    const rawCfg = localStorage.getItem('ghaule_protected_app_config_v1');
+    if (rawCfg) {
+      const parsed = JSON.parse(rawCfg);
+      if (parsed?.features?.remoteConfigFlags?.enableErrorTracking === false) return;
+    }
+  } catch {
+    // ignore storage parse failures
+  }
+
+  const dedupeKey = `${entry.category}:${entry.context}:${entry.errorName}`;
+  const now = Date.now();
+  const prev = telemetrySentRecent.get(dedupeKey) || 0;
+  if (now - prev < 15_000) return;
+  telemetrySentRecent.set(dedupeKey, now);
+  if (telemetrySentRecent.size > 50) {
+    telemetrySentRecent.clear();
+  }
+
+  const severity =
+    classified.category === 'network_offline'
+      ? 'low'
+      : entry.context.includes('window') || entry.context.includes('promise')
+      ? 'high'
+      : classified.severity === 'warning'
+      ? 'medium'
+      : 'medium';
+
+  const platform =
+    typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '') &&
+    Boolean((window as any).AndroidSharedHisab || (window as any).AndroidSync)
+      ? 'android'
+      : 'web';
+
+  try {
+    void fetch('/api/v1/telemetry/errors', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      keepalive: true,
+      body: JSON.stringify({
+        category: mapCategoryToSystemTelemetry(entry.category, entry.context),
+        severity,
+        code: entry.errorName || entry.category,
+        message: redactSensitiveText(entry.redactedSummary || entry.category),
+        source: redactSensitiveText(entry.context || 'app').slice(0, 48),
+        platform,
+        appVersion: '2.5.0',
+      }),
+    }).catch(() => {});
+  } catch {
+    // Never allow telemetry failure to affect users
+  }
+}
+
 class PrivateDiagnosticLogger {
   private memoryFallbackCipher: string | null = null;
 
@@ -656,6 +736,7 @@ class PrivateDiagnosticLogger {
     const next = [...existing, entry].slice(-MAX_DIAG_LOG_ENTRIES);
     const encrypted = encryptDiagnosticPayload(JSON.stringify(next), getDeviceLogSalt());
     this.writeEncryptedRaw(encrypted);
+    forwardAnonymizedErrorTelemetry(entry, classified);
     return entry;
   }
 

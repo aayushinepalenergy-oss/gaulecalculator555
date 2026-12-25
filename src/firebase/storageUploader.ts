@@ -127,8 +127,29 @@ export async function uploadAttachmentDataUri(
   const safeField = sanitizeSegment(fieldName);
   const storagePath = `users/${uid}/${folder}/${safeMod}/${safeId}/${safeField}.genc`;
 
+  let preparedDataUri = dataUri;
+  if (
+    typeof document !== 'undefined' &&
+    !dataUri.startsWith('data:image/webp') &&
+    !(globalThis as any).__GHAULE_TEST_STORAGE_UPLOADER__
+  ) {
+    try {
+      const { convertImageToWebP } = await import('../utils/imageOptimizer');
+      const opt = await convertImageToWebP(dataUri, {
+        maxWidth: 1200,
+        maxHeight: 1200,
+        quality: 0.8,
+      });
+      if (opt.dataUri && opt.dataUri.startsWith('data:image/')) {
+        preparedDataUri = opt.dataUri;
+      }
+    } catch {
+      // Keep original dataUri on non-DOM or decode error
+    }
+  }
+
   // Encrypt binary bytes BEFORE touching Storage or test uploader hooks
-  const { bytes: plainBytes, mimeType } = decodeDataUriToBytes(dataUri);
+  const { bytes: plainBytes, mimeType } = decodeDataUriToBytes(preparedDataUri);
   let encryptedPacket: Uint8Array | null = null;
   try {
     encryptedPacket = await userDriveCrypto.encryptAttachmentBytes(uid, plainBytes, {
