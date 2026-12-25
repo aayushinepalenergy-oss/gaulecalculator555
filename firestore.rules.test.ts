@@ -605,6 +605,54 @@ test('Account Lock/Suspension Write Blocking & Permanent Deletion Registry Enfor
   assert.ok(vhMatchBlock.includes('isNotInPermanentDeletionRegistry('), 'Version history must verify permanent deletion registry');
 });
 
+test('User Feedback & Support Tickets Rules: Owner Isolation, Admin-Only Fields, Anonymous Guest Access & Screenshot Limits', () => {
+  assert.ok(
+    blueprintContent.firestore['/feedback_tickets/{ticketId}'],
+    'Blueprint must define /feedback_tickets/{ticketId}'
+  );
+  assert.match(rulesContent, /match \/feedback_tickets\/\{ticketId\}/);
+
+  const fbBlock =
+    rulesContent.match(/match \/feedback_tickets\/\{ticketId\} \{[\s\S]*?\n    \}/)?.[0] || '';
+
+  assert.ok(fbBlock.includes('isAdmin()'), 'Feedback rules must allow verified Admin read/manage');
+  assert.ok(
+    fbBlock.includes('resource.data.ownerUid == request.auth.uid'),
+    'Feedback read/list must strictly restrict normal users to their own ownerUid'
+  );
+
+  assert.ok(fbBlock.includes("incoming().status == 'submitted'"));
+  assert.ok(fbBlock.includes("incoming().adminReply == ''"));
+  assert.ok(fbBlock.includes('incoming().adminRepliedAt == 0'));
+  assert.ok(fbBlock.includes("incoming().adminRepliedBy == ''"));
+  assert.ok(fbBlock.includes('incoming().unreadByUser == false'));
+
+  assert.ok(rulesContent.includes('function isValidFeedbackOwnerUpdate(ticketId)'));
+  const ownerUpdateFn =
+    rulesContent.match(/function isValidFeedbackOwnerUpdate\(ticketId\) \{[\s\S]*?\n    \}/)?.[0] || '';
+  assert.ok(ownerUpdateFn.includes("hasOnly(['conversationHistory', 'status', 'updatedAt', 'unreadByUser'])"));
+  assert.ok(ownerUpdateFn.includes("existing().status != 'closed'"));
+  assert.ok(ownerUpdateFn.includes("incoming().status in ['submitted', 'under_review']"));
+
+  assert.ok(fbBlock.includes('allow delete: if isValidFeedbackTicketId(ticketId) && isAdmin();'));
+
+  const storageRulesContent = fs.readFileSync(path.resolve(process.cwd(), 'storage.rules'), 'utf8');
+  assert.ok(
+    storageRulesContent.includes('match /feedback_attachments/{userId}/{ticketId}/{allPaths=**}'),
+    'storage.rules must isolate /feedback_attachments/{userId}/{ticketId}'
+  );
+  assert.ok(
+    storageRulesContent.includes('request.resource.size <= 5 * 1024 * 1024'),
+    'storage.rules must enforce 5 MB screenshot limit'
+  );
+  assert.ok(
+    storageRulesContent.includes("'image/png'") &&
+      storageRulesContent.includes("'image/jpeg'") &&
+      storageRulesContent.includes("'image/webp'"),
+    'storage.rules must restrict feedback screenshots to PNG/JPEG/WEBP'
+  );
+});
+
 
 
 

@@ -732,6 +732,94 @@
         "updatedAt": { "type": "number" }
       },
       "required": ["uid", "requestId", "deletionGeneration", "deletedBeforeAt", "status", "updatedAt"]
+    },
+    "FeedbackTicket": {
+      "title": "FeedbackTicket",
+      "description": "User feedback, bug report, or support ticket with owner-only read/follow-up and Super Admin response management",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "ticketId": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "guestSessionId": { "type": "string" },
+        "isGuest": { "type": "boolean" },
+        "userEmail": { "type": "string" },
+        "userName": { "type": "string" },
+        "category": {
+          "type": "string",
+          "enum": [
+            "app_not_working",
+            "calculation_error",
+            "login_problem",
+            "google_account_problem",
+            "data_sync_problem",
+            "data_missing",
+            "pdf_printing_problem",
+            "feature_request",
+            "other_problem"
+          ]
+        },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "attachmentUrls": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "attachmentStoragePaths": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "status": {
+          "type": "string",
+          "enum": ["submitted", "under_review", "in_progress", "admin_replied", "resolved", "closed"]
+        },
+        "adminReply": { "type": "string" },
+        "adminRepliedAt": { "type": "number" },
+        "adminRepliedBy": { "type": "string" },
+        "appVersion": { "type": "string" },
+        "deviceInfo": { "type": "string" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" },
+        "unreadByUser": { "type": "boolean" },
+        "conversationHistory": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "senderRole": { "type": "string", "enum": ["user", "admin"] },
+              "senderName": { "type": "string" },
+              "message": { "type": "string" },
+              "createdAt": { "type": "number" }
+            },
+            "required": ["id", "senderRole", "senderName", "message", "createdAt"]
+          }
+        }
+      },
+      "required": [
+        "id",
+        "ticketId",
+        "ownerUid",
+        "guestSessionId",
+        "isGuest",
+        "userEmail",
+        "userName",
+        "category",
+        "title",
+        "description",
+        "attachmentUrls",
+        "attachmentStoragePaths",
+        "status",
+        "adminReply",
+        "adminRepliedAt",
+        "adminRepliedBy",
+        "appVersion",
+        "deviceInfo",
+        "createdAt",
+        "updatedAt",
+        "unreadByUser",
+        "conversationHistory"
+      ]
     }
   },
   "firestore": {
@@ -998,6 +1086,10 @@
     "/admin_audit_logs/{logId}": {
       "schema": "AdminAuditLog",
       "description": "Immutable Admin operational audit log"
+    },
+    "/feedback_tickets/{ticketId}": {
+      "schema": "FeedbackTicket",
+      "description": "User feedback and support tickets (owner create/read/follow-up only; Super Admin read/reply/status/delete)"
     }
   }
 }

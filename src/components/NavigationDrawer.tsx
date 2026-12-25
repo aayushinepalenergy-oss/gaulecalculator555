@@ -19,6 +19,7 @@ import {
   LogOut,
   Megaphone,
   Database,
+  LifeBuoy,
 } from 'lucide-react';
 import { Language, Currency, UserProfile } from '../types';
 import { ALL_CALCULATORS } from '../data/calculatorList';
@@ -44,6 +45,8 @@ interface NavigationDrawerProps {
   onOpenLoginModal?: () => void;
   onLogout?: () => void | Promise<void>;
   onOpenPrivacyModal?: () => void;
+  onOpenFeedbackModal?: () => void;
+  feedbackBadgeCount?: number;
   onOpenDirectAdModal?: () => void;
   onOpenAdminPanel?: () => void;
 }
@@ -62,6 +65,8 @@ export const NavigationDrawer: React.FC<NavigationDrawerProps> = ({
   onOpenLoginModal,
   onLogout,
   onOpenPrivacyModal,
+  onOpenFeedbackModal,
+  feedbackBadgeCount = 0,
   onOpenDirectAdModal,
   onOpenAdminPanel,
 }) => {
@@ -282,6 +287,50 @@ export const NavigationDrawer: React.FC<NavigationDrawerProps> = ({
             </span>
             <ChevronRight className="w-4 h-4 text-[#68758A] dark:text-[#94A3B8] shrink-0" />
           </button>
+
+          {onOpenFeedbackModal && (
+            <div className="pt-1">
+              <p className="px-2 pb-1 text-[10px] font-extrabold uppercase tracking-wider text-[#68758A] dark:text-[#94A3B8]">
+                {pick5(language, {
+                  en: 'Help & Support',
+                  hi: 'सहायता और समर्थन',
+                  bho: 'मदद आ सहायता',
+                  mai: 'सहायता आ समर्थन',
+                  ne: 'सहायता र समर्थन',
+                })}
+              </p>
+              <button
+                type="button"
+                data-testid="drawer-help-feedback-btn"
+                onClick={() => {
+                  playTapSound();
+                  onOpenFeedbackModal();
+                  onClose();
+                }}
+                className={navLinkClass(false)}
+              >
+                <span className="flex items-center gap-3 min-w-0">
+                  <LifeBuoy className="w-4.5 h-4.5 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" />
+                  <span className="truncate">
+                    {pick5(language, {
+                      en: 'Help & Feedback',
+                      hi: 'समस्या रिपोर्ट करें',
+                      bho: 'समस्या रिपोर्ट करीं',
+                      mai: 'समस्या रिपोर्ट करू',
+                      ne: 'सहायता र समस्या रिपोर्ट',
+                    })}
+                  </span>
+                </span>
+                {feedbackBadgeCount > 0 ? (
+                  <span className="text-[11px] tabular-nums bg-rose-600 text-white font-extrabold px-2 py-0.5 rounded-full shrink-0">
+                    {localizeNumberString(feedbackBadgeCount, language)}
+                  </span>
+                ) : (
+                  <ChevronRight className="w-4 h-4 text-[#68758A] dark:text-[#94A3B8] shrink-0" />
+                )}
+              </button>
+            </div>
+          )}
 
           {onOpenPrivacyModal && (
             <button

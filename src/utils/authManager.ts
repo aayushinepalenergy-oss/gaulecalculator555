@@ -627,7 +627,10 @@ class AuthManager {
         lastLogin: new Date().toISOString(),
         accountStatus: 'guest',
         isGuest: true,
-        guestSessionId: fbUser.uid,
+        guestSessionId:
+          this.activeUser?.isGuest && this.activeUser.guestSessionId
+            ? this.activeUser.guestSessionId
+            : fbUser.uid,
       };
     }
 

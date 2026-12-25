@@ -17,6 +17,7 @@ import { initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore, Timestamp, FieldValue } from 'firebase-admin/firestore';
 import { getStorage } from 'firebase-admin/storage';
+import { getMessaging } from 'firebase-admin/messaging';
 import { onCall, HttpsError } from 'firebase-functions/v2/https';
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
@@ -2058,5 +2059,127 @@ export const purgeExpiredRecycleBinRecords = onSchedule(
         },
       });
     }
+  }
+);
+
+/**
+ * Cloud Function trigger on `/feedback_tickets/{ticketId}` writes:
+ * Dispatches in-app notification + FCM push notification (if user FCM tokens are registered)
+ * whenever the Super Admin replies or resolves a ticket.
+ */
+export const onFeedbackTicketWritten = onDocumentWritten(
+  {
+    document: 'feedback_tickets/{ticketId}',
+    database: DATABASE_ID,
+    region: 'asia-south1',
+  },
+  async (event) => {
+    const before = event.data?.before?.data() as Record<string, any> | undefined;
+    const after = event.data?.after?.data() as Record<string, any> | undefined;
+    if (!after || !after.ownerUid) return;
+
+    const prevReplyAt = Number(before?.adminRepliedAt || 0);
+    const nextReplyAt = Number(after.adminRepliedAt || 0);
+    const statusChangedToReply =
+      after.status === 'admin_replied' && before?.status !== 'admin_replied';
+
+    if (!(nextReplyAt > prevReplyAt || statusChangedToReply)) {
+      return;
+    }
+
+    const db = getProjectFirestore();
+    const ticketId = String(after.ticketId || event.params.ticketId);
+    const ownerUid = String(after.ownerUid);
+    const replyText = String(after.adminReply || '').trim();
+    if (!replyText) return;
+
+    const notifId = `fb_reply_${ticketId}_${nextReplyAt || Date.now()}`;
+    await db
+      .collection('user_notifications')
+      .doc(notifId)
+      .set(
+        {
+          id: notifId,
+          title: `Support Reply (${ticketId})`,
+          message: replyText.slice(0, 1800),
+          type: 'service_info',
+          targetType: 'single',
+          targetUid: ownerUid,
+          targetEmail: String(after.userEmail || ''),
+          targetName: String(after.userName || ''),
+          deliveryStatus: 'sent',
+          createdByUid: 'cloud_function',
+          createdByEmail: 'gaulecalculator@gmail.com',
+          createdAt: nextReplyAt || Timestamp.now().toMillis(),
+        },
+        { merge: true }
+      )
+      .catch(() => {});
+
+    // Optional Firebase Cloud Messaging (FCM) push dispatch when device tokens exist
+    try {
+      const userSnap = await db.collection('users').doc(ownerUid).get();
+      const rawTokens = userSnap.exists ? userSnap.data()?.fcmTokens : null;
+      const tokens = Array.isArray(rawTokens)
+        ? rawTokens.map((t) => String(t || '').trim()).filter(Boolean)
+        : [];
+      if (tokens.length > 0) {
+        await getMessaging().sendEachForMulticast({
+          tokens: tokens.slice(0, 20),
+          notification: {
+            title: `GAULE Support Reply (${ticketId})`,
+            body: replyText.slice(0, 220),
+          },
+          data: {
+            type: 'feedback_reply',
+            ticketId,
+            status: String(after.status || 'admin_replied'),
+          },
+        });
+      }
+    } catch {
+      // FCM token or messaging configuration optional
+    }
+  }
+);
+
+/**
+ * Verified Super Admin callable to delete a feedback ticket and clean up attached Storage files.
+ */
+export const deleteFeedbackTicketAdmin = onCall(
+  { enforceAppCheck: true, region: 'asia-south1' },
+  async (request) => {
+    const authCheck = inspectSuperAdminAuthCaller(request.auth);
+    if (!authCheck.authorized) {
+      throw new HttpsError('permission-denied', authCheck.reason);
+    }
+
+    const ticketId = String((request.data as { ticketId?: string })?.ticketId || '').trim();
+    if (!/^TKT-[0-9]{8}-[A-Z0-9]{6,12}$/.test(ticketId)) {
+      throw new HttpsError('invalid-argument', 'Valid ticketId is required.');
+    }
+
+    const db = getProjectFirestore();
+    const ref = db.collection('feedback_tickets').doc(ticketId);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      throw new HttpsError('not-found', 'Feedback ticket not found.');
+    }
+
+    const data = snap.data() || {};
+    const storagePaths = Array.isArray(data.attachmentStoragePaths)
+      ? data.attachmentStoragePaths.map(String)
+      : [];
+    if (storagePaths.length > 0) {
+      const bucket = getStorage().bucket();
+      for (const p of storagePaths) {
+        if (p.startsWith('feedback_attachments/')) {
+          await bucket.file(p).delete({ ignoreNotFound: true }).catch(() => {});
+        }
+      }
+    }
+
+    await ref.delete();
+    return { ok: true, deletedTicketId: ticketId };
   }
 );

@@ -14,6 +14,7 @@ import {
   LogIn,
   LogOut,
   Mail,
+  LifeBuoy,
 } from 'lucide-react';
 import { Language, UserProfile } from '../../types';
 import { reportAppError, sanitizeUserFacingMessage } from '../../utils/errorSystem';
@@ -36,6 +37,8 @@ interface UserProfileModalProps {
   onOpenLoginModal?: () => void;
   onLogout?: () => void | Promise<void>;
   onOpenAdminPanel?: () => void;
+  onOpenFeedbackModal?: () => void;
+  feedbackBadgeCount?: number;
 }
 
 export const UserProfileModal: React.FC<UserProfileModalProps> = ({
@@ -47,6 +50,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   onOpenLoginModal,
   onLogout,
   onOpenAdminPanel,
+  onOpenFeedbackModal,
+  feedbackBadgeCount = 0,
 }) => {
   // Photo & Identity Verification State
   const [photoLoadFailed, setPhotoLoadFailed] = useState(false);
@@ -623,6 +628,37 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
               </span>
             </div>
           </div>
+
+          {onOpenFeedbackModal && (
+            <button
+              type="button"
+              data-testid="profile-help-feedback-btn"
+              onClick={() => {
+                playTapSound();
+                onClose();
+                onOpenFeedbackModal();
+              }}
+              className="w-full max-w-md min-h-[48px] px-4 rounded-2xl bg-[#EFF4FF] dark:bg-[#162B52] hover:bg-[#DCE7FF] dark:hover:bg-[#1D3664] border border-[#C7D7FE] dark:border-[#2C4C86] text-[#12316B] dark:text-[#EFF4FB] font-extrabold text-xs flex items-center justify-between gap-2 cursor-pointer transition-colors"
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <LifeBuoy className="w-4 h-4 text-[#155EEF] dark:text-[#93C5FD] shrink-0" />
+                <span className="truncate">
+                  {p(
+                    'Help & Feedback / Report Problem',
+                    'सहायता और फ़ीडबैक / समस्या रिपोर्ट करें',
+                    'मदद आ समस्या रिपोर्ट करीं',
+                    'सहायता आ समस्या रिपोर्ट करू',
+                    'सहायता र प्रतिक्रिया / समस्या रिपोर्ट गर्नुहोस्'
+                  )}
+                </span>
+              </span>
+              {feedbackBadgeCount > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-extrabold tabular-nums shrink-0">
+                  {feedbackBadgeCount}
+                </span>
+              )}
+            </button>
+          )}
 
           {onOpenAdminPanel && (
             <button

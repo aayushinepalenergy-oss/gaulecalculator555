@@ -19,6 +19,7 @@ import {
   accountGovernanceUserRouter,
 } from './src/server/userAccountsAdminApi';
 import { sharedHisabApiRouter } from './src/server/sharedHisabApi';
+import { feedbackUserRouter, feedbackAdminRouter } from './src/server/feedbackApi';
 import {
   apiTelemetryMiddleware,
   telemetryApiRouter,
@@ -166,6 +167,10 @@ app.use('/api/v1/account', accountGovernanceUserRouter);
 
 // Mount Trusted Read-Only Shared Hisab API v1 (Firebase RS256 ID Token verified)
 app.use('/api/v1/shared-hisab', sharedHisabApiRouter);
+
+// Mount User Feedback & Admin Support API v1
+app.use('/api/v1/feedback', feedbackUserRouter);
+app.use('/api/v1/admin/feedback', feedbackAdminRouter);
 
 // Dynamic SEO & AI Crawler Endpoints (https://gaulecalculator.com)
 app.get('/sitemap.xml', (_req: Request, res: Response) => {

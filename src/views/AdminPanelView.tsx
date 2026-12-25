@@ -45,6 +45,7 @@ import {
   Megaphone,
   Briefcase,
   Activity,
+  MessageSquare,
 } from 'lucide-react';
 import { collection } from 'firebase/firestore';
 import { db } from '../firebase/config';
@@ -77,6 +78,7 @@ import { UserAccountsManagementTab } from '../components/admin/UserAccountsManag
 import { AdMobAdsManagerTab } from '../components/admin/AdMobAdsManagerTab';
 import { DirectAdsManagerTab } from '../components/admin/DirectAdsManagerTab';
 import { SystemManagementTab } from '../components/admin/SystemManagementTab';
+import { FeedbackManagementTab } from '../components/admin/FeedbackManagementTab';
 
 // Preserved non-private governance collection accessor
 export const getAccountGovernanceCollection = () => collection(db, 'account_governance');
@@ -90,7 +92,7 @@ interface AdminPanelViewProps {
   showToast: (msg: string) => void;
 }
 
-type AdminTab = 'system' | 'calendar' | 'branding' | 'admob' | 'direct_ads' | 'security' | 'backups' | 'accounts' | 'audit';
+type AdminTab = 'system' | 'feedback' | 'calendar' | 'branding' | 'admob' | 'direct_ads' | 'security' | 'backups' | 'accounts' | 'audit';
 
 export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   language,
@@ -676,6 +678,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         {(
           [
             { id: 'system', icon: Activity, label: 'SYSTEM MANAGEMENT' },
+            { id: 'feedback', icon: MessageSquare, label: 'User Feedback & Complaints' },
             { id: 'branding', icon: Palette, label: 'Branding & Features' },
             { id: 'admob', icon: Megaphone, label: 'AdMob Ads Manager' },
             { id: 'direct_ads', icon: Briefcase, label: 'Direct Ads Manager' },
@@ -1474,6 +1477,11 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       {/* TAB 8: SUPER ADMIN SYSTEM MANAGEMENT (9 ENTERPRISE MODULES) */}
       {activeTab === 'system' && (
         <SystemManagementTab language={language} showToast={showToast} />
+      )}
+
+      {/* TAB 9: USER FEEDBACK & COMPLAINTS MANAGEMENT */}
+      {activeTab === 'feedback' && (
+        <FeedbackManagementTab language={language} showToast={showToast} />
       )}
 
       {/* MODALS */}

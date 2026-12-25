@@ -284,7 +284,10 @@ export type SecurityLogEventType =
   | 'CALENDAR_UPDATED'
   | 'BACKUP_POLICY_UPDATED'
   | 'OFFLINE_VAULT_ENROLLED'
-  | 'ACCOUNT_GOVERNANCE_UPDATED';
+  | 'ACCOUNT_GOVERNANCE_UPDATED'
+  | 'ADMIN_FEEDBACK_REPLY'
+  | 'ADMIN_FEEDBACK_STATUS_CHANGE'
+  | 'ADMIN_FEEDBACK_DELETE';
 
 export interface SecurityLogEntry {
   id: string;
@@ -728,4 +731,6 @@ export interface CarBookingRecord {
   createdAt: number;
   updatedAt: number;
 }
+
+export * from './types/feedback';
 

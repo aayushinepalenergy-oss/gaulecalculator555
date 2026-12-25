@@ -1060,6 +1060,154 @@ service cloud.firestore {
       data.updatedAt is number;
     }
 
+    function isValidFeedbackTicketId(ticketId) {
+      return isValidId(ticketId) &&
+        ticketId.matches('^TKT-[0-9]{8}-[A-Z0-9]{6,12}$');
+    }
+
+    function isValidFeedbackMessage(msg, expectedRole) {
+      return msg is map &&
+        msg.keys().hasOnly(['id', 'senderRole', 'senderName', 'message', 'createdAt']) &&
+        msg.keys().hasAll(['id', 'senderRole', 'senderName', 'message', 'createdAt']) &&
+        msg.id is string && msg.id.size() > 0 && msg.id.size() <= 80 &&
+        msg.senderRole == expectedRole &&
+        msg.senderName is string && msg.senderName.size() > 0 && msg.senderName.size() <= 120 &&
+        msg.message is string && msg.message.size() > 0 && msg.message.size() <= 2000 &&
+        msg.createdAt is number && msg.createdAt > 0;
+    }
+
+    function isValidFeedbackAttachmentUrl(url) {
+      return url is string &&
+        url.size() > 0 &&
+        url.size() <= 1024 &&
+        url.matches('^https://(firebasestorage\\.googleapis\\.com|storage\\.googleapis\\.com)/.*');
+    }
+
+    function isValidFeedbackStoragePath(p, ownerUid, ticketId) {
+      return p is string &&
+        p.size() > 0 &&
+        p.size() <= 400 &&
+        p.matches('^feedback_attachments/' + ownerUid + '/' + ticketId + '/[^/]+$');
+    }
+
+    function isValidFeedbackAttachments(data, ticketId) {
+      return data.attachmentUrls is list &&
+        data.attachmentStoragePaths is list &&
+        data.attachmentUrls.size() <= 3 &&
+        data.attachmentStoragePaths.size() == data.attachmentUrls.size() &&
+        (data.attachmentUrls.size() < 1 || (isValidFeedbackAttachmentUrl(data.attachmentUrls[0]) && isValidFeedbackStoragePath(data.attachmentStoragePaths[0], data.ownerUid, ticketId))) &&
+        (data.attachmentUrls.size() < 2 || (isValidFeedbackAttachmentUrl(data.attachmentUrls[1]) && isValidFeedbackStoragePath(data.attachmentStoragePaths[1], data.ownerUid, ticketId))) &&
+        (data.attachmentUrls.size() < 3 || (isValidFeedbackAttachmentUrl(data.attachmentUrls[2]) && isValidFeedbackStoragePath(data.attachmentStoragePaths[2], data.ownerUid, ticketId)));
+    }
+
+    function isValidFeedbackTicketPayload(data, ticketId) {
+      return data.keys().hasOnly([
+        'id',
+        'ticketId',
+        'ownerUid',
+        'guestSessionId',
+        'isGuest',
+        'userEmail',
+        'userName',
+        'category',
+        'title',
+        'description',
+        'attachmentUrls',
+        'attachmentStoragePaths',
+        'status',
+        'adminReply',
+        'adminRepliedAt',
+        'adminRepliedBy',
+        'appVersion',
+        'deviceInfo',
+        'createdAt',
+        'updatedAt',
+        'unreadByUser',
+        'conversationHistory'
+      ]) &&
+      data.keys().hasAll([
+        'id',
+        'ticketId',
+        'ownerUid',
+        'guestSessionId',
+        'isGuest',
+        'userEmail',
+        'userName',
+        'category',
+        'title',
+        'description',
+        'attachmentUrls',
+        'attachmentStoragePaths',
+        'status',
+        'adminReply',
+        'adminRepliedAt',
+        'adminRepliedBy',
+        'appVersion',
+        'deviceInfo',
+        'createdAt',
+        'updatedAt',
+        'unreadByUser',
+        'conversationHistory'
+      ]) &&
+      data.id == ticketId &&
+      data.ticketId == ticketId &&
+      data.ownerUid is string && data.ownerUid.size() > 0 && data.ownerUid.size() <= 160 &&
+      data.guestSessionId is string && data.guestSessionId.size() <= 160 &&
+      data.isGuest is bool &&
+      data.userEmail is string && data.userEmail.size() <= 256 &&
+      data.userName is string && data.userName.size() > 0 && data.userName.size() <= 120 &&
+      data.category in [
+        'app_not_working',
+        'calculation_error',
+        'login_problem',
+        'google_account_problem',
+        'data_sync_problem',
+        'data_missing',
+        'pdf_printing_problem',
+        'feature_request',
+        'other_problem'
+      ] &&
+      data.title is string && data.title.size() >= 3 && data.title.size() <= 160 &&
+      data.description is string && data.description.size() >= 10 && data.description.size() <= 4000 &&
+      isValidFeedbackAttachments(data, ticketId) &&
+      data.status in ['submitted', 'under_review', 'in_progress', 'admin_replied', 'resolved', 'closed'] &&
+      data.adminReply is string && data.adminReply.size() <= 4000 &&
+      data.adminRepliedAt is number && data.adminRepliedAt >= 0 &&
+      data.adminRepliedBy is string && data.adminRepliedBy.size() <= 256 &&
+      data.appVersion is string && data.appVersion.size() > 0 && data.appVersion.size() <= 40 &&
+      data.deviceInfo is string && data.deviceInfo.size() > 0 && data.deviceInfo.size() <= 240 &&
+      data.createdAt is number && data.createdAt > 0 &&
+      data.updatedAt is number && data.updatedAt >= data.createdAt &&
+      data.unreadByUser is bool &&
+      data.conversationHistory is list &&
+      data.conversationHistory.size() >= 1 &&
+      data.conversationHistory.size() <= 30;
+    }
+
+    function isValidFeedbackOwnerUpdate(ticketId) {
+      return isSignedIn() &&
+        existing().ownerUid == request.auth.uid &&
+        isValidFeedbackTicketPayload(incoming(), ticketId) &&
+        incoming().updatedAt >= existing().updatedAt &&
+        (
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['unreadByUser', 'updatedAt']) &&
+            incoming().unreadByUser == false
+          ) ||
+          (
+            existing().status != 'closed' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['conversationHistory', 'status', 'updatedAt', 'unreadByUser']) &&
+            incoming().unreadByUser == false &&
+            incoming().status in ['submitted', 'under_review'] &&
+            incoming().conversationHistory.size() == existing().conversationHistory.size() + 1 &&
+            incoming().conversationHistory.size() <= 30 &&
+            incoming().conversationHistory[0] == existing().conversationHistory[0] &&
+            incoming().conversationHistory[existing().conversationHistory.size() - 1] == existing().conversationHistory[existing().conversationHistory.size() - 1] &&
+            isValidFeedbackMessage(incoming().conversationHistory[incoming().conversationHistory.size() - 1], 'user')
+          )
+        );
+    }
+
     // -------------------------------------------------------------
     // DEFAULT DENY CATCH-ALL
     // -------------------------------------------------------------
@@ -1671,6 +1819,47 @@ service cloud.firestore {
         isValidDirectAdCounterIncrement()
       );
       allow delete: if isValidId(campaignId) && isAdmin();
+    }
+
+    // -------------------------------------------------------------
+    // USER FEEDBACK & SUPPORT TICKETS (/feedback_tickets/{ticketId})
+    // Users (including Firebase Anonymous guest accounts) can create & read ONLY
+    // their own tickets, mark unread replies read, and send follow-up replies
+    // (never touching admin fields or other users' tickets).
+    // ONLY verified Super Admin can read all, reply, change status, or delete.
+    // -------------------------------------------------------------
+    match /feedback_tickets/{ticketId} {
+      allow get: if isValidFeedbackTicketId(ticketId) && (
+        isAdmin() ||
+        (isSignedIn() && resource != null && resource.data.ownerUid == request.auth.uid)
+      );
+      allow list: if isAdmin() || (
+        isSignedIn() && resource.data.ownerUid == request.auth.uid
+      );
+      allow create: if isValidFeedbackTicketId(ticketId) &&
+        isSignedIn() &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().status == 'submitted' &&
+        incoming().adminReply == '' &&
+        incoming().adminRepliedAt == 0 &&
+        incoming().adminRepliedBy == '' &&
+        incoming().unreadByUser == false &&
+        incoming().conversationHistory.size() == 1 &&
+        isValidFeedbackMessage(incoming().conversationHistory[0], 'user') &&
+        isValidFeedbackTicketPayload(incoming(), ticketId) &&
+        isAccountNotWriteLocked(request.auth.uid);
+      allow update: if isValidFeedbackTicketId(ticketId) && (
+        (
+          isAdmin() &&
+          incoming().id == existing().id &&
+          incoming().ticketId == existing().ticketId &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().createdAt == existing().createdAt &&
+          isValidFeedbackTicketPayload(incoming(), ticketId)
+        ) ||
+        isValidFeedbackOwnerUpdate(ticketId)
+      );
+      allow delete: if isValidFeedbackTicketId(ticketId) && isAdmin();
     }
   }
 }

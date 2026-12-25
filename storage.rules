@@ -139,6 +139,26 @@ service firebase.storage {
       allow delete: if isAdmin();
     }
 
+    // User Feedback Screenshot Attachments (strict image MIME allowlist, <= 5 MB, owner + Super Admin read/delete)
+    function isAllowedFeedbackScreenshot() {
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 5 * 1024 * 1024 &&
+        (
+          request.resource.contentType == 'image/png' ||
+          request.resource.contentType == 'image/jpeg' ||
+          request.resource.contentType == 'image/webp'
+        );
+    }
+
+    match /feedback_attachments/{userId}/{ticketId}/{allPaths=**} {
+      allow read: if (isOwner(userId) || isAdmin()) && ticketId.matches('^TKT-[0-9]{8}-[A-Z0-9]{6,12}$');
+      allow create, update: if isOwner(userId) &&
+        ticketId.matches('^TKT-[0-9]{8}-[A-Z0-9]{6,12}$') &&
+        isAllowedFeedbackScreenshot();
+      allow delete: if (isOwner(userId) || isAdmin()) && ticketId.matches('^TKT-[0-9]{8}-[A-Z0-9]{6,12}$');
+    }
+
     // Deny everything outside authenticated user's own namespace
     match /{allPaths=**} {
       allow read, write: if false;

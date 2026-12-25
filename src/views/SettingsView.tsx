@@ -22,6 +22,7 @@ import {
   RefreshCw,
   FileCheck2,
   Cloud,
+  LifeBuoy,
 } from 'lucide-react';
 import { Language, Currency, UserProfile } from '../types';
 import { translations } from '../data/translations';
@@ -52,6 +53,8 @@ interface SettingsViewProps {
   onCurrencyChange: (curr: Currency) => void;
   user?: UserProfile | null;
   onOpenPrivacyModal?: () => void;
+  onOpenFeedbackModal?: () => void;
+  feedbackBadgeCount?: number;
   onOpenDirectAdModal?: () => void;
   onOpenProfileModal?: () => void;
   onOpenLoginModal?: () => void;
@@ -70,6 +73,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onCurrencyChange,
   user,
   onOpenPrivacyModal,
+  onOpenFeedbackModal,
+  feedbackBadgeCount = 0,
   onOpenDirectAdModal,
   onOpenRecycleBin,
   onOpenSyncStatus,
@@ -744,6 +749,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Help & Feedback / समस्या रिपोर्ट करें */}
+      {onOpenFeedbackModal && (
+        <button
+          type="button"
+          data-testid="settings-help-feedback-btn"
+          onClick={() => {
+            playTapSound();
+            onOpenFeedbackModal();
+          }}
+          className="w-full min-h-[54px] p-4 rounded-2xl neu-pressable flex items-center justify-between gap-2 text-[#18243A] dark:text-[#EFF4FB] font-bold text-xs cursor-pointer"
+        >
+          <span className="flex items-center gap-2.5 min-w-0">
+            <LifeBuoy className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" />
+            <span className="truncate">
+              {pick5(language, {
+                en: 'Help & Feedback / Report Problem',
+                hi: 'सहायता और फ़ीडबैक / समस्या रिपोर्ट करें',
+                bho: 'मदद आ समस्या रिपोर्ट करीं',
+                mai: 'सहायता आ समस्या रिपोर्ट करू',
+                ne: 'सहायता र प्रतिक्रिया / समस्या रिपोर्ट गर्नुहोस्',
+              })}
+            </span>
+          </span>
+          <span className="flex items-center gap-2 shrink-0">
+            {feedbackBadgeCount > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-extrabold tabular-nums">
+                {localizeNumberString(feedbackBadgeCount, language)}
+              </span>
+            )}
+            <ChevronRight className="w-4 h-4 text-[#68758A] dark:text-[#94A3B8]" />
+          </span>
+        </button>
+      )}
 
       {/* Privacy Policy Link */}
       {onOpenPrivacyModal && (

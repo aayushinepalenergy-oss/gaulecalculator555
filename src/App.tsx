@@ -72,6 +72,14 @@ import { keyEscrowManager } from './security/keyEscrowManager';
 import { resumePendingAccountDeletionIfAny } from './utils/accountDataDeletion';
 import { getPathForView, resolveRouteFromLocation } from './seo/seoConfig';
 import { useSeoMeta } from './seo/useSeoMeta';
+import {
+  flushOfflineFeedbackQueue,
+  getCachedUserFeedbackTickets,
+  getOfflineFeedbackQueue,
+  getOfflineFollowUpQueue,
+  subscribeFeedbackLocalState,
+  subscribeMyFeedbackTickets,
+} from './utils/feedbackService';
 import './utils/androidBridge';
 
 // Core tab & top calculator loaders (idle-preloaded after splash for instant first-tap opening)
@@ -121,6 +129,7 @@ const NewPhoneRestoreModal = lazyWithRetry(() => import('./components/NewPhoneRe
 const PasalMainView = lazyWithRetry(() => import('./hamroPasal/views/PasalMainView').then((m) => ({ default: m.PasalMainView })));
 const NotFoundView = lazyWithRetry(() => import('./views/NotFoundView').then((m) => ({ default: m.NotFoundView })));
 const PrivacyPolicyView = lazyWithRetry(() => import('./views/PrivacyPolicyView').then((m) => ({ default: m.PrivacyPolicyView })));
+const HelpFeedbackModal = lazyWithRetry(() => import('./components/support/HelpFeedbackModal').then((m) => ({ default: m.HelpFeedbackModal })));
 
 export default function App() {
   const allowAdminPlatform = isAdminAccessEnabledInCurrentPlatform();
@@ -178,6 +187,8 @@ export default function App() {
   const [isProfileModalOpen, setIsProfileModalOpen] = useState<boolean>(false);
   const [isLoginModalOpen, setIsLoginModalOpen] = useState<boolean>(false);
   const [isPrivacyModalOpen, setIsPrivacyModalOpen] = useState<boolean>(false);
+  const [isFeedbackModalOpen, setIsFeedbackModalOpen] = useState<boolean>(false);
+  const [feedbackBadgeCount, setFeedbackBadgeCount] = useState<number>(0);
   const [isDirectAdModalOpen, setIsDirectAdModalOpen] = useState<boolean>(false);
   const [isApkModalOpen, setIsApkModalOpen] = useState<boolean>(false);
   const [is3DModalOpen, setIs3DModalOpen] = useState<boolean>(false);
@@ -270,6 +281,7 @@ export default function App() {
         void admobConfigManager.refreshFromCloud(false);
         if (typeof navigator === 'undefined' || navigator.onLine !== false) {
           void testConnection().catch(() => {});
+          void flushOfflineFeedbackQueue().catch(() => {});
         }
       };
 
@@ -386,6 +398,7 @@ export default function App() {
 
     const handleOnlineRecovery = () => {
       const current = authManager.getCurrentUser();
+      void flushOfflineFeedbackQueue().catch(() => {});
       if (current && !current.isGuest) {
         void resumePendingAccountDeletionIfAny(current.uid).catch(() => {});
         void keyEscrowManager
@@ -411,6 +424,9 @@ export default function App() {
         runScheduledDailyMilkAutoAdd();
         runScheduledByajAutoAdd();
         void autoPurgeExpiredRecycleBin(current?.uid);
+        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          void flushOfflineFeedbackQueue().catch(() => {});
+        }
         if (current && !current.isGuest && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
           void resumePendingAccountDeletionIfAny(current.uid).catch(() => {});
           void syncEngine.flushPendingQueue(current.uid).catch(() => {});
@@ -495,6 +511,40 @@ export default function App() {
       cancelled = true;
     };
   }, [allowAdminPlatform, user?.uid, user?.email, user?.isGuest]);
+
+  // Monitor user's Support/Feedback tickets for unread Admin replies & queued offline items
+  useEffect(() => {
+    const uid = user?.uid || '';
+    const updateCount = (liveTickets?: { unreadByUser?: boolean }[]) => {
+      const tickets = liveTickets ?? (uid ? getCachedUserFeedbackTickets(uid) : []);
+      const unreadReplies = tickets.filter((t) => Boolean(t.unreadByUser)).length;
+      const pendingOffline =
+        getOfflineFeedbackQueue(uid).length + getOfflineFollowUpQueue(uid).length;
+      setFeedbackBadgeCount(unreadReplies + pendingOffline);
+    };
+    updateCount();
+
+    const unsubLocal = subscribeFeedbackLocalState(() => updateCount());
+    const unsubLive = subscribeMyFeedbackTickets((tickets, newlyReplied) => {
+      updateCount(tickets);
+      if (newlyReplied) {
+        const safeMsg = sanitizeUserFacingMessage(
+          `Support reply received for ${newlyReplied.ticketId}`,
+          'toast',
+          activeLanguageRef.current
+        );
+        setToastMessage(safeMsg);
+        setTimeout(() => {
+          setToastMessage(null);
+        }, 3500);
+      }
+    }, uid);
+
+    return () => {
+      unsubLocal();
+      unsubLive();
+    };
+  }, [user?.uid]);
 
   // Persist current tool/view and navigation history across temporary interruptions
   useEffect(() => {
@@ -593,6 +643,7 @@ export default function App() {
         setShowWelcomeSplash(false);
         return true;
       }
+      if (isFeedbackModalOpen) { setIsFeedbackModalOpen(false); return true; }
       if (isPrivacyModalOpen) { setIsPrivacyModalOpen(false); return true; }
       if (isDirectAdModalOpen) { setIsDirectAdModalOpen(false); return true; }
       if (isSyncStatusOpen) { setIsSyncStatusOpen(false); return true; }
@@ -1228,6 +1279,8 @@ export default function App() {
                 onCurrencyChange={handleCurrencyChange}
                 user={user}
                 onOpenPrivacyModal={() => setIsPrivacyModalOpen(true)}
+                onOpenFeedbackModal={() => setIsFeedbackModalOpen(true)}
+                feedbackBadgeCount={feedbackBadgeCount}
                 onOpenDirectAdModal={isAuthorizedAdminUser ? () => setIsDirectAdModalOpen(true) : undefined}
                 onOpenProfileModal={() => setIsProfileModalOpen(true)}
                 onOpenLoginModal={() => setIsLoginModalOpen(true)}
@@ -1543,6 +1596,8 @@ export default function App() {
               onOpenLoginModal={() => setIsLoginModalOpen(true)}
               onLogout={handleLogout}
               onOpenPrivacyModal={() => setIsPrivacyModalOpen(true)}
+              onOpenFeedbackModal={() => setIsFeedbackModalOpen(true)}
+              feedbackBadgeCount={feedbackBadgeCount}
               onOpenDirectAdModal={isAuthorizedAdminUser ? () => setIsDirectAdModalOpen(true) : undefined}
               onOpenAdminPanel={isAuthorizedAdminUser ? openAdminPanel : undefined}
             />
@@ -1594,6 +1649,8 @@ export default function App() {
               onOpenLoginModal={() => setIsLoginModalOpen(true)}
               onLogout={handleLogout}
               onOpenAdminPanel={isAuthorizedAdminUser ? openAdminPanel : undefined}
+              onOpenFeedbackModal={() => setIsFeedbackModalOpen(true)}
+              feedbackBadgeCount={feedbackBadgeCount}
             />
           )}
 
@@ -1633,6 +1690,17 @@ export default function App() {
               isOpen={isPrivacyModalOpen}
               onClose={() => setIsPrivacyModalOpen(false)}
               language={language}
+            />
+          )}
+
+          {/* Help & Feedback / Support Ticket Modal */}
+          {isFeedbackModalOpen && (
+            <HelpFeedbackModal
+              isOpen={isFeedbackModalOpen}
+              onClose={() => setIsFeedbackModalOpen(false)}
+              language={language}
+              user={user}
+              showToast={showToast}
             />
           )}
 
