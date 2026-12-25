@@ -64,6 +64,7 @@ export interface NoteItem {
   title: string;
   content: string;
   category: 'Uncategorized' | 'Personal' | 'Daily Tasks' | 'Milk Ledger' | 'Shop';
+  photoUrl?: string;
   createdAt: number;
   updatedAt: number;
   isPinned?: boolean;
@@ -82,16 +83,40 @@ export interface ByajPayment {
   interestRate?: number;
 }
 
+export type ByajEditField =
+  | 'borrowerName'
+  | 'phone'
+  | 'principal'
+  | 'monthlyRate'
+  | 'startDate'
+  | 'note'
+  | 'photos'
+  | 'isSettled';
+
+export interface ByajEditChange {
+  field: ByajEditField;
+  oldValue: string;
+  newValue: string;
+}
+
+export interface ByajEditLog {
+  id: string;
+  editedAt: number;
+  changes: ByajEditChange[];
+}
+
 export interface ByajLedgerEntry {
   id: string;
   borrowerName: string;
   phone?: string;
   photoUrl?: string; // फोटो / ऋणी वा धितो फोटो (Base64 data or URL)
+  attachments?: string[]; // अतिरिक्त फोटो / और ऋण या कागजात की फोटो (Base64 data or URL)
   principal: number; // साँवा रकम
   monthlyRate: number; // मासिक ब्याज दर % (उदा. २%, ३%)
   startDate: string; // ऋण लिएको मिति (YYYY-MM-DD)
   note?: string;
   payments: ByajPayment[];
+  editHistory?: ByajEditLog[]; // हिसाब संपादन इतिहास / सम्पादन लग
   isSettled?: boolean;
   settledDate?: string; // YYYY-MM-DD when settled
   autoAddDaily?: boolean; // Default true: auto-add daily interest at 12:01 AM

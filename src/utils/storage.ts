@@ -1,4 +1,4 @@
-import { CalculationHistoryItem, CustomerItem, MilkDiaryEntry, NoteItem, Language, Currency, ByajLedgerEntry, ByajPayment } from '../types';
+import { CalculationHistoryItem, CustomerItem, MilkDiaryEntry, NoteItem, Language, Currency, ByajLedgerEntry, ByajPayment, ByajEditChange, ByajEditLog } from '../types';
 import { authManager } from './authManager';
 import { syncEngine } from '../firebase/syncEngine';
 import { formatDateToBS } from './nepaliCalendar';
@@ -394,6 +394,93 @@ export function getStoredByajLedger(): ByajLedgerEntry[] {
   return readJsonCached<ByajLedgerEntry[]>(getKey(BASE_KEYS.BYAJ_LEDGER), []);
 }
 
+function collectByajEntryPhotos(entry: {
+  photoUrl?: string;
+  attachments?: string[];
+}): string[] {
+  const merged = [
+    ...(entry.photoUrl ? [entry.photoUrl] : []),
+    ...(Array.isArray(entry.attachments) ? entry.attachments : []),
+  ].filter((src): src is string => typeof src === 'string' && src.trim().length > 0);
+  return Array.from(new Set(merged));
+}
+
+function buildByajEditChanges(
+  prev: ByajLedgerEntry,
+  next: Omit<ByajLedgerEntry, 'id' | 'createdAt' | 'updatedAt'>
+): ByajEditChange[] {
+  const changes: ByajEditChange[] = [];
+
+  const prevName = (prev.borrowerName || '').trim();
+  const nextName = (next.borrowerName || '').trim();
+  if (prevName !== nextName) {
+    changes.push({ field: 'borrowerName', oldValue: prevName, newValue: nextName });
+  }
+
+  const prevPhone = (prev.phone || '').trim();
+  const nextPhone = (next.phone || '').trim();
+  if (prevPhone !== nextPhone) {
+    changes.push({ field: 'phone', oldValue: prevPhone, newValue: nextPhone });
+  }
+
+  const prevPrincipal = Number(prev.principal || 0);
+  const nextPrincipal = Number(next.principal || 0);
+  if (prevPrincipal !== nextPrincipal) {
+    changes.push({
+      field: 'principal',
+      oldValue: String(prevPrincipal),
+      newValue: String(nextPrincipal),
+    });
+  }
+
+  const prevRate = Number(prev.monthlyRate || 0);
+  const nextRate = Number(next.monthlyRate || 0);
+  if (prevRate !== nextRate) {
+    changes.push({
+      field: 'monthlyRate',
+      oldValue: String(prevRate),
+      newValue: String(nextRate),
+    });
+  }
+
+  const prevDate = (prev.startDate || '').trim();
+  const nextDate = (next.startDate || '').trim();
+  if (prevDate !== nextDate) {
+    changes.push({ field: 'startDate', oldValue: prevDate, newValue: nextDate });
+  }
+
+  const prevNote = (prev.note || '').trim();
+  const nextNote = (next.note || '').trim();
+  if (prevNote !== nextNote) {
+    changes.push({ field: 'note', oldValue: prevNote, newValue: nextNote });
+  }
+
+  const prevPhotos = collectByajEntryPhotos(prev);
+  const nextPhotos = collectByajEntryPhotos(next);
+  const photosChanged =
+    prevPhotos.length !== nextPhotos.length ||
+    prevPhotos.some((src, idx) => src !== nextPhotos[idx]);
+  if (photosChanged) {
+    changes.push({
+      field: 'photos',
+      oldValue: String(prevPhotos.length),
+      newValue: String(nextPhotos.length),
+    });
+  }
+
+  const prevSettled = Boolean(prev.isSettled);
+  const nextSettled = Boolean(next.isSettled);
+  if (prevSettled !== nextSettled) {
+    changes.push({
+      field: 'isSettled',
+      oldValue: prevSettled ? 'settled' : 'active',
+      newValue: nextSettled ? 'settled' : 'active',
+    });
+  }
+
+  return changes;
+}
+
 export function saveByajLedgerEntry(
   entry: Omit<ByajLedgerEntry, 'id' | 'createdAt' | 'updatedAt'>,
   id?: string
@@ -407,8 +494,27 @@ export function saveByajLedgerEntry(
 
   if (id) {
     const existing = entries.find((e) => e.id === id);
+    const prevHistory: ByajEditLog[] = Array.isArray(existing?.editHistory)
+      ? existing.editHistory
+      : Array.isArray(entry.editHistory)
+      ? entry.editHistory
+      : [];
+    const changes = existing ? buildByajEditChanges(existing, entry) : [];
+    const nextHistory: ByajEditLog[] =
+      changes.length > 0
+        ? [
+            {
+              id: `edit_${now}_${Math.random().toString(36).substr(2, 4)}`,
+              editedAt: now,
+              changes,
+            },
+            ...prevHistory,
+          ]
+        : prevHistory;
+
     const draft: ByajLedgerEntry = {
       ...entry,
+      ...(nextHistory.length > 0 ? { editHistory: nextHistory } : {}),
       autoAddDaily,
       autoAddTime,
       pausedAtDate: undefined,
@@ -523,15 +629,30 @@ export function toggleByajSettled(entryId: string): ByajLedgerEntry | null {
   if (!target) return null;
 
   const nowDate = new Date();
+  const nowMs = nowDate.getTime();
   const nextSettled = !target.isSettled;
   const currentMetrics = calculateByajEntryMetrics(target, nowDate);
+  const prevHistory: ByajEditLog[] = Array.isArray(target.editHistory) ? target.editHistory : [];
+  const statusLog: ByajEditLog = {
+    id: `edit_${nowMs}_${Math.random().toString(36).substr(2, 4)}`,
+    editedAt: nowMs,
+    changes: [
+      {
+        field: 'isSettled',
+        oldValue: target.isSettled ? 'settled' : 'active',
+        newValue: nextSettled ? 'settled' : 'active',
+      },
+    ],
+  };
+
   const updatedEntry: ByajLedgerEntry = {
     ...target,
+    editHistory: [statusLog, ...prevHistory],
     isSettled: nextSettled,
     settledDate: nextSettled ? currentMetrics.cutoffIso || getLocalTodayIso(nowDate) : undefined,
     autoAccruedDays: currentMetrics.totalDays,
     autoAccruedInterest: currentMetrics.totalAccruedInterest,
-    updatedAt: nowDate.getTime(),
+    updatedAt: nowMs,
   };
 
   const updated = entries.map((e) => (e.id === entryId ? updatedEntry : e));

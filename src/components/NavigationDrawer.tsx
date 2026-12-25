@@ -549,7 +549,7 @@ export const NavigationDrawer: React.FC<NavigationDrawerProps> = ({
                 </span>
               </span>
               <div className="flex flex-wrap gap-1.5 neu-inset-sm p-1.5 rounded-xl text-[11px] font-bold" data-no-translate="true">
-                {SUPPORTED_LANGUAGES.map((opt) => (
+                {SUPPORTED_LANGUAGES.filter((opt) => opt.code !== 'bho' && opt.code !== 'mai').map((opt) => (
                   <button
                     key={opt.code}
                     type="button"

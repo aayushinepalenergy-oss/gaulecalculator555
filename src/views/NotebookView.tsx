@@ -48,6 +48,8 @@ import {
   MilkDiaryEntry,
   ByajLedgerEntry,
   ByajPayment,
+  ByajEditLog,
+  ByajEditChange,
 } from '../types';
 import { translations } from '../data/translations';
 import {
@@ -349,13 +351,16 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
   const [selectedByajId, setSelectedByajId] = useState<string | null>(null);
   const [expandedByajId, setExpandedByajId] = useState<string | null>(null);
 
-  // New Byaj Form
+  const [editingByajId, setEditingByajId] = useState<string | null>(null);
+
+  // New / Edit Byaj Form
   const [borrowerName, setBorrowerName] = useState('');
   const [borrowerPhone, setBorrowerPhone] = useState('');
   const [principalAmount, setPrincipalAmount] = useState('50000');
   const [monthlyRatePercent, setMonthlyRatePercent] = useState('2');
   const [startDate, setStartDate] = useState(() => getLocalTodayIso());
   const [byajNote, setByajNote] = useState('');
+  const [byajPhotos, setByajPhotos] = useState<string[]>([]);
   const [byajLiveNowMs, setByajLiveNowMs] = useState<number>(() => Date.now());
 
   // Payment Form States
@@ -381,7 +386,7 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
   // Payment History State
   const [isByajHistoryModalOpen, setIsByajHistoryModalOpen] = useState(false);
   const [historyByajId, setHistoryByajId] = useState<string | null>(null);
-  const [historyFilterType, setHistoryFilterType] = useState<'all' | 'interest' | 'principal'>('all');
+  const [historyFilterType, setHistoryFilterType] = useState<'all' | 'interest' | 'principal' | 'edits'>('all');
   const [previewBillPhoto, setPreviewBillPhoto] = useState<string | null>(null);
   const [deletePaymentConfirm, setDeletePaymentConfirm] = useState<{ entryId: string; paymentId: string } | null>(null);
 
@@ -445,6 +450,40 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
     };
   }, [activeTab]);
 
+  const getEntryPhotos = (entry: ByajLedgerEntry): string[] => {
+    const merged = [
+      ...(entry.photoUrl ? [entry.photoUrl] : []),
+      ...(Array.isArray(entry.attachments) ? entry.attachments : []),
+    ].filter((src): src is string => typeof src === 'string' && src.trim().length > 0);
+    return Array.from(new Set(merged));
+  };
+
+  const handleOpenNewByaj = () => {
+    playTapSound();
+    setEditingByajId(null);
+    setBorrowerName('');
+    setBorrowerPhone('');
+    setPrincipalAmount('50000');
+    setMonthlyRatePercent('2');
+    setStartDate(getLocalTodayIso());
+    setByajNote('');
+    setByajPhotos([]);
+    setIsByajModalOpen(true);
+  };
+
+  const handleEditByaj = (entry: ByajLedgerEntry) => {
+    playTapSound();
+    setEditingByajId(entry.id);
+    setBorrowerName(entry.borrowerName || '');
+    setBorrowerPhone(entry.phone || '');
+    setPrincipalAmount(String(entry.principal || 0));
+    setMonthlyRatePercent(String(entry.monthlyRate || 2));
+    setStartDate(entry.startDate || getLocalTodayIso());
+    setByajNote(entry.note || '');
+    setByajPhotos(getEntryPhotos(entry));
+    setIsByajModalOpen(true);
+  };
+
   const handleSaveByajLoan = () => {
     if (!borrowerName.trim()) {
       showToast(
@@ -473,35 +512,57 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
       return;
     }
 
+    const existing = editingByajId
+      ? byajEntries.find((e) => e.id === editingByajId)
+      : undefined;
+
     playSuccessSound();
-    saveByajLedgerEntry({
-      borrowerName: borrowerName.trim(),
-      phone: borrowerPhone.trim(),
-      principal: p,
-      monthlyRate: r,
-      startDate,
-      autoAddDaily: true,
-      autoAddTime: DEFAULT_BYAJ_AUTO_TIME,
-      note: byajNote.trim(),
-      payments: [],
-      isSettled: false,
-    });
+    saveByajLedgerEntry(
+      {
+        borrowerName: borrowerName.trim(),
+        phone: borrowerPhone.trim(),
+        photoUrl: byajPhotos[0] || undefined,
+        attachments: byajPhotos.length > 0 ? byajPhotos : undefined,
+        principal: p,
+        monthlyRate: r,
+        startDate,
+        autoAddDaily: true,
+        autoAddTime: DEFAULT_BYAJ_AUTO_TIME,
+        note: byajNote.trim(),
+        payments: existing ? existing.payments : [],
+        ...(existing?.editHistory ? { editHistory: existing.editHistory } : {}),
+        isSettled: existing ? !!existing.isSettled : false,
+        ...(existing?.settledDate ? { settledDate: existing.settledDate } : {}),
+      },
+      editingByajId || undefined
+    );
 
     refreshByaj();
+    const wasEditing = !!editingByajId;
+    setEditingByajId(null);
     setIsByajModalOpen(false);
     setBorrowerName('');
     setBorrowerPhone('');
     setPrincipalAmount('50000');
     setMonthlyRatePercent('2');
     setByajNote('');
+    setByajPhotos([]);
     showToast(
-      pick5(
-        'New interest account saved!',
-        'नया ब्याज खाता सुरक्षित हुआ!',
-        'नया ब्याज खाता सेव भइल!',
-        'नव ब्याज खाता सुरक्षित भेल!',
-        'नयाँ ब्याज खाता सुरक्षित भयो!'
-      )
+      wasEditing
+        ? pick5(
+            'Interest account updated!',
+            'ब्याज खाता अपडेट हो गया!',
+            'ब्याज खाता अपडेट भइल!',
+            'ब्याज खाता अपडेट भेल!',
+            'ब्याज खाता अद्यावधिक भयो!'
+          )
+        : pick5(
+            'New interest account saved!',
+            'नया ब्याज खाता सुरक्षित हुआ!',
+            'नया ब्याज खाता सेव भइल!',
+            'नव ब्याज खाता सुरक्षित भेल!',
+            'नयाँ ब्याज खाता सुरक्षित भयो!'
+          )
     );
   };
 
@@ -518,37 +579,71 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
     }
   };
 
-  const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const img = new Image();
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        const maxDim = 600;
-        let width = img.width;
-        let height = img.height;
-        if (width > maxDim || height > maxDim) {
-          if (width > height) {
-            height = Math.round((height * maxDim) / width);
-            width = maxDim;
-          } else {
-            width = Math.round((width * maxDim) / height);
-            height = maxDim;
+  const compressImageFile = (file: File): Promise<string | null> =>
+    new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        const img = new Image();
+        img.onload = () => {
+          const canvas = document.createElement('canvas');
+          const maxDim = 600;
+          let width = img.width;
+          let height = img.height;
+          if (width > maxDim || height > maxDim) {
+            if (width > height) {
+              height = Math.round((height * maxDim) / width);
+              width = maxDim;
+            } else {
+              width = Math.round((width * maxDim) / height);
+              height = maxDim;
+            }
           }
-        }
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        ctx?.drawImage(img, 0, 0, width, height);
-        const compressed = canvas.toDataURL('image/jpeg', 0.8);
-        setPaymentBillPhoto(compressed);
-        playSuccessSound();
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          ctx?.drawImage(img, 0, 0, width, height);
+          resolve(canvas.toDataURL('image/jpeg', 0.8));
+        };
+        img.onerror = () => resolve(null);
+        img.src = event.target?.result as string;
       };
-      img.src = event.target?.result as string;
-    };
-    reader.readAsDataURL(file);
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(file);
+    });
+
+  const compressSelectedImage = (
+    e: React.ChangeEvent<HTMLInputElement>,
+    onCompressed: (dataUrl: string) => void
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    compressImageFile(file).then((compressed) => {
+      if (compressed) {
+        onCompressed(compressed);
+        playSuccessSound();
+      }
+    });
+  };
+
+  const compressMultipleImages = (
+    e: React.ChangeEvent<HTMLInputElement>,
+    onAppend: (dataUrls: string[]) => void
+  ) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+    Promise.all(files.map((f) => compressImageFile(f))).then((results) => {
+      const valid = results.filter((r): r is string => !!r);
+      if (valid.length > 0) {
+        onAppend(valid);
+        playSuccessSound();
+      }
+    });
+  };
+
+  const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    compressSelectedImage(e, setPaymentBillPhoto);
   };
 
   const handleResetPaymentForm = () => {
@@ -718,11 +813,81 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
     );
   };
 
-  const handleOpenHistory = (entryId: string | null = null) => {
+  const handleOpenHistory = (
+    entryId: string | null = null,
+    initialFilter: 'all' | 'interest' | 'principal' | 'edits' = 'all'
+  ) => {
     playTapSound();
     setHistoryByajId(entryId);
-    setHistoryFilterType('all');
+    setHistoryFilterType(initialFilter);
     setIsByajHistoryModalOpen(true);
+  };
+
+  const getEditFieldLabel = (field: ByajEditChange['field']) => {
+    switch (field) {
+      case 'borrowerName':
+        return pick5('Borrower Name', 'ऋणी का नाम', 'ऋणी के नाम', 'ऋणीक नाम', 'ऋणीको नाम');
+      case 'phone':
+        return pick5('Contact Number', 'संपर्क नंबर', 'फोन नंबर', 'सम्पर्क नम्बर', 'सम्पर्क नम्बर');
+      case 'principal':
+        return pick5('Principal Amount', 'मूलधन राशि', 'मूलधन रकम', 'मूलधन राशि', 'साँवा रकम');
+      case 'monthlyRate':
+        return pick5('Interest Rate', 'ब्याज दर', 'ब्याज दर', 'ब्याज दर', 'ब्याज दर');
+      case 'startDate':
+        return pick5('Loan Date', 'ऋण तिथि', 'कर्जा तारीख', 'ऋण तिथि', 'ऋण मिति');
+      case 'note':
+        return pick5('Notes / Collateral', 'विवरण / गिरवी', 'विवरण / गिरवी', 'विवरण / धितो', 'विवरण / धितो');
+      case 'photos':
+        return pick5('Photos', 'फोटो', 'फोटो', 'फोटो', 'फोटो');
+      case 'isSettled':
+        return pick5('Status', 'खाता स्थिति', 'खाता स्थिति', 'खाता स्थिति', 'खाता स्थिति');
+      default:
+        return field;
+    }
+  };
+
+  const formatEditFieldValue = (field: ByajEditChange['field'], val: string) => {
+    if (field === 'principal') {
+      return fmtCur(parseFloat(val) || 0);
+    }
+    if (field === 'monthlyRate') {
+      return `${fmtNum(val || '0')}%`;
+    }
+    if (field === 'startDate') {
+      return val ? formatDateToBS(val, language) : '—';
+    }
+    if (field === 'photos') {
+      const count = parseInt(val || '0', 10) || 0;
+      return `${fmtNum(count)} ${pick5('photo(s)', 'फोटो', 'फोटो', 'फोटो', 'फोटो')}`;
+    }
+    if (field === 'isSettled') {
+      return val === 'settled'
+        ? pick5('Settled', 'चुकता', 'चुकता', 'चुकता', 'चुक्ता')
+        : pick5('Active', 'सक्रिय', 'सक्रिय', 'सक्रिय', 'सक्रिय');
+    }
+    return val ? translateUserData(val, language) : pick5('Empty', 'खाली', 'खाली', 'खाली', 'खाली');
+  };
+
+  const formatEditTimestamp = (ms: number) => {
+    try {
+      const d = new Date(ms);
+      if (isNaN(d.getTime())) return '';
+      const datePart = formatDateToBS(d, language);
+      const timePart = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      return `${datePart} · ${timePart}`;
+    } catch {
+      return '';
+    }
+  };
+
+  const getPaymentSortTimestamp = (p: ByajPayment) => {
+    const match = /^pay_(\d+)_/.exec(p.id || '');
+    if (match) {
+      const parsed = Number(match[1]);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    const dt = new Date(p.date || '').getTime();
+    return Number.isFinite(dt) ? dt : 0;
   };
 
   const handleDeleteSinglePayment = (entryId: string, paymentId: string) => {
@@ -866,6 +1031,7 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
   const [noteTitle, setNoteTitle] = useState('');
   const [noteContent, setNoteContent] = useState('');
   const [noteCategory, setNoteCategory] = useState<NoteItem['category']>('Personal');
+  const [notePhoto, setNotePhoto] = useState('');
 
   const filteredNotes = notes.filter((n) => {
     const matchesCat = noteFilter === 'All' || n.category === noteFilter;
@@ -882,6 +1048,7 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
     setNoteTitle('');
     setNoteContent('');
     setNoteCategory('Personal');
+    setNotePhoto('');
     setIsNoteModalOpen(true);
   };
 
@@ -891,21 +1058,24 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
     setNoteTitle(note.title);
     setNoteContent(note.content);
     setNoteCategory(note.category);
+    setNotePhoto(note.photoUrl || '');
     setIsNoteModalOpen(true);
   };
 
   const handleSaveNote = () => {
-    if (!noteTitle.trim() && !noteContent.trim()) return;
+    if (!noteTitle.trim() && !noteContent.trim() && !notePhoto) return;
     playSuccessSound();
     saveNote(
       {
         title: noteTitle.trim() || 'Untitled Note',
         content: noteContent.trim(),
         category: noteCategory,
+        photoUrl: notePhoto || undefined,
       },
       editingNoteId || undefined
     );
     setNotes(getStoredNotes());
+    setNotePhoto('');
     setIsNoteModalOpen(false);
     showToast(
       pick5(
@@ -1144,10 +1314,7 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
 
               <button
                 type="button"
-                onClick={() => {
-                  playTapSound();
-                  setIsByajModalOpen(true);
-                }}
+                onClick={handleOpenNewByaj}
                 className="flex items-center gap-1.5 bg-[#EAF0F8] text-[#2455C5] hover:bg-white px-3.5 py-2 rounded-xl text-xs font-bold shadow-sm active:scale-[0.97] transition cursor-pointer shrink-0 min-h-[40px]"
               >
                 <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
@@ -1246,10 +1413,7 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => {
-                    playTapSound();
-                    setIsByajModalOpen(true);
-                  }}
+                  onClick={handleOpenNewByaj}
                   className="neu-btn-blue inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl text-xs font-bold cursor-pointer min-h-[44px]"
                 >
                   <Plus className="w-4 h-4 stroke-[2.5]" />
@@ -1273,6 +1437,8 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                       ? `${parts[0].slice(0, 1)}${parts[1].slice(0, 1)}`
                       : clean.slice(0, 2) || 'NJ';
                   const isExpanded = expandedByajId === entry.id;
+                  const entryPhotos = getEntryPhotos(entry);
+                  const editCount = entry.editHistory?.length || 0;
 
                   return (
                     <div
@@ -1292,9 +1458,32 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                       {/* Top Header Section: Avatar + Details + Highlight Box */}
                       <div className="flex items-center justify-between gap-2.5">
                         <div className="flex items-center gap-3 min-w-0">
-                          <div className="w-11 h-11 rounded-xl neu-inset-sm text-[#2455C5] dark:text-[#7BA5FF] font-bold text-sm flex items-center justify-center shrink-0">
-                            {initials}
-                          </div>
+                          {entryPhotos.length > 0 ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPreviewBillPhoto(entryPhotos[0] || null);
+                              }}
+                              className="relative w-11 h-11 rounded-xl neu-inset-sm overflow-hidden shrink-0 cursor-pointer hover:opacity-90 transition"
+                              title={pick5('View photo', 'फोटो देखें', 'फोटो देखीं', 'फोटो देखू', 'फोटो हेर्नुहोस्')}
+                            >
+                              <img
+                                src={entryPhotos[0]}
+                                alt={translateUserData(entry.borrowerName, language)}
+                                className="w-full h-full object-cover"
+                              />
+                              {entryPhotos.length > 1 && (
+                                <span className="absolute bottom-0.5 right-0.5 px-1 rounded bg-[#0F172A]/80 text-white text-[9px] font-bold leading-tight tabular-nums">
+                                  +{fmtNum(entryPhotos.length - 1)}
+                                </span>
+                              )}
+                            </button>
+                          ) : (
+                            <div className="w-11 h-11 rounded-xl neu-inset-sm text-[#2455C5] dark:text-[#7BA5FF] font-bold text-sm flex items-center justify-center shrink-0">
+                              {initials}
+                            </div>
+                          )}
 
                           <div className="min-w-0">
                             <div className="flex items-center gap-2">
@@ -1344,6 +1533,29 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                               <p className="text-[11px] text-[#68758A] dark:text-[#94A3B8] mt-0.5 truncate">
                                 {translateUserData(entry.note, language)}
                               </p>
+                            )}
+
+                            {editCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleOpenHistory(entry.id, 'edits');
+                                }}
+                                className="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded-lg bg-[#2455C5]/10 dark:bg-[#7BA5FF]/15 text-[#2455C5] dark:text-[#7BA5FF] text-[10px] font-bold hover:underline cursor-pointer tabular-nums"
+                                title={pick5('View edit history', 'संपादन इतिहास देखें', 'एडिट इतिहास देखीं', 'एडिट इतिहास देखू', 'सच्याइएको इतिहास हेर्नुहोस्')}
+                              >
+                                <Edit3 className="w-2.5 h-2.5 shrink-0" />
+                                <span>
+                                  {pick5(
+                                    `Edited ${fmtNum(editCount)}x · History`,
+                                    `${fmtNum(editCount)} बार बदला गया · इतिहास`,
+                                    `${fmtNum(editCount)} बेरी बदलल · इतिहास`,
+                                    `${fmtNum(editCount)} बेर बदलल · इतिहास`,
+                                    `${fmtNum(editCount)} पटक सच्याइएको · इतिहास`
+                                  )}
+                                </span>
+                              </button>
                             )}
                           </div>
                         </div>
@@ -1495,6 +1707,84 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                             </div>
                           )}
 
+                          {/* Edit History Preview Strip */}
+                          {editCount > 0 && entry.editHistory && (
+                            <div className="flex items-center justify-between neu-inset-sm rounded-xl px-3 py-2 text-xs gap-2">
+                              <div className="flex items-center gap-1.5 text-[#68758A] dark:text-[#94A3B8] font-medium min-w-0">
+                                <Edit3 className="w-3.5 h-3.5 text-[#B45309] dark:text-[#FBBF24] shrink-0" />
+                                <span className="truncate tabular-nums">
+                                  {pick5('Edited:', 'बदलाव:', 'बदलाव:', 'परिवर्तन:', 'सच्याइएको:')}{' '}
+                                  <strong className="font-bold text-[#18243A] dark:text-[#EFF4FB]">
+                                    {fmtNum(editCount)} {pick5('times', 'बार', 'बेरी', 'बेर', 'पटक')}
+                                  </strong>{' '}
+                                  ({entry.editHistory[0].changes.map((c) => getEditFieldLabel(c.field)).join(', ')})
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleOpenHistory(entry.id, 'edits')}
+                                className="font-semibold text-[#2455C5] dark:text-[#7BA5FF] hover:underline text-[11px] flex items-center gap-1 shrink-0 cursor-pointer"
+                              >
+                                <span>{pick5('See Changes', 'बदलाव देखें', 'बदलाव देखीं', 'परिवर्तन देखू', 'विवरण हेर्नुहोस्')}</span>
+                                <ArrowRight className="w-3 h-3" />
+                              </button>
+                            </div>
+                          )}
+
+                          {/* Attached Loan & Document Photos Strip */}
+                          <div className="neu-inset-sm rounded-xl p-2.5 space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 text-xs font-semibold text-[#18243A] dark:text-[#EFF4FB]">
+                                <Camera className="w-3.5 h-3.5 text-[#2455C5] dark:text-[#7BA5FF]" />
+                                <span>
+                                  {pick5(
+                                    'Loan & Document Photos',
+                                    'ऋण और कागज़ात की फोटो',
+                                    'कर्जा आ कागज के फोटो',
+                                    'ऋण आ कागजातक फोटो',
+                                    'ऋण र कागजातको फोटो'
+                                  )}{' '}
+                                  ({fmtNum(entryPhotos.length)})
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleEditByaj(entry)}
+                                className="text-[11px] font-bold text-[#2455C5] dark:text-[#7BA5FF] hover:underline flex items-center gap-1 cursor-pointer"
+                              >
+                                <Plus className="w-3 h-3" />
+                                <span>
+                                  {pick5(
+                                    'Add Photo',
+                                    'और फोटो जोड़ें',
+                                    'अउर फोटो जोड़ीं',
+                                    'आओर फोटो जोड़ू',
+                                    'थप फोटो राख्नुहोस्'
+                                  )}
+                                </span>
+                              </button>
+                            </div>
+                            {entryPhotos.length > 0 && (
+                              <div className="flex items-center gap-2 flex-wrap">
+                                {entryPhotos.map((src, idx) => (
+                                  <button
+                                    key={`${entry.id}-photo-${idx}`}
+                                    type="button"
+                                    onClick={() => setPreviewBillPhoto(src)}
+                                    className="w-14 h-14 rounded-xl neu-card-sm overflow-hidden shrink-0 cursor-pointer hover:opacity-90 transition"
+                                    title={pick5('Tap to view photo', 'फोटो बड़ा देखें', 'फोटो बड़ा देखीं', 'फोटो पैघ देखू', 'फोटो ठूलो हेर्नुहोस्')}
+                                  >
+                                    <img
+                                      src={src}
+                                      alt={`${translateUserData(entry.borrowerName, language)} ${idx + 1}`}
+                                      className="w-full h-full object-cover"
+                                    />
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
                           {/* Action Buttons Row */}
                           <div className="flex items-center gap-2 pt-1 flex-wrap sm:flex-nowrap">
                             <button
@@ -1510,10 +1800,12 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                               type="button"
                               onClick={() => handleOpenHistory(entry.id)}
                               className="neu-btn flex-[2] min-w-[96px] min-h-[42px] py-2 px-3 text-[#18243A] dark:text-[#EFF4FB] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
-                              title={pick5('View payment history', 'भुगतान इतिहास देखें', 'भुगतान इतिहास देखीं', 'भुगतान इतिहास देखू', 'भुक्तानी इतिहास हेर्नुहोस्')}
+                              title={pick5('View payment & edit history', 'भुगतान व संपादन इतिहास देखें', 'भुगतान आ एडिट इतिहास देखीं', 'भुगतान आ एडिट इतिहास देखू', 'भुक्तानी र सच्याइएको इतिहास हेर्नुहोस्')}
                             >
                               <Clock className="w-3.5 h-3.5 shrink-0 text-[#2455C5] dark:text-[#7BA5FF]" />
-                              <span className="tabular-nums">{pick5('History', 'इतिहास', 'इतिहास', 'इतिहास', 'इतिहास')} ({fmtNum(entry.payments?.length || 0)})</span>
+                              <span className="tabular-nums">
+                                {pick5('History', 'इतिहास', 'इतिहास', 'इतिहास', 'इतिहास')} ({fmtNum((entry.payments?.length || 0) + editCount)})
+                              </span>
                             </button>
 
                             <button
@@ -1523,6 +1815,15 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                             >
                               <Share2 className="w-3.5 h-3.5 shrink-0" />
                               <span>{pick5('Share', 'साझा', 'भेजीं', 'साझा', 'साझा')}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleEditByaj(entry)}
+                              className="neu-btn w-[42px] h-[42px] rounded-xl text-[#2455C5] dark:text-[#7BA5FF] flex items-center justify-center shrink-0 cursor-pointer"
+                              title={pick5('Edit account / add photo', 'खाता सुधारें / फोटो जोड़ें', 'खाता सुधारीं / फोटो जोड़ीं', 'खाता सुधारू / फोटो जोड़ू', 'खाता सच्याउनुहोस् / फोटो थप्नुहोस्')}
+                            >
+                              <Edit3 className="w-4 h-4" />
                             </button>
 
                             <button
@@ -1633,9 +1934,24 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                       </button>
                     </div>
                   </div>
-                  <p className="text-xs text-[#68758A] dark:text-[#94A3B8] line-clamp-2 leading-relaxed">
-                    {translateUserData(note.content, language)}
-                  </p>
+                  <div className="flex items-start gap-2.5">
+                    {note.photoUrl && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setPreviewBillPhoto(note.photoUrl || null);
+                        }}
+                        className="w-14 h-14 rounded-xl neu-card-sm overflow-hidden shrink-0 hover:opacity-85 transition cursor-pointer"
+                        title={pick5('View photo', 'फोटो देखें', 'फोटो देखीं', 'फोटो देखू', 'फोटो हेर्नुहोस्')}
+                      >
+                        <img src={note.photoUrl} alt="Note" className="w-full h-full object-cover" />
+                      </button>
+                    )}
+                    <p className="text-xs text-[#68758A] dark:text-[#94A3B8] line-clamp-2 leading-relaxed flex-1">
+                      {translateUserData(note.content, language)}
+                    </p>
+                  </div>
                   <div className="text-[10px] text-[#68758A] dark:text-[#94A3B8] font-medium pt-0.5 tabular-nums">
                     {formatDateToBS(note.updatedAt, language)}
                   </div>
@@ -1770,12 +2086,17 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
               <div className="flex items-center gap-2">
                 <Coins className="w-5 h-5 text-[#2455C5] dark:text-[#7BA5FF]" />
                 <h4 className="font-bold text-sm text-[#18243A] dark:text-[#EFF4FB]">
-                  {pick5('Add New Interest Account', 'नया ब्याज खाता जोड़ें', 'नया ब्याज खाता जोड़ीं', 'नव ब्याज खाता जोड़ू', 'नयाँ ब्याज खाता थप्नुहोस्')}
+                  {editingByajId
+                    ? pick5('Edit Interest Account', 'ब्याज खाता सुधारें', 'ब्याज खाता सुधारीं', 'ब्याज खाता सुधारू', 'ब्याज खाता सच्याउनुहोस्')
+                    : pick5('Add New Interest Account', 'नया ब्याज खाता जोड़ें', 'नया ब्याज खाता जोड़ीं', 'नव ब्याज खाता जोड़ू', 'नयाँ ब्याज खाता थप्नुहोस्')}
                 </h4>
               </div>
               <button
                 type="button"
-                onClick={() => setIsByajModalOpen(false)}
+                onClick={() => {
+                  setIsByajModalOpen(false);
+                  setEditingByajId(null);
+                }}
                 className="neu-btn p-1.5 text-[#68758A] dark:text-[#94A3B8] hover:text-[#18243A] dark:hover:text-[#EFF4FB] rounded-xl cursor-pointer"
               >
                 <X className="w-5 h-5" />
@@ -1914,13 +2235,128 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
               />
             </div>
 
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="flex items-center gap-1.5 text-[11px] font-semibold text-[#68758A] dark:text-[#94A3B8]">
+                  <Camera className="w-3.5 h-3.5 text-[#2455C5] dark:text-[#7BA5FF]" />
+                  <span>
+                    {pick5(
+                      'Loan & Borrower Photos (Multiple allowed):',
+                      'फोटो (ऋणी, कागज़ात या नए ऋण की फोटो):',
+                      'फोटो (ऋणी, कागज भा नया कर्जा के फोटो):',
+                      'फोटो (ऋणी, कागजात वा नव ऋणक फोटो):',
+                      'फोटो (ऋणी, कागजात वा थप ऋणको फोटो):'
+                    )}
+                  </span>
+                </label>
+                {byajPhotos.length > 0 && (
+                  <span className="text-[10px] font-bold text-[#2455C5] dark:text-[#7BA5FF] tabular-nums">
+                    {fmtNum(byajPhotos.length)} {pick5('added', 'फोटो', 'फोटो', 'फोटो', 'फोटो')}
+                  </span>
+                )}
+              </div>
+
+              {byajPhotos.length > 0 && (
+                <div className="flex items-center gap-2 flex-wrap">
+                  {byajPhotos.map((src, idx) => (
+                    <div
+                      key={`byaj-photo-preview-${idx}`}
+                      className="relative w-16 h-16 rounded-xl neu-card-sm overflow-hidden shrink-0"
+                    >
+                      <img
+                        src={src}
+                        alt={`Byaj Photo ${idx + 1}`}
+                        onClick={() => setPreviewBillPhoto(src)}
+                        className="w-full h-full object-cover cursor-pointer"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setByajPhotos((prev) => prev.filter((_, photoIdx) => photoIdx !== idx))
+                        }
+                        className="absolute top-1 right-1 w-5 h-5 bg-[#B91C1C] text-white rounded-full flex items-center justify-center hover:bg-[#991B1B] cursor-pointer"
+                        title={pick5('Remove photo', 'फोटो हटाएं', 'फोटो हटाईं', 'फोटो हटाउ', 'फोटो हटाउनुहोस्')}
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="grid grid-cols-3 gap-2">
+                <label className="col-span-2 neu-inset-sm min-h-[64px] border border-dashed border-[#2455C5]/35 dark:border-[#7BA5FF]/35 rounded-xl flex flex-col items-center justify-center p-2 text-center cursor-pointer transition">
+                  <div className="flex items-center gap-1 text-[#2455C5] dark:text-[#7BA5FF] mb-0.5">
+                    <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+                    <Camera className="w-4 h-4" />
+                  </div>
+                  <span className="text-[11px] font-semibold text-[#18243A] dark:text-[#EFF4FB] leading-tight">
+                    {byajPhotos.length > 0
+                      ? pick5(
+                          'Add Another Photo',
+                          'एक और फोटो जोड़ें',
+                          'एक अउर फोटो जोड़ीं',
+                          'एक आओर फोटो जोड़ू',
+                          'थप अर्को फोटो राख्नुहोस्'
+                        )
+                      : pick5(
+                          'Tap to add photo(s)',
+                          'फोटो जोड़ने के लिए दबाएं',
+                          'फोटो राखे खातिर दबाईं',
+                          'फोटो जोड़बाक लेल दबाउ',
+                          'फोटो राख्न यहाँ थिच्नुहोस्'
+                        )}
+                  </span>
+                  <span className="text-[10px] text-[#68758A] dark:text-[#94A3B8]">
+                    {pick5('Gallery · Multiple', 'गैलरी · एक से अधिक', 'गैलरी · कई गो', 'गैलरी · एक सँ अधिक', 'ग्यालरी · धेरै फोटो')}
+                  </span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    onChange={(e) =>
+                      compressMultipleImages(e, (urls) =>
+                        setByajPhotos((prev) => [...prev, ...urls])
+                      )
+                    }
+                    className="hidden"
+                  />
+                </label>
+
+                <label className="neu-inset-sm min-h-[64px] border border-dashed border-[#2455C5]/35 dark:border-[#7BA5FF]/35 rounded-xl flex flex-col items-center justify-center p-2 text-center cursor-pointer transition">
+                  <Camera className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF] mb-0.5" />
+                  <span className="text-[11px] font-semibold text-[#18243A] dark:text-[#EFF4FB] leading-tight">
+                    {pick5('Camera', 'कैमरा', 'कैमरा', 'कैमरा', 'क्यामरा')}
+                  </span>
+                  <span className="text-[10px] text-[#68758A] dark:text-[#94A3B8]">
+                    {pick5('Click', 'खींचें', 'खींचीं', 'खींचू', 'खिच्नुहोस्')}
+                  </span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    onChange={(e) =>
+                      compressMultipleImages(e, (urls) =>
+                        setByajPhotos((prev) => [...prev, ...urls])
+                      )
+                    }
+                    className="hidden"
+                  />
+                </label>
+              </div>
+            </div>
+
             <button
               type="button"
               onClick={handleSaveByajLoan}
               className="neu-btn-blue w-full py-3 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer min-h-[44px]"
             >
               <Save className="w-4 h-4" />
-              <span>{pick5('Save Interest Account', 'ब्याज खाता सुरक्षित करें', 'ब्याज खाता सेव करीं', 'ब्याज खाता सुरक्षित करू', 'ब्याज खाता सुरक्षित गर्नुहोस्')}</span>
+              <span>
+                {editingByajId
+                  ? pick5('Update Interest Account', 'ब्याज खाता अपडेट करें', 'ब्याज खाता अपडेट करीं', 'ब्याज खाता अपडेट करू', 'ब्याज खाता अद्यावधिक गर्नुहोस्')
+                  : pick5('Save Interest Account', 'ब्याज खाता सुरक्षित करें', 'ब्याज खाता सेव करीं', 'ब्याज खाता सुरक्षित करू', 'ब्याज खाता सुरक्षित गर्नुहोस्')}
+              </span>
             </button>
           </div>
         </div>
@@ -2304,21 +2740,55 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
         const targetEntry = historyByajId ? byajEntries.find((e) => e.id === historyByajId) : null;
 
         let paymentList: { entry: ByajLedgerEntry; payment: ByajPayment }[] = [];
+        let editLogList: { entry: ByajLedgerEntry; log: ByajEditLog }[] = [];
         if (targetEntry) {
           paymentList = (targetEntry.payments || []).map((p) => ({ entry: targetEntry, payment: p }));
+          editLogList = (targetEntry.editHistory || []).map((log) => ({ entry: targetEntry, log }));
         } else {
           byajEntries.forEach((entry) => {
             (entry.payments || []).forEach((p) => {
               paymentList.push({ entry, payment: p });
             });
+            (entry.editHistory || []).forEach((log) => {
+              editLogList.push({ entry, log });
+            });
           });
         }
 
-        const filteredPayments = paymentList.filter(({ payment }) => {
-          if (historyFilterType === 'interest') return payment.type === 'interest';
-          if (historyFilterType === 'principal') return payment.type === 'principal';
-          return true;
-        });
+        editLogList.sort((a, b) => (b.log.editedAt || 0) - (a.log.editedAt || 0));
+
+        type TimelineItem =
+          | { kind: 'payment'; sortTs: number; entry: ByajLedgerEntry; payment: ByajPayment }
+          | { kind: 'edit'; sortTs: number; entry: ByajLedgerEntry; log: ByajEditLog };
+
+        const timelineItems: TimelineItem[] = [];
+        if (historyFilterType === 'all' || historyFilterType === 'interest' || historyFilterType === 'principal') {
+          paymentList
+            .filter(({ payment }) => {
+              if (historyFilterType === 'interest') return payment.type === 'interest';
+              if (historyFilterType === 'principal') return payment.type === 'principal';
+              return true;
+            })
+            .forEach(({ entry, payment }) => {
+              timelineItems.push({
+                kind: 'payment',
+                sortTs: getPaymentSortTimestamp(payment),
+                entry,
+                payment,
+              });
+            });
+        }
+        if (historyFilterType === 'all' || historyFilterType === 'edits') {
+          editLogList.forEach(({ entry, log }) => {
+            timelineItems.push({
+              kind: 'edit',
+              sortTs: log.editedAt || 0,
+              entry,
+              log,
+            });
+          });
+        }
+        timelineItems.sort((a, b) => b.sortTs - a.sortTs);
 
         const totalInterestPaid = paymentList
           .filter(({ payment }) => payment.type === 'interest')
@@ -2358,18 +2828,18 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                   <div className="min-w-0">
                     <h3 className="font-bold text-base text-white leading-tight truncate">
                       {targetEntry
-                        ? `${translateUserData(targetEntry.borrowerName, language)} - ${pick5('Payment History', 'भुगतान इतिहास', 'भुगतान इतिहास', 'भुगतान इतिहास', 'भुक्तानी इतिहास')}`
-                        : pick5('All Payments & Collections History', 'सभी भुगतान व वसूली इतिहास', 'सब भुगतान आ वसूली इतिहास', 'सभ भुगतान आ असुली इतिहास', 'सबै भुक्तानी तथा असुली इतिहास')}
+                        ? `${translateUserData(targetEntry.borrowerName, language)} - ${pick5('Account History', 'खाता इतिहास', 'खाता इतिहास', 'खाता इतिहास', 'खाता इतिहास')}`
+                        : pick5('All Payments & Edit History', 'सभी भुगतान व संपादन इतिहास', 'सब भुगतान आ एडिट इतिहास', 'सभ भुगतान आ एडिट इतिहास', 'सबै भुक्तानी तथा सच्याइएको इतिहास')}
                     </h3>
                     <p className="text-xs text-[#DCE6FA] truncate tabular-nums">
                       {targetEntry
                         ? `${targetEntry.phone || pick5('No phone', 'नंबर नहीं', 'नंबर नइखे', 'नम्बर नहि', 'नम्बर नभएको')} · ${pick5('Loan Date:', 'ऋण तिथि:', 'कर्जा तारीख:', 'ऋण तिथि:', 'ऋण मिति:')} ${formatDateToBS(targetEntry.startDate, language)}`
                         : pick5(
-                            `Payment details across ${fmtNum(byajEntries.length)} accounts`,
-                            `कुल ${fmtNum(byajEntries.length)} खातों का भुगतान विवरण`,
-                            `कुल ${fmtNum(byajEntries.length)} खाता के भुगतान विवरण`,
-                            `कुल ${fmtNum(byajEntries.length)} खाताक भुगतान विवरण`,
-                            `कुल ${fmtNum(byajEntries.length)} खाताहरूका भुक्तानी विवरण`
+                            `Payments & edits across ${fmtNum(byajEntries.length)} accounts`,
+                            `कुल ${fmtNum(byajEntries.length)} खातों का भुगतान और बदलाव विवरण`,
+                            `कुल ${fmtNum(byajEntries.length)} खाता के भुगतान आ बदलाव विवरण`,
+                            `कुल ${fmtNum(byajEntries.length)} खाताक भुगतान आ परिवर्तन विवरण`,
+                            `कुल ${fmtNum(byajEntries.length)} खाताहरूका भुक्तानी र सच्याइएको विवरण`
                           )}
                     </p>
                   </div>
@@ -2403,12 +2873,20 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                     <option value="all">
                       {pick5('All Borrowers', 'सभी ऋणी', 'सब ऋणी', 'सभ ऋणी', 'सबै ऋणीहरू')} ({fmtNum(byajEntries.length)})
                     </option>
-                    {byajEntries.map((e) => (
-                      <option key={e.id} value={e.id}>
-                        {translateUserData(e.borrowerName, language)} ({fmtNum(e.payments?.length || 0)}{' '}
-                        {pick5('payments', 'भुगतान', 'भुगतान', 'भुगतान', 'भुक्तानी')})
-                      </option>
-                    ))}
+                    {byajEntries.map((e) => {
+                      const editsLen = e.editHistory?.length || 0;
+                      const payLen = e.payments?.length || 0;
+                      return (
+                        <option key={e.id} value={e.id}>
+                          {translateUserData(e.borrowerName, language)} ({fmtNum(payLen)}{' '}
+                          {pick5('payments', 'भुगतान', 'भुगतान', 'भुगतान', 'भुक्तानी')}
+                          {editsLen > 0
+                            ? `, ${fmtNum(editsLen)} ${pick5('edits', 'बदलाव', 'एडिट', 'एडिट', 'सच्याइएको')}`
+                            : ''}
+                          )
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
 
@@ -2469,7 +2947,25 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                         : 'neu-btn text-[#68758A] dark:text-[#94A3B8]'
                     }`}
                   >
-                    {pick5('All', 'सभी', 'सब', 'सभ', 'सबै')} ({fmtNum(paymentList.length)})
+                    {pick5('All', 'सभी', 'सब', 'सभ', 'सबै')} ({fmtNum(paymentList.length + editLogList.length)})
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playTapSound();
+                      setHistoryFilterType('edits');
+                    }}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer whitespace-nowrap tabular-nums flex items-center gap-1 ${
+                      historyFilterType === 'edits'
+                        ? 'neu-btn-blue'
+                        : 'neu-btn text-[#68758A] dark:text-[#94A3B8]'
+                    }`}
+                  >
+                    <Edit3 className="w-3 h-3" />
+                    <span>
+                      {pick5('Edit History', 'संपादन इतिहास', 'एडिट इतिहास', 'एडिट इतिहास', 'सच्याइएको इतिहास')} ({fmtNum(editLogList.length)})
+                    </span>
                   </button>
 
                   <button
@@ -2505,35 +3001,45 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                   </button>
                 </div>
 
-                {/* Payments List */}
-                {filteredPayments.length === 0 ? (
+                {/* History Timeline List (Payments & Edits) */}
+                {timelineItems.length === 0 ? (
                   <div className="py-10 text-center space-y-3 neu-inset rounded-2xl">
                     <div className="w-12 h-12 mx-auto rounded-2xl neu-card-sm flex items-center justify-center text-[#68758A] dark:text-[#94A3B8]">
                       <Inbox className="w-6 h-6" />
                     </div>
                     <div className="px-4">
                       <h5 className="text-sm font-bold text-[#18243A] dark:text-[#EFF4FB]">
-                        {pick5('No Payment Records', 'कोई भुगतान रिकॉर्ड नहीं', 'कवनो भुगतान रिकॉर्ड नइखे', 'कोनो भुगतान रिकॉर्ड नहि अछि', 'कुनै भुक्तानी रेकर्ड छैन')}
+                        {historyFilterType === 'edits'
+                          ? pick5('No Edits Recorded Yet', 'अभी तक कोई बदलाव नहीं हुआ', 'अभी तक कवनो बदलाव नइखे भइल', 'अखन धरि कोनो परिवर्तन नहि भेल', 'अहिलेसम्म कुनै सच्याइएको रेकर्ड छैन')
+                          : pick5('No History Records', 'कोई इतिहास रिकॉर्ड नहीं', 'कवनो इतिहास रिकॉर्ड नइखे', 'कोनो इतिहास रिकॉर्ड नहि अछि', 'कुनै इतिहास रेकर्ड छैन')}
                       </h5>
                       <p className="text-xs text-[#68758A] dark:text-[#94A3B8] mt-0.5">
-                        {targetEntry
+                        {historyFilterType === 'edits'
                           ? pick5(
-                              `${translateUserData(targetEntry.borrowerName, language)} has not made any payments yet.`,
-                              `${translateUserData(targetEntry.borrowerName, language)} ने अभी तक कोई भुगतान नहीं किया है।`,
-                              `${translateUserData(targetEntry.borrowerName, language)} अभी तक कवनो भुगतान नइखन कइले।`,
-                              `${translateUserData(targetEntry.borrowerName, language)} अखन धरि कोनो भुगतान नहि कएलनि।`,
-                              `${translateUserData(targetEntry.borrowerName, language)} ले अहिलेसम्म कुनै भुक्तानी गरेको छैन।`
+                              'Every time you edit this account, what was changed and when will appear here.',
+                              'जब भी आप इस हिसाब को एडिट करेंगे, क्या-क्या बदला गया वह सब यहाँ दिखेगा।',
+                              'जब भी रउआ ई हिसाब के एडिट करब, का-का बदलल सब एहिजा देखाई।',
+                              'जखन अहाँ ई हिसाब केँ एडिट करब, की-की बदलल से सभ एतय देखायत।',
+                              'जब तपाईं यो हिसाब सच्याउनुहुन्छ, के-के बदलियो सबै यहाँ देखिनेछ।'
+                            )
+                          : targetEntry
+                          ? pick5(
+                              `${translateUserData(targetEntry.borrowerName, language)} has no payments or edits yet.`,
+                              `${translateUserData(targetEntry.borrowerName, language)} में अभी तक कोई भुगतान या बदलाव नहीं है।`,
+                              `${translateUserData(targetEntry.borrowerName, language)} में अभी तक कवनो भुगतान भा बदलाव नइखे।`,
+                              `${translateUserData(targetEntry.borrowerName, language)} मे अखन धरि कोनो भुगतान वा परिवर्तन नहि अछि।`,
+                              `${translateUserData(targetEntry.borrowerName, language)} मा अहिलेसम्म कुनै भुक्तानी वा सच्याइएको रेकर्ड छैन।`
                             )
                           : pick5(
-                              'No payments found in the selected filter.',
-                              'चुनी गई श्रेणी में कोई भुगतान नहीं मिला।',
-                              'चुनल तरीका में कवनो भुगतान ना मिलल।',
-                              'चुनल प्रकार मे कोनो भुगतान नहि भेटल।',
-                              'छानिएको प्रकारमा कुनै भुक्तानी फेला परेन।'
+                              'No records found in the selected filter.',
+                              'चुनी गई श्रेणी में कोई रिकॉर्ड नहीं मिला।',
+                              'चुनल तरीका में कवनो रिकॉर्ड ना मिलल।',
+                              'चुनल प्रकार मे कोनो रिकॉर्ड नहि भेटल।',
+                              'छानिएको प्रकारमा कुनै रेकर्ड फेला परेन।'
                             )}
                       </p>
                     </div>
-                    {targetEntry && (
+                    {targetEntry && historyFilterType !== 'edits' && (
                       <button
                         type="button"
                         onClick={() => {
@@ -2551,91 +3057,167 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                   </div>
                 ) : (
                   <div className="space-y-3">
-                    {filteredPayments.map(({ entry, payment }) => (
-                      <div
-                        key={payment.id}
-                        className="neu-card-sm rounded-2xl p-3.5 space-y-2"
-                      >
-                        {/* Top row */}
-                        <div className="flex items-start justify-between gap-2">
-                          <div>
-                            {!targetEntry && (
-                              <span className="text-xs font-bold text-[#18243A] dark:text-[#EFF4FB] block mb-0.5">
-                                {translateUserData(entry.borrowerName, language)}
+                    {timelineItems.map((item) => {
+                      if (item.kind === 'edit') {
+                        const { entry, log } = item;
+                        return (
+                          <div
+                            key={log.id}
+                            className="neu-card-sm rounded-2xl p-3.5 space-y-2.5 border border-amber-300/60 dark:border-amber-700/40"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                {!targetEntry && (
+                                  <span className="text-xs font-bold text-[#18243A] dark:text-[#EFF4FB] block mb-0.5 truncate">
+                                    {translateUserData(entry.borrowerName, language)}
+                                  </span>
+                                )}
+                                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#68758A] dark:text-[#94A3B8] tabular-nums">
+                                  <Clock className="w-3.5 h-3.5 text-[#B45309] dark:text-[#FBBF24] shrink-0" />
+                                  <span>{formatEditTimestamp(log.editedAt)}</span>
+                                </div>
+                              </div>
+
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-100/90 dark:bg-amber-900/40 text-[#B45309] dark:text-[#FBBF24] text-[10px] font-bold shrink-0">
+                                <Edit3 className="w-3 h-3" />
+                                <span>
+                                  {pick5('Account Edited', 'हिसाब संपादित', 'हिसाब एडिट भइल', 'हिसाब संपादित', 'हिसाब सच्याइयो')}
+                                </span>
                               </span>
-                            )}
-                            <div className="flex items-center gap-1.5 text-xs font-semibold text-[#68758A] dark:text-[#94A3B8] tabular-nums">
-                              <Calendar className="w-3.5 h-3.5 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" />
-                              <span>{formatDateToBS(payment.date, language)}</span>
+                            </div>
+
+                            <div className="space-y-1.5 pt-1 border-t border-[var(--neu-border-subtle)]">
+                              {log.changes.map((chg, idx) => {
+                                const oldFormatted = formatEditFieldValue(chg.field, chg.oldValue);
+                                const newFormatted = formatEditFieldValue(chg.field, chg.newValue);
+                                const photoDiff =
+                                  chg.field === 'photos'
+                                    ? (parseInt(chg.newValue, 10) || 0) - (parseInt(chg.oldValue, 10) || 0)
+                                    : 0;
+
+                                return (
+                                  <div
+                                    key={`${log.id}-chg-${idx}`}
+                                    className="neu-inset-sm rounded-xl px-2.5 py-2 text-[11px] flex flex-wrap items-center justify-between gap-1.5"
+                                  >
+                                    <span className="font-bold text-[#18243A] dark:text-[#EFF4FB]">
+                                      {getEditFieldLabel(chg.field)}
+                                    </span>
+                                    <div className="flex items-center gap-1.5 flex-wrap tabular-nums">
+                                      <span className="text-[#68758A] dark:text-[#94A3B8] line-through">
+                                        {oldFormatted}
+                                      </span>
+                                      <ArrowRight className="w-3 h-3 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" />
+                                      <span className="font-bold text-[#2455C5] dark:text-[#7BA5FF]">
+                                        {newFormatted}
+                                      </span>
+                                      {chg.field === 'photos' && photoDiff !== 0 && (
+                                        <span
+                                          className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                                            photoDiff > 0
+                                              ? 'bg-emerald-100 text-[#027A48] dark:bg-emerald-950/50 dark:text-[#4ADE80]'
+                                              : 'bg-rose-100 text-[#B91C1C] dark:bg-rose-950/50 dark:text-[#F87171]'
+                                          }`}
+                                        >
+                                          {photoDiff > 0 ? `+${fmtNum(photoDiff)}` : fmtNum(photoDiff)}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      }
+
+                      const { entry, payment } = item;
+                      return (
+                        <div
+                          key={payment.id}
+                          className="neu-card-sm rounded-2xl p-3.5 space-y-2"
+                        >
+                          {/* Top row */}
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              {!targetEntry && (
+                                <span className="text-xs font-bold text-[#18243A] dark:text-[#EFF4FB] block mb-0.5">
+                                  {translateUserData(entry.borrowerName, language)}
+                                </span>
+                              )}
+                              <div className="flex items-center gap-1.5 text-xs font-semibold text-[#68758A] dark:text-[#94A3B8] tabular-nums">
+                                <Calendar className="w-3.5 h-3.5 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" />
+                                <span>{formatDateToBS(payment.date, language)}</span>
+                              </div>
+                            </div>
+
+                            <div className="text-right">
+                              <span className="text-base font-bold text-[#027A48] dark:text-[#4ADE80] block leading-tight tabular-nums">
+                                + {fmtCur(payment.amount)}
+                              </span>
                             </div>
                           </div>
 
-                          <div className="text-right">
-                            <span className="text-base font-bold text-[#027A48] dark:text-[#4ADE80] block leading-tight tabular-nums">
-                              + {fmtCur(payment.amount)}
+                          {/* Unboxed Metadata Row */}
+                          <div className="flex items-center gap-2 text-[11px] font-medium text-[#68758A] dark:text-[#94A3B8] flex-wrap">
+                            <span className={payment.type === 'interest' ? 'text-[#B45309] dark:text-[#FBBF24] font-semibold' : 'text-[#2455C5] dark:text-[#7BA5FF] font-semibold'}>
+                              {payment.type === 'interest'
+                                ? pick5('Interest Payment', 'ब्याज भुगतान', 'ब्याज भुगतान', 'ब्याज भुगतान', 'ब्याज भुक्तानी')
+                                : pick5('Principal Returned', 'मूलधन वापसी', 'मूलधन वापसी', 'मूलधन वापसी', 'साँवा फिर्ता')}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>{methodLabel(payment.method)}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              {payment.direction === 'made'
+                                ? pick5('Paid Out', 'भुगतान किया', 'देवल गइल', 'भुगतान कएल', 'भुक्तानी गर्नुभयो')
+                                : pick5('Received', 'प्राप्त हुआ', 'मिलल', 'प्राप्त भेल', 'प्राप्त भयो')}
                             </span>
                           </div>
-                        </div>
 
-                        {/* Unboxed Metadata Row */}
-                        <div className="flex items-center gap-2 text-[11px] font-medium text-[#68758A] dark:text-[#94A3B8] flex-wrap">
-                          <span className={payment.type === 'interest' ? 'text-[#B45309] dark:text-[#FBBF24] font-semibold' : 'text-[#2455C5] dark:text-[#7BA5FF] font-semibold'}>
-                            {payment.type === 'interest'
-                              ? pick5('Interest Payment', 'ब्याज भुगतान', 'ब्याज भुगतान', 'ब्याज भुगतान', 'ब्याज भुक्तानी')
-                              : pick5('Principal Returned', 'मूलधन वापसी', 'मूलधन वापसी', 'मूलधन वापसी', 'साँवा फिर्ता')}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span>{methodLabel(payment.method)}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>
-                            {payment.direction === 'made'
-                              ? pick5('Paid Out', 'भुगतान किया', 'देवल गइल', 'भुगतान कएल', 'भुक्तानी गर्नुभयो')
-                              : pick5('Received', 'प्राप्त हुआ', 'मिलल', 'प्राप्त भेल', 'प्राप्त भयो')}
-                          </span>
-                        </div>
+                          {/* Note & Thumbnail */}
+                          <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--neu-border-subtle)] text-xs">
+                            <div className="flex items-center gap-2 min-w-0">
+                              {payment.billPhoto && (
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewBillPhoto(payment.billPhoto || null)}
+                                  className="w-10 h-10 rounded-xl neu-card-sm overflow-hidden shrink-0 hover:opacity-80 transition cursor-pointer"
+                                  title={pick5('View voucher photo', 'बिल / वाउचर फोटो देखें', 'बिल फोटो देखीं', 'बिल फोटो देखू', 'बिल / भौचर फोटो हेर्नुहोस्')}
+                                >
+                                  <img src={payment.billPhoto} alt="Bill" className="w-full h-full object-cover" />
+                                </button>
+                              )}
+                              <p className="text-[#68758A] dark:text-[#94A3B8] font-medium text-[11px] truncate">
+                                {payment.note
+                                  ? translateUserData(payment.note, language)
+                                  : pick5('Loan installment payment', 'ऋण किस्त का भुगतान', 'कर्जा किस्त के भुगतान', 'ऋण किस्तक भुगतान', 'कर्जा किस्ताको भुक्तानी')}
+                              </p>
+                            </div>
 
-                        {/* Note & Thumbnail */}
-                        <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--neu-border-subtle)] text-xs">
-                          <div className="flex items-center gap-2 min-w-0">
-                            {payment.billPhoto && (
+                            <div className="flex items-center gap-1.5 shrink-0">
                               <button
                                 type="button"
-                                onClick={() => setPreviewBillPhoto(payment.billPhoto || null)}
-                                className="w-10 h-10 rounded-xl neu-card-sm overflow-hidden shrink-0 hover:opacity-80 transition cursor-pointer"
-                                title={pick5('View voucher photo', 'बिल / वाउचर फोटो देखें', 'बिल फोटो देखीं', 'बिल फोटो देखू', 'बिल / भौचर फोटो हेर्नुहोस्')}
+                                onClick={() => handleSharePaymentReceipt(entry, payment)}
+                                className="neu-btn p-2 text-[#2455C5] dark:text-[#7BA5FF] rounded-xl cursor-pointer"
+                                title={pick5('Share receipt', 'रसीद साझा करें', 'रसीद भेजीं', 'रसीद साझा करू', 'रसिद साझा गर्नुहोस्')}
                               >
-                                <img src={payment.billPhoto} alt="Bill" className="w-full h-full object-cover" />
+                                <Share2 className="w-3.5 h-3.5" />
                               </button>
-                            )}
-                            <p className="text-[#68758A] dark:text-[#94A3B8] font-medium text-[11px] truncate">
-                              {payment.note
-                                ? translateUserData(payment.note, language)
-                                : pick5('Loan installment payment', 'ऋण किस्त का भुगतान', 'कर्जा किस्त के भुगतान', 'ऋण किस्तक भुगतान', 'कर्जा किस्ताको भुक्तानी')}
-                            </p>
-                          </div>
 
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => handleSharePaymentReceipt(entry, payment)}
-                              className="neu-btn p-2 text-[#2455C5] dark:text-[#7BA5FF] rounded-xl cursor-pointer"
-                              title={pick5('Share receipt', 'रसीद साझा करें', 'रसीद भेजीं', 'रसीद साझा करू', 'रसिद साझा गर्नुहोस्')}
-                            >
-                              <Share2 className="w-3.5 h-3.5" />
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => setDeletePaymentConfirm({ entryId: entry.id, paymentId: payment.id })}
-                              className="neu-btn p-2 text-[#B91C1C] dark:text-[#F87171] rounded-xl cursor-pointer"
-                              title={pick5('Delete this payment', 'यह भुगतान हटाएं', 'ई भुगतान हटाईं', 'ई भुगतान हटाउ', 'यो भुक्तानी मेटाउनुहोस्')}
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeletePaymentConfirm({ entryId: entry.id, paymentId: payment.id })}
+                                className="neu-btn p-2 text-[#B91C1C] dark:text-[#F87171] rounded-xl cursor-pointer"
+                                title={pick5('Delete this payment', 'यह भुगतान हटाएं', 'ई भुगतान हटाईं', 'ई भुगतान हटाउ', 'यो भुक्तानी मेटाउनुहोस्')}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -2747,7 +3329,7 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
       {/* ========================================================= */}
       {isNoteModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0F172A]/60 p-4">
-          <div className="w-full max-w-sm bg-[#EAF0F8] dark:bg-[#151E2E] neu-card rounded-3xl p-5 space-y-3.5">
+          <div className="w-full max-w-sm bg-[#EAF0F8] dark:bg-[#151E2E] neu-card rounded-3xl p-5 space-y-3.5 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-[var(--neu-border-subtle)] pb-2.5">
               <h4 className="font-bold text-sm text-[#18243A] dark:text-[#EFF4FB]">
                 {editingNoteId
@@ -2793,6 +3375,47 @@ export const NotebookView: React.FC<NotebookViewProps> = ({
                 <option value="Shop">{pick5('Shop', 'दुकान', 'दोकान', 'दोकान', 'पसल')}</option>
                 <option value="Uncategorized">{pick5('Uncategorized', 'अन्य', 'अन्य', 'अन्य', 'अन्य')}</option>
               </select>
+            </div>
+
+            <div>
+              <label className="flex items-center gap-1.5 text-[11px] font-semibold text-[#68758A] dark:text-[#94A3B8] mb-1">
+                <Camera className="w-3.5 h-3.5 text-[#2455C5] dark:text-[#7BA5FF]" />
+                <span>{pick5('Photo (Optional):', 'फोटो (वैकल्पिक):', 'फोटो (वैकल्पिक):', 'फोटो (वैकल्पिक):', 'फोटो (वैकल्पिक):')}</span>
+              </label>
+              <div className="flex items-center gap-2">
+                <label className="neu-inset-sm flex-1 min-h-[70px] border border-dashed border-[#2455C5]/35 dark:border-[#7BA5FF]/35 rounded-xl flex flex-col items-center justify-center p-2 text-center cursor-pointer transition">
+                  <Camera className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF] mb-1" />
+                  <span className="text-[11px] font-semibold text-[#18243A] dark:text-[#EFF4FB] leading-tight">
+                    {pick5('Tap to add photo', 'फोटो चुनने के लिए क्लिक करें', 'फोटो राखे खातिर दबाईं', 'फोटो चुनबाक लेल क्लिक करू', 'फोटो राख्न यहाँ थिच्नुहोस्')}
+                  </span>
+                  <span className="text-[10px] text-[#68758A] dark:text-[#94A3B8]">JPG / PNG</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={(e) => compressSelectedImage(e, setNotePhoto)}
+                    className="hidden"
+                  />
+                </label>
+
+                {notePhoto && (
+                  <div className="relative w-20 h-[70px] rounded-xl neu-card-sm overflow-hidden shrink-0">
+                    <img
+                      src={notePhoto}
+                      alt="Note Preview"
+                      onClick={() => setPreviewBillPhoto(notePhoto)}
+                      className="w-full h-full object-cover cursor-pointer"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setNotePhoto('')}
+                      className="absolute top-1 right-1 w-5 h-5 bg-[#B91C1C] text-white rounded-full flex items-center justify-center hover:bg-[#991B1B] cursor-pointer"
+                      title={pick5('Remove photo', 'फोटो हटाएं', 'फोटो हटाईं', 'फोटो हटाउ', 'फोटो हटाउनुहोस्')}
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
 
             <button
