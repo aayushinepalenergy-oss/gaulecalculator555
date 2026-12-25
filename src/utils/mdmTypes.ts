@@ -360,6 +360,7 @@ export interface AccountDeletionStageReport {
   firestoreDeletion: DeletionStageStatus;
   storageDeletion: DeletionStageStatus;
   backupDeletion: DeletionStageStatus;
+  backupInvalidation?: DeletionStageStatus;
   deviceRevocation: DeletionStageStatus;
   finalVerification: DeletionStageStatus;
 }
@@ -369,6 +370,9 @@ export interface AccountDeletionRequest {
   uid: string;
   email: string;
   deletionGeneration: number;
+  deletedBeforeAt?: number;
+  minDeviceRegisteredAfterAt?: number;
+  backupInvalidatedBeforeAt?: number;
   state: AccountDeletionState;
   status?: AccountDeletionState;
   requestedAt: number;

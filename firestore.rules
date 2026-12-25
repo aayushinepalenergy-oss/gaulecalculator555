@@ -1319,6 +1319,11 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    match /deletionTombstones/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list, write: if false;
+    }
+
     // -------------------------------------------------------------
     // AUTHORIZED ADMINISTRATORS ONLY
     // -------------------------------------------------------------

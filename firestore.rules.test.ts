@@ -555,5 +555,24 @@ test('E2EE Security Rules: keyVault owner-only access, zero plaintext key storag
   );
 });
 
+test('User-Wise Deletion Tombstones & Temporary Storage UID Isolation Rules', () => {
+  assert.ok(
+    blueprintContent.firestore['/deletionTombstones/{userId}'],
+    'Blueprint must define /deletionTombstones/{userId}'
+  );
+  assert.match(
+    rulesContent,
+    /match \/deletionTombstones\/\{userId\}[\s\S]*allow get:\s*if isSignedIn\(\) && isValidId\(userId\) && request\.auth\.uid == userId;[\s\S]*allow list, write:\s*if false;/
+  );
+
+  const storageRulesContent = fs.readFileSync(path.resolve(process.cwd(), 'storage.rules'), 'utf8');
+  for (const prefix of ['attachments', 'invoices', 'documents', 'backups', 'temporary', 'temp']) {
+    assert.ok(
+      storageRulesContent.includes(`match /users/{userId}/${prefix}/{allPaths=**}`),
+      `storage.rules must strictly isolate /users/{userId}/${prefix}`
+    );
+  }
+});
+
 
 

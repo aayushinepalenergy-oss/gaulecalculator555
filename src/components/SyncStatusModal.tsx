@@ -399,12 +399,12 @@ export const SyncStatusModal: React.FC<SyncStatusModalProps> = ({
                 showEvenWhenSynced={false}
               />
 
-              {/* 6 Sync Health Metric Cards */}
-              <div className="grid grid-cols-3 gap-2">
+              {/* 7 Live Sync Health & Zero-Dashboard Metric Cards */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                 <div className="p-2.5 rounded-2xl bg-white dark:bg-[#111B2E] border border-[#E4EAF2] dark:border-[#22314F]">
                   <div className="flex items-center gap-1 text-[#667085] dark:text-[#94A3B8] text-[10px] font-bold">
                     <Layers className="w-3 h-3 shrink-0" />
-                    <span>{p('Total', 'कुल', 'कुल', 'कुल', 'जम्मा')}</span>
+                    <span className="truncate">{p('Total Records', 'कुल रिकॉर्ड', 'कुल रिकॉर्ड', 'कुल रिकॉर्ड', 'जम्मा रेकर्ड')}</span>
                   </div>
                   <p className="text-base font-extrabold tabular-nums mt-0.5">{summary.total}</p>
                 </div>
@@ -412,7 +412,7 @@ export const SyncStatusModal: React.FC<SyncStatusModalProps> = ({
                 <div className="p-2.5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60">
                   <div className="flex items-center gap-1 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold">
                     <CheckCircle2 className="w-3 h-3 shrink-0" />
-                    <span>{p('Synced', 'सिंक हुए', 'सिंक भइल', 'सिंक भेल', 'सिङ्क भएका')}</span>
+                    <span className="truncate">{p('Synced Records', 'सिंक हुए रिकॉर्ड', 'सिंक भइल रिकॉर्ड', 'सिंक भेल रिकॉर्ड', 'सिङ्क भएका रेकर्ड')}</span>
                   </div>
                   <p className="text-base font-extrabold tabular-nums mt-0.5 text-emerald-900 dark:text-emerald-200">
                     {summary.synced}
@@ -422,7 +422,7 @@ export const SyncStatusModal: React.FC<SyncStatusModalProps> = ({
                 <div className="p-2.5 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60">
                   <div className="flex items-center gap-1 text-amber-700 dark:text-amber-300 text-[10px] font-bold">
                     <Clock className="w-3 h-3 shrink-0" />
-                    <span>{p('Pending', 'बाकी', 'बाकी', 'बाकी', 'बाँकी')}</span>
+                    <span className="truncate">{p('Pending Records', 'बाकी रिकॉर्ड', 'बाकी रिकॉर्ड', 'बाकी रिकॉर्ड', 'बाँकी रेकर्ड')}</span>
                   </div>
                   <p className="text-base font-extrabold tabular-nums mt-0.5 text-amber-900 dark:text-amber-200">
                     {summary.pending}
@@ -432,7 +432,7 @@ export const SyncStatusModal: React.FC<SyncStatusModalProps> = ({
                 <div className="p-2.5 rounded-2xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/60">
                   <div className="flex items-center gap-1 text-rose-700 dark:text-rose-300 text-[10px] font-bold">
                     <AlertCircle className="w-3 h-3 shrink-0" />
-                    <span>{p('Failed', 'असफल', 'फेल', 'असफल', 'असफल')}</span>
+                    <span className="truncate">{p('Failed Records', 'असफल रिकॉर्ड', 'फेल रिकॉर्ड', 'असफल रिकॉर्ड', 'असफल रेकर्ड')}</span>
                   </div>
                   <p className="text-base font-extrabold tabular-nums mt-0.5 text-rose-900 dark:text-rose-200">
                     {summary.failed}
@@ -442,7 +442,7 @@ export const SyncStatusModal: React.FC<SyncStatusModalProps> = ({
                 <div className="p-2.5 rounded-2xl bg-white dark:bg-[#111B2E] border border-[#E4EAF2] dark:border-[#22314F]">
                   <div className="flex items-center gap-1 text-[#667085] dark:text-[#94A3B8] text-[10px] font-bold">
                     <Trash2 className="w-3 h-3 shrink-0" />
-                    <span>{p('Perm Delete', 'स्थायी डिलीट', 'स्थायी डिलीट', 'स्थायी डिलीट', 'स्थायी मेटाउने')}</span>
+                    <span className="truncate">{p('Permanent Delete Pending', 'स्थायी डिलीट बाकी', 'स्थायी डिलीट बाकी', 'स्थायी डिलीट बाकी', 'स्थायी मेटाउन बाँकी')}</span>
                   </div>
                   <p className="text-base font-extrabold tabular-nums mt-0.5">
                     {summary.permanentDeletePending || 0}
@@ -452,10 +452,20 @@ export const SyncStatusModal: React.FC<SyncStatusModalProps> = ({
                 <div className="p-2.5 rounded-2xl bg-white dark:bg-[#111B2E] border border-[#E4EAF2] dark:border-[#22314F]">
                   <div className="flex items-center gap-1 text-[#667085] dark:text-[#94A3B8] text-[10px] font-bold">
                     <Paperclip className="w-3 h-3 shrink-0" />
-                    <span>{p('Attachments', 'फ़ोटो/फ़ाइल', 'फोटो/फाइल', 'फोटो/फाइल', 'अट्याचमेन्ट')}</span>
+                    <span className="truncate">{p('Cloud Attachments', 'क्लाउड फाइलें', 'क्लाउड फाइल', 'क्लाउड फाइल', 'क्लाउड फाइलहरू')}</span>
                   </div>
                   <p className="text-base font-extrabold tabular-nums mt-0.5">
                     {summary.cloudAttachmentsCount || 0}
+                  </p>
+                </div>
+
+                <div className="col-span-2 sm:col-span-3 p-2.5 rounded-2xl bg-white dark:bg-[#111B2E] border border-[#E4EAF2] dark:border-[#22314F] flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[#667085] dark:text-[#94A3B8] text-[10px] font-bold">
+                    <Lock className="w-3 h-3 shrink-0" />
+                    <span>{p('User-Owned Backup Files', 'बैकअप फाइलें', 'बैकअप फाइल', 'बैकअप फाइल', 'ब्याकअप फाइलहरू')}</span>
+                  </div>
+                  <p className="text-base font-extrabold tabular-nums">
+                    {summary.userOwnedBackupsCount || 0}
                   </p>
                 </div>
               </div>

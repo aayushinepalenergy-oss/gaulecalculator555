@@ -1,16 +1,19 @@
 package com.ghaule.calculator.sync
 
 import android.content.Context
+import android.provider.Settings
 import android.util.Base64
 import com.ghaule.calculator.error.GauleErrorManager
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.storage.FirebaseStorage
 import com.google.firebase.storage.StorageMetadata
+import java.io.File
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -152,7 +155,9 @@ class OfflineSyncRepository(context: Context) {
             }
 
             val cp = dao.getCheckpoint(uid)
-            val currentGen = cp?.deletionGeneration ?: 0
+            val metaPrefs = appContext.getSharedPreferences("gaule_sync_meta", Context.MODE_PRIVATE)
+            val localMinGen = metaPrefs.getLong("del_gen_$uid", 0L).toInt()
+            val currentGen = maxOf(cp?.deletionGeneration ?: 0, localMinGen)
             val opId = payloadObj.optString("operationId").ifBlank { newOperationId(uid, module, recordId) }
             val deletionStatus = when {
                 isPermanentDelete -> "permanently_deleted"
@@ -288,12 +293,104 @@ class OfflineSyncRepository(context: Context) {
         }
     }
 
+    private data class DeletionWatermark(
+        val locked: Boolean,
+        val deviceRevoked: Boolean,
+        val deletionGeneration: Long,
+        val deletedBeforeAt: Long,
+        val minDeviceRegisteredAfterAt: Long
+    )
+
+    private fun purgeDirectoryForUid(dir: File?, uid: String) {
+        if (dir == null || !dir.exists() || !dir.isDirectory) return
+        val children = dir.listFiles() ?: return
+        for (child in children) {
+            val name = child.name
+            if (name.contains(uid)) {
+                child.deleteRecursively()
+            } else if (child.isDirectory && (name.equals("temp", ignoreCase = true) || name.equals("temporary", ignoreCase = true))) {
+                purgeDirectoryForUid(child, uid)
+            }
+        }
+    }
+
+    private suspend fun fetchDeletionWatermark(firestore: FirebaseFirestore, uid: String): DeletionWatermark {
+        val prefs = appContext.getSharedPreferences("gaule_sync_meta", Context.MODE_PRIVATE)
+        var localGen = prefs.getLong("del_gen_$uid", 0L)
+        var localDelBefore = prefs.getLong("del_before_$uid", 0L)
+        var minDevAfter = prefs.getLong("min_dev_after_$uid", 0L)
+
+        val lockSnap = runCatching {
+            firestore.collection("writeLocks").document(uid).get().await()
+        }.getOrNull()
+        val locked = lockSnap != null && lockSnap.exists() && lockSnap.getBoolean("locked") == true
+
+        val tombSnap = runCatching {
+            firestore.collection("deletionTombstones").document(uid).get().await()
+        }.getOrNull()
+        if (tombSnap != null && tombSnap.exists()) {
+            val remoteGen = tombSnap.getLong("deletionGeneration") ?: 0L
+            val remoteDelBefore = tombSnap.getLong("deletedBeforeAt") ?: tombSnap.getLong("deletedAt") ?: 0L
+            val remoteMinDevAfter = tombSnap.getLong("minDeviceRegisteredAfterAt") ?: remoteDelBefore
+            if (remoteGen > localGen) localGen = remoteGen
+            if (remoteDelBefore > localDelBefore) localDelBefore = remoteDelBefore
+            if (remoteMinDevAfter > minDevAfter) minDevAfter = remoteMinDevAfter
+            prefs.edit()
+                .putLong("del_gen_$uid", localGen)
+                .putLong("del_before_$uid", localDelBefore)
+                .putLong("min_dev_after_$uid", minDevAfter)
+                .apply()
+        }
+
+        val androidId = runCatching {
+            Settings.Secure.getString(appContext.contentResolver, Settings.Secure.ANDROID_ID)
+        }.getOrNull().orEmpty()
+        val savedDevId = prefs.getString("device_id_$uid", null) ?: androidId
+        var deviceRevoked = false
+        if (savedDevId.isNotBlank()) {
+            val devSnap = runCatching {
+                firestore.collection("deviceAuthorizations")
+                    .document(uid)
+                    .collection("devices")
+                    .document(savedDevId)
+                    .get()
+                    .await()
+            }.getOrNull()
+            if (devSnap != null && devSnap.exists()) {
+                val authorized = devSnap.getBoolean("authorized") != false
+                val status = devSnap.getString("deviceStatus") ?: "active"
+                val registeredAt = devSnap.getLong("registeredAt") ?: 0L
+                val devDelGen = devSnap.getLong("deletionGeneration") ?: 0L
+                if (!authorized ||
+                    status == "revoked" ||
+                    (minDevAfter > 0L && registeredAt > 0L && registeredAt <= minDevAfter) ||
+                    (localGen > 0L && devDelGen < localGen)
+                ) {
+                    deviceRevoked = true
+                }
+            }
+        }
+
+        return DeletionWatermark(
+            locked = locked,
+            deviceRevoked = deviceRevoked,
+            deletionGeneration = localGen,
+            deletedBeforeAt = localDelBefore,
+            minDeviceRegisteredAfterAt = minDevAfter
+        )
+    }
+
     /**
      * Permanently deletes all local Room sync records, checkpoints, Jaap sessions/summaries,
-     * and sync metadata strictly for [uid]. Never touches any other UID.
+     * temporary files, and sync metadata strictly for [uid]. Never touches any other UID.
      */
     suspend fun purgeUserLocalData(uid: String) {
         if (uid.isBlank()) return
+        val prefs = appContext.getSharedPreferences("gaule_sync_meta", Context.MODE_PRIVATE)
+        val cp = dao.getCheckpoint(uid)
+        val prevGen = maxOf((cp?.deletionGeneration ?: 0).toLong(), prefs.getLong("del_gen_$uid", 0L))
+        val nextDelBefore = maxOf(System.currentTimeMillis(), prefs.getLong("del_before_$uid", 0L))
+
         dao.deleteAllForUid(uid)
         dao.deleteQueueForUid(uid)
         dao.deleteVersionHistoryForUid(uid)
@@ -305,10 +402,20 @@ class OfflineSyncRepository(context: Context) {
         val radheUid = "${uid}__radhe_radhe"
         jaapDao.deleteAllSessionsForUid(radheUid)
         jaapDao.deleteSummaryForUid(radheUid)
-        appContext.getSharedPreferences("gaule_sync_meta", Context.MODE_PRIVATE)
-            .edit()
+
+        runCatching { purgeDirectoryForUid(appContext.cacheDir, uid) }
+        runCatching { purgeDirectoryForUid(appContext.filesDir, uid) }
+
+        prefs.edit()
             .remove("backup_size_$uid")
+            .remove("device_id_$uid")
+            .putLong("del_gen_$uid", if (prevGen > 0L) prevGen else 1L)
+            .putLong("del_before_$uid", nextDelBefore)
             .apply()
+
+        runCatching {
+            SyncEventBus.notify(uid, getStatusSummary(uid).toJson())
+        }
     }
 
     suspend fun getStatusSummary(uid: String): SyncCountsSummary {
@@ -408,15 +515,28 @@ class OfflineSyncRepository(context: Context) {
         val firestore = GauleFirebaseProvider.getFirestore()
         val storage = FirebaseStorage.getInstance()
 
-        // Check server-side write lock before uploading any offline operations
-        val writeLockDoc = runCatching {
-            firestore.collection("writeLocks").document(currentUid).get().await()
-        }.getOrNull()
-        if (writeLockDoc != null && writeLockDoc.exists() && writeLockDoc.getBoolean("locked") == true) {
+        // Check server-side write lock, deletion watermark, and device authorization before uploading
+        val watermark = fetchDeletionWatermark(firestore, currentUid)
+        if (watermark.locked || watermark.deviceRevoked) {
             return SyncRunOutcome.PAUSED_AUTH
         }
 
-        val pendingList = dao.getPendingAndFailedForUid(currentUid)
+        val allPending = dao.getPendingAndFailedForUid(currentUid)
+        val pendingList = mutableListOf<SyncRecordEntity>()
+        for (rec in allPending) {
+            val isStaleGen = watermark.deletionGeneration > 0L && rec.deletionGeneration.toLong() < watermark.deletionGeneration
+            val isStaleTime = watermark.deletedBeforeAt > 0L && rec.updatedAt <= watermark.deletedBeforeAt
+            if (isStaleGen || isStaleTime) {
+                runCatching {
+                    dao.deleteByLocalKey(currentUid, rec.localKey)
+                    if (rec.operationId.isNotBlank()) {
+                        dao.removeQueueOperation(currentUid, rec.operationId)
+                    }
+                }
+            } else {
+                pendingList.add(rec)
+            }
+        }
         if (pendingList.isEmpty()) {
             return pullRemoteChangesForUidOutcome(currentUid)
         }
@@ -698,6 +818,10 @@ class OfflineSyncRepository(context: Context) {
 
         return try {
             val firestore = GauleFirebaseProvider.getFirestore()
+            val watermark = fetchDeletionWatermark(firestore, uid)
+            if (watermark.locked || watermark.deviceRevoked) {
+                return SyncRunOutcome.PAUSED_AUTH
+            }
             val cp = dao.getCheckpoint(uid)
             val lastPullAt = cp?.lastPullAt ?: 0L
             var totalBytesEstimate = 0L
@@ -744,6 +868,12 @@ class OfflineSyncRepository(context: Context) {
                         val isDelete = actionStr.equals("delete", ignoreCase = true) ||
                             (doc.getBoolean("deleted") == true)
                         val remoteUpdatedAt = doc.getLong("updatedAt") ?: System.currentTimeMillis()
+                        val remoteDelGen = doc.getLong("deletionGeneration") ?: 0L
+                        if ((watermark.deletionGeneration > 0L && remoteDelGen < watermark.deletionGeneration) ||
+                            (watermark.deletedBeforeAt > 0L && remoteUpdatedAt <= watermark.deletedBeforeAt)
+                        ) {
+                            continue
+                        }
                         if (usedUnorderedFallback && lastPullAt > 0L && remoteUpdatedAt <= lastPullAt) {
                             continue
                         }
@@ -951,6 +1081,7 @@ class OfflineSyncRepository(context: Context) {
             f.contains("receipt") || f.contains("bill") || f.contains("pay_") -> "receipts"
             m == "documents" || f.contains("pdf") || f.contains("doc") -> "documents"
             m == "backups" || f.contains("backup") -> "backups"
+            m == "temporary" || m == "temp" || f.contains("temp") -> "temporary"
             else -> "attachments"
         }
     }

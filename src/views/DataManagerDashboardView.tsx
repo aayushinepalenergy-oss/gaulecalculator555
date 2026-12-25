@@ -58,6 +58,7 @@ export const DataManagerDashboardView: React.FC<DataManagerDashboardViewProps> =
   const [metrics, setMetrics] = useState<DataManagerDashboardMetrics>(() =>
     syncEngine.getDataManagerDashboardMetrics(activeUid)
   );
+  const [summary, setSummary] = useState(() => syncEngine.getStatusSummary(activeUid));
   const [refreshing, setRefreshing] = useState(false);
 
   const refreshAll = async () => {
@@ -66,16 +67,20 @@ export const DataManagerDashboardView: React.FC<DataManagerDashboardViewProps> =
       await calculateStorageMonitorReport(activeUid);
     } catch {}
     setMetrics(syncEngine.getDataManagerDashboardMetrics(activeUid));
+    setSummary(syncEngine.getStatusSummary(activeUid));
     setRefreshing(false);
   };
 
   useEffect(() => {
     setMetrics(syncEngine.getDataManagerDashboardMetrics(activeUid));
+    setSummary(syncEngine.getStatusSummary(activeUid));
     void calculateStorageMonitorReport(activeUid).then(() => {
       setMetrics(syncEngine.getDataManagerDashboardMetrics(activeUid));
+      setSummary(syncEngine.getStatusSummary(activeUid));
     });
     const unsub = syncEngine.subscribeSummary(() => {
       setMetrics(syncEngine.getDataManagerDashboardMetrics(activeUid));
+      setSummary(syncEngine.getStatusSummary(activeUid));
     });
     return () => unsub();
   }, [activeUid]);
@@ -96,45 +101,53 @@ export const DataManagerDashboardView: React.FC<DataManagerDashboardViewProps> =
   }> = [
     {
       id: 'local_records',
-      label: p('Local Records', 'फोन में रिकॉर्ड', 'फोन में रिकॉर्ड', 'फोन मे रिकॉर्ड', 'फोनका रेकर्ड'),
-      value: localizeNumberString(metrics.totalLocalRecords, language),
+      label: p('Total Records', 'कुल रिकॉर्ड', 'कुल रिकॉर्ड', 'कुल रिकॉर्ड', 'जम्मा रेकर्ड'),
+      value: localizeNumberString(summary.total, language),
+      sub: `${p('Phone', 'फोन', 'फोन', 'फोन', 'फोन')}: ${localizeNumberString(metrics.totalLocalRecords, language)}`,
       icon: Database,
       tone: 'blue',
     },
     {
       id: 'cloud_records',
-      label: p('Cloud Records', 'क्लाउड रिकॉर्ड', 'क्लाउड रिकॉर्ड', 'क्लाउड रिकॉर्ड', 'क्लाउड रेकर्ड'),
-      value: localizeNumberString(metrics.totalCloudRecords, language),
+      label: p('Synced Records', 'सिंक हुए रिकॉर्ड', 'सिंक भइल रिकॉर्ड', 'सिंक भेल रिकॉर्ड', 'सिङ्क भएका रेकर्ड'),
+      value: localizeNumberString(summary.synced, language),
+      sub: `${p('Cloud', 'क्लाउड', 'क्लाउड', 'क्लाउड', 'क्लाउड')}: ${localizeNumberString(metrics.totalCloudRecords, language)}`,
       icon: Cloud,
       tone: 'blue',
     },
     {
       id: 'pending_uploads',
-      label: p('Pending Sync', 'सिंक बाकी', 'सिंक बाकी', 'सिंक बाकी', 'सिङ्क बाँकी'),
-      value: localizeNumberString(metrics.pendingUploadsCount, language),
+      label: p('Pending Records', 'बाकी रिकॉर्ड', 'बाकी रिकॉर्ड', 'बाकी रिकॉर्ड', 'बाँकी रेकर्ड'),
+      value: localizeNumberString(summary.pending, language),
       icon: Clock,
-      tone: metrics.pendingUploadsCount > 0 ? 'amber' : 'green',
+      tone: summary.pending > 0 ? 'amber' : 'green',
     },
     {
       id: 'failed_ops',
-      label: p('Failed Operations', 'असफल सिंक', 'फेल सिंक', 'असफल सिंक', 'असफल सिङ्क'),
-      value: localizeNumberString(metrics.failedOperationsCount, language),
+      label: p('Failed Records', 'असफल रिकॉर्ड', 'फेल रिकॉर्ड', 'असफल रिकॉर्ड', 'असफल रेकर्ड'),
+      value: localizeNumberString(summary.failed, language),
       icon: AlertCircle,
-      tone: metrics.failedOperationsCount > 0 ? 'rose' : 'green',
+      tone: summary.failed > 0 ? 'rose' : 'green',
     },
     {
       id: 'perm_delete_pending',
-      label: p('Perm. Delete Pending', 'स्थायी डिलीट बाकी', 'स्थायी डिलीट बाकी', 'स्थायी डिलीट बाकी', 'स्थायी मेटाउन बाँकी'),
-      value: localizeNumberString(metrics.permanentDeletePendingCount ?? 0, language),
+      label: p('Permanent Delete Pending', 'स्थायी डिलीट बाकी', 'स्थायी डिलीट बाकी', 'स्थायी डिलीट बाकी', 'स्थायी मेटाउन बाँकी'),
+      value: localizeNumberString(summary.permanentDeletePending ?? metrics.permanentDeletePendingCount ?? 0, language),
       icon: Trash2,
-      tone: (metrics.permanentDeletePendingCount ?? 0) > 0 ? 'rose' : 'green',
+      tone: (summary.permanentDeletePending ?? metrics.permanentDeletePendingCount ?? 0) > 0 ? 'rose' : 'green',
     },
     {
       id: 'cloud_attachments',
       label: p('Cloud Attachments', 'क्लाउड फाइलें', 'क्लाउड फाइल', 'क्लाउड फाइल', 'क्लाउड फाइलहरू'),
-      value: localizeNumberString(metrics.cloudAttachmentsCount ?? 0, language),
-      sub: `${p('Backups', 'बैकअप', 'बैकअप', 'बैकअप', 'ब्याकअप')}: ${localizeNumberString(metrics.userOwnedBackupsCount ?? 0, language)}`,
+      value: localizeNumberString(summary.cloudAttachmentsCount ?? metrics.cloudAttachmentsCount ?? 0, language),
       icon: Cloud,
+      tone: 'blue',
+    },
+    {
+      id: 'user_owned_backups',
+      label: p('User-Owned Backup Files', 'बैकअप फाइलें', 'बैकअप फाइल', 'बैकअप फाइल', 'ब्याकअप फाइलहरू'),
+      value: localizeNumberString(summary.userOwnedBackupsCount ?? metrics.userOwnedBackupsCount ?? 0, language),
+      icon: ShieldCheck,
       tone: 'blue',
     },
     {

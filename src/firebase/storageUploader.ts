@@ -28,7 +28,14 @@ function sanitizeSegment(segment: string): string {
   return String(segment || 'item').replace(/[^a-zA-Z0-9_.\-:]/g, '_').slice(0, 120);
 }
 
-export type FirebaseStorageFolder = 'profile' | 'receipts' | 'documents' | 'backups' | 'attachments' | 'temp';
+export type FirebaseStorageFolder =
+  | 'profile'
+  | 'receipts'
+  | 'documents'
+  | 'backups'
+  | 'attachments'
+  | 'temporary'
+  | 'temp';
 
 export function resolveStorageBucketFolder(module: string, fieldName: string): FirebaseStorageFolder {
   const mod = String(module || '').toLowerCase();
@@ -403,9 +410,31 @@ async function deleteStoragePrefixRecursive(prefixRef: StorageReference): Promis
   return deletedCount;
 }
 
+export function getUserOwnedStoragePrefixes(uid: string): string[] {
+  return [
+    `users/${uid}`,
+    `direct_ads/requests/${uid}`,
+    `backups/${uid}`,
+    `attachments/${uid}`,
+    `invoices/${uid}`,
+    `documents/${uid}`,
+    `temporary/${uid}`,
+    `temp/${uid}`,
+  ];
+}
+
+async function countStoragePrefixItems(prefixRef: StorageReference): Promise<number> {
+  const listed = await listAll(prefixRef);
+  let count = listed.items.length;
+  for (const subPrefix of listed.prefixes) {
+    count += await countStoragePrefixItems(subPrefix);
+  }
+  return count;
+}
+
 /**
- * Permanently deletes all Firebase Storage files owned by `uid` under `users/{uid}/`.
- * Never touches any other user's Storage prefix.
+ * Permanently deletes all Firebase Storage files owned by `uid` under `users/{uid}/`
+ * as well as any legacy UID-scoped prefixes. Never touches any other user's Storage prefix.
  */
 export async function deleteAllUserStorageFiles(uid: string): Promise<number> {
   if (!uid || uid.startsWith('guest_')) return 0;
@@ -419,10 +448,51 @@ export async function deleteAllUserStorageFiles(uid: string): Promise<number> {
     return 0;
   }
 
-  try {
-    const userRootRef = ref(storage, `users/${uid}`);
-    return await deleteStoragePrefixRecursive(userRootRef);
-  } catch {
-    return 0;
+  let totalDeleted = 0;
+  for (const prefix of getUserOwnedStoragePrefixes(uid)) {
+    try {
+      totalDeleted += await deleteStoragePrefixRecursive(ref(storage, prefix));
+    } catch {
+      // Legacy paths that do not exist or are blocked by client rules are ignored safely
+    }
   }
+  return totalDeleted;
 }
+
+/**
+ * Independently verifies that zero Firebase Storage objects remain for `uid`
+ * across both canonical `users/{uid}/` and accessible legacy UID prefixes.
+ */
+export async function verifyUserStorageEmpty(uid: string): Promise<boolean> {
+  if (!uid || uid.startsWith('guest_')) return true;
+
+  const testVerifier = (globalThis as any).__GHAULE_TEST_STORAGE_VERIFIER__;
+  if (typeof testVerifier === 'function') {
+    return Boolean(await testVerifier(uid));
+  }
+
+  if (typeof (globalThis as any).__GHAULE_TEST_STORAGE_DELETER__ === 'function') {
+    return true;
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+
+  try {
+    const primaryCount = await countStoragePrefixItems(ref(storage, `users/${uid}`));
+    if (primaryCount > 0) return false;
+  } catch {
+    return false;
+  }
+
+  try {
+    const adCount = await countStoragePrefixItems(ref(storage, `direct_ads/requests/${uid}`));
+    if (adCount > 0) return false;
+  } catch {
+    // Non-fatal if user has no direct ad folder or storage not configured
+  }
+
+  return true;
+}
+

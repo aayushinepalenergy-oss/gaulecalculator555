@@ -74,6 +74,7 @@ const LS_VERSION_PREFIX = 'ghaule_version_history_v1_';
 const LS_DEVICE_PREFIX = 'ghaule_devices_v1_';
 const LS_DEVICES_LIST_PREFIX = 'ghaule_devices_list_v1_';
 const LS_DEL_GEN_PREFIX = 'ghaule_del_gen_v1_';
+const LS_DEL_BEFORE_PREFIX = 'ghaule_del_before_v1_';
 const LS_ACCT_DEL_REQ_PREFIX = 'ghaule_acct_del_req_v1_';
 const DEVICE_INSTALL_ID_KEY = 'ghaule_device_install_id_v1';
 
@@ -668,6 +669,30 @@ export const offlineRoomDb = {
   incrementDeletionGeneration(uid: string): number {
     const next = this.getDeletionGeneration(uid) + 1;
     return this.setDeletionGeneration(uid, next);
+  },
+
+  getDeletedBeforeAt(uid: string): number {
+    if (!uid) return 0;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(`${LS_DEL_BEFORE_PREFIX}${uid}`);
+        const n = Number(raw || '0');
+        return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+      }
+    } catch {}
+    return 0;
+  },
+
+  setDeletedBeforeAt(uid: string, ts: number): number {
+    if (!uid) return 0;
+    const prev = this.getDeletedBeforeAt(uid);
+    const next = Math.max(prev, Math.max(0, Math.floor(Number(ts) || 0)));
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(`${LS_DEL_BEFORE_PREFIX}${uid}`, String(next));
+      }
+    } catch {}
+    return next;
   },
 
   // ---- Permanent Deletion Tombstones ----
@@ -1586,7 +1611,7 @@ export const offlineRoomDb = {
     const isDelete =
       params.action === 'delete' || params.deleted === true || payload?.deleted === true;
 
-    // Never resurrect records permanently deleted locally or stale from older deletion generations
+    // Never resurrect records permanently deleted locally or stale from older deletion generations / pre-deletion timestamps
     if (!isDelete && this.hasTombstone(ownerUid, module, recordId)) {
       return false;
     }
@@ -1600,6 +1625,10 @@ export const offlineRoomDb = {
     }
 
     const updatedAt = coerceFiniteTimestamp(params.updatedAt, Date.now());
+    const deletedBeforeAt = this.getDeletedBeforeAt(ownerUid);
+    if (!isDelete && deletedBeforeAt > 0 && updatedAt <= deletedBeforeAt) {
+      return false;
+    }
     const remoteVersion = coercePositiveVersion(params.version ?? payload?._version, 1);
 
     const localKey = makeRoomLocalKey(ownerUid, module, recordId);

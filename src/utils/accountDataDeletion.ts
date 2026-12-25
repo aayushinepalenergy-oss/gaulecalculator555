@@ -15,8 +15,8 @@
  */
 
 import { collection, getDocs, limit, query } from 'firebase/firestore';
-import { listAll, ref } from 'firebase/storage';
-import { auth, db, storage } from '../firebase/config';
+import { auth, db } from '../firebase/config';
+import { verifyUserStorageEmpty } from '../firebase/storageUploader';
 import { offlineRoomDb } from './offlineRoomDb';
 import {
   AccountDeletionRequest,
@@ -37,6 +37,51 @@ export const DATA_DELETION_NOTIFICATION_MESSAGE =
 
 export const ACCOUNT_DELETION_EVENT = 'ghaule_account_deletion_updated';
 const DELETION_NOTIFICATION_PREFIX = 'ghaule_data_deletion_notif_v1_';
+
+const VERIFY_USER_MODULES = [
+  'notes',
+  'history',
+  'calculations',
+  'savedRecords',
+  'customers',
+  'transactions',
+  'khata',
+  'dairy',
+  'milkDiary',
+  'milkRecords',
+  'byaj',
+  'byajLedger',
+  'gold_silver',
+  'goldSilver',
+  'shop',
+  'bank',
+  'income_expense',
+  'incomeExpense',
+  'tractor',
+  'documents',
+  'photos',
+  'backups',
+  'keyVault',
+  'devices',
+  'versionHistory',
+  'recycle_bin',
+  'recycleBin',
+  'syncMetadata',
+  'invoices',
+  'hamroPasal',
+  'milkManagement',
+  'bankInvestment',
+  'ramNaamJaap',
+  'settings',
+  'branding',
+  'privateProfile',
+  'sharedHisabIndex',
+  'savedSharedHisab',
+  'securityAuditLogs',
+  'auditLogs',
+  'notifications',
+  'profile',
+] as const;
 
 export interface DataDeletionNotification {
   id: string;
@@ -102,15 +147,17 @@ function makeOfflineStages(localWiped: boolean): AccountDeletionStageReport {
     firestoreDeletion: 'waiting_for_internet',
     storageDeletion: 'waiting_for_internet',
     backupDeletion: 'waiting_for_internet',
+    backupInvalidation: 'waiting_for_internet',
     deviceRevocation: 'waiting_for_internet',
     finalVerification: 'waiting_for_internet',
   };
 }
 
 /**
- * Permanently wipes ALL local records, drafts, queues, caches, E2EE vaults, backups, and IndexedDB stores
- * belonging strictly to `uid`, while keeping ONLY minimal metadata (`deletionGeneration`, deletion request)
- * needed to invalidate old backups and resume pending cloud deletion if offline.
+ * Permanently wipes ALL local records, drafts, queues, caches, E2EE vaults, backups, temp files,
+ * and IndexedDB stores belonging strictly to `uid`, while keeping ONLY minimal metadata
+ * (`deletionGeneration`, `deletedBeforeAt`, deletion request) needed to invalidate old backups
+ * and resume pending cloud deletion if offline.
  * Does NOT sign out or delete the Google/Auth account.
  */
 async function wipeLocalUidAppDataOnly(uid: string): Promise<void> {
@@ -128,6 +175,7 @@ async function wipeLocalUidAppDataOnly(uid: string): Promise<void> {
         if (
           key.startsWith('ghaule_guest_') ||
           key.startsWith('ghaule_gst_') ||
+          key.startsWith(`ghaule_temp_${uid}`) ||
           key.startsWith(`ghaule_room_records_v1_${uid}`) ||
           key.startsWith(`ghaule_perm_tombstones_v1_${uid}`)
         ) {
@@ -150,6 +198,7 @@ async function wipeLocalUidAppDataOnly(uid: string): Promise<void> {
         `ghaule_uid_${uid}_`,
         `ghaule_synced_v_${uid}_`,
         `ghaule_draft_${uid}_`,
+        `ghaule_temp_${uid}_`,
         `ghaule_milk_`,
       ];
       const exactKeys = new Set([
@@ -185,9 +234,10 @@ async function wipeLocalUidAppDataOnly(uid: string): Promise<void> {
       for (let i = 0; i < localStorage.length; i += 1) {
         const key = localStorage.key(i);
         if (!key) continue;
-        // Preserve monotonic deletionGeneration & minimal account deletion request state
+        // Preserve monotonic deletionGeneration, deletedBeforeAt & minimal account deletion request state
         if (
           key === `ghaule_del_gen_v1_${uid}` ||
+          key === `ghaule_del_before_v1_${uid}` ||
           key === `ghaule_acct_del_req_v1_${uid}`
         ) {
           continue;
@@ -196,10 +246,10 @@ async function wipeLocalUidAppDataOnly(uid: string): Promise<void> {
           toDelete.push(key);
           continue;
         }
-        if (key.startsWith('ghaule_backup_')) {
+        if (key.startsWith('ghaule_backup_') || key.startsWith('ghaule_temp_')) {
           try {
             const raw = localStorage.getItem(key) || '';
-            if (raw.includes(uid)) toDelete.push(key);
+            if (key.includes(uid) || raw.includes(uid)) toDelete.push(key);
           } catch {}
         }
       }
@@ -207,6 +257,18 @@ async function wipeLocalUidAppDataOnly(uid: string): Promise<void> {
     }
     syncEngine.resetUidSyncMetrics(uid);
   }
+
+  // Clear temporary browser CacheStorage entries associated with user previews/drafts if present
+  try {
+    if (typeof caches !== 'undefined' && typeof caches.keys === 'function') {
+      const cacheNames = await caches.keys();
+      for (const name of cacheNames) {
+        if (name.includes(uid) || name.includes('temp')) {
+          await caches.delete(name).catch(() => false);
+        }
+      }
+    }
+  } catch {}
 
   emitRecycleBinUpdated({ type: 'account_data_wiped', uid });
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
@@ -224,15 +286,18 @@ async function verifyZeroCloudDataForUid(uid: string): Promise<{
   verifiedCloudZero: boolean;
   verifiedStorageZero: boolean;
   backupsZero: boolean;
+  backupInvalidated: boolean;
   devicesZero: boolean;
 }> {
+  const backupInvalidated =
+    offlineRoomDb.getDeletionGeneration(uid) > 0 && offlineRoomDb.getDeletedBeforeAt(uid) > 0;
   const testTransport = (syncEngine as any).getTestTransportForVerification?.() || null;
+
   if (testTransport) {
     let remainingDocs = 0;
     let backupsRemaining = 0;
     let devicesRemaining = 0;
-    const mods = ['notes', 'history', 'savedRecords', 'recycle_bin', 'backups', 'devices', 'keyVault', 'versionHistory'];
-    for (const mod of mods) {
+    for (const mod of VERIFY_USER_MODULES) {
       try {
         const recs = await testTransport.listModuleRecords(uid, mod, 0);
         if (Array.isArray(recs) && recs.length > 0) {
@@ -242,46 +307,31 @@ async function verifyZeroCloudDataForUid(uid: string): Promise<{
         }
       } catch {}
     }
+    const verifiedStorageZero = await verifyUserStorageEmpty(uid);
     return {
       verifiedCloudZero: remainingDocs === 0,
-      verifiedStorageZero: true,
-      backupsZero: backupsRemaining === 0,
+      verifiedStorageZero,
+      backupsZero: backupsRemaining === 0 && backupInvalidated,
+      backupInvalidated,
       devicesZero: devicesRemaining === 0,
     };
   }
 
   if (auth?.currentUser?.uid !== uid) {
     return {
-      verifiedCloudZero: true,
-      verifiedStorageZero: true,
-      backupsZero: true,
-      devicesZero: true,
+      verifiedCloudZero: false,
+      verifiedStorageZero: false,
+      backupsZero: false,
+      backupInvalidated,
+      devicesZero: false,
     };
   }
-
-  const verifyMods = [
-    'notes',
-    'history',
-    'savedRecords',
-    'customers',
-    'milkDiary',
-    'byajLedger',
-    'hamroPasal',
-    'milkManagement',
-    'bankInvestment',
-    'backups',
-    'keyVault',
-    'devices',
-    'versionHistory',
-    'recycle_bin',
-    'syncMetadata',
-  ];
 
   let remainingDocs = 0;
   let backupsZero = true;
   let devicesZero = true;
 
-  for (const mod of verifyMods) {
+  for (const mod of VERIFY_USER_MODULES) {
     try {
       const snap = await getDocs(query(collection(db, 'users', uid, mod), limit(1)));
       if (!snap.empty) {
@@ -292,18 +342,13 @@ async function verifyZeroCloudDataForUid(uid: string): Promise<{
     } catch {}
   }
 
-  let verifiedStorageZero = true;
-  try {
-    const listed = await listAll(ref(storage, `users/${uid}`));
-    if (listed.items.length > 0 || listed.prefixes.length > 0) {
-      verifiedStorageZero = false;
-    }
-  } catch {}
+  const verifiedStorageZero = await verifyUserStorageEmpty(uid);
 
   return {
     verifiedCloudZero: remainingDocs === 0,
     verifiedStorageZero,
-    backupsZero,
+    backupsZero: backupsZero && backupInvalidated,
+    backupInvalidated,
     devicesZero,
   };
 }
@@ -312,10 +357,15 @@ async function performCloudDeletionForUid(
   uid: string,
   requestId: string
 ): Promise<{
+  ok: boolean;
   cloudDeletedCount: number;
   storageDeletedCount: number;
   backupsDeletedCount?: number;
   devicesRevokedCount?: number;
+  deletionGeneration?: number;
+  deletedBeforeAt?: number;
+  minDeviceRegisteredAfterAt?: number;
+  backupInvalidatedBeforeAt?: number;
   verifiedCloudZero: boolean;
   verifiedStorageZero: boolean;
   stages: AccountDeletionStageReport;
@@ -325,21 +375,38 @@ async function performCloudDeletionForUid(
     const handlerRes = (await testHandler(uid, requestId)) || {};
     const verifiedCloudZero = handlerRes.verifiedCloudZero !== false;
     const verifiedStorageZero = handlerRes.verifiedStorageZero !== false;
+    const deletedBeforeAt = Number(handlerRes.deletedBeforeAt || Date.now());
+    if (handlerRes.deletionGeneration) {
+      offlineRoomDb.setDeletionGeneration(uid, Number(handlerRes.deletionGeneration));
+    }
+    offlineRoomDb.setDeletedBeforeAt(uid, deletedBeforeAt);
+    const stages: AccountDeletionStageReport = handlerRes.stages || {
+      localDeletion: 'completed',
+      firestoreDeletion: verifiedCloudZero ? 'completed' : 'failed',
+      storageDeletion: verifiedStorageZero ? 'completed' : 'failed',
+      backupDeletion: verifiedCloudZero ? 'completed' : 'failed',
+      backupInvalidation: verifiedCloudZero ? 'completed' : 'failed',
+      deviceRevocation: verifiedCloudZero ? 'completed' : 'failed',
+      finalVerification: verifiedCloudZero && verifiedStorageZero ? 'completed' : 'failed',
+    };
     return {
+      ok: Boolean(
+        handlerRes.ok !== false &&
+          verifiedCloudZero &&
+          verifiedStorageZero &&
+          stages.finalVerification === 'completed'
+      ),
       cloudDeletedCount: Number(handlerRes.cloudDeletedCount || 0),
       storageDeletedCount: Number(handlerRes.storageDeletedCount || 0),
       backupsDeletedCount: Number(handlerRes.backupsDeletedCount || 0),
       devicesRevokedCount: Number(handlerRes.devicesRevokedCount || 0),
+      deletionGeneration: Number(handlerRes.deletionGeneration || offlineRoomDb.getDeletionGeneration(uid)),
+      deletedBeforeAt,
+      minDeviceRegisteredAfterAt: Number(handlerRes.minDeviceRegisteredAfterAt || deletedBeforeAt),
+      backupInvalidatedBeforeAt: Number(handlerRes.backupInvalidatedBeforeAt || deletedBeforeAt),
       verifiedCloudZero,
       verifiedStorageZero,
-      stages: handlerRes.stages || {
-        localDeletion: 'completed',
-        firestoreDeletion: verifiedCloudZero ? 'completed' : 'failed',
-        storageDeletion: verifiedStorageZero ? 'completed' : 'failed',
-        backupDeletion: verifiedCloudZero ? 'completed' : 'failed',
-        deviceRevocation: verifiedCloudZero ? 'completed' : 'failed',
-        finalVerification: verifiedCloudZero && verifiedStorageZero ? 'completed' : 'failed',
-      },
+      stages,
     };
   }
 
@@ -354,11 +421,22 @@ async function performCloudDeletionForUid(
   const hasTestTransport = Boolean((syncEngine as any).isUsingTestTransport?.());
   if (hasTestTransport) {
     const res = await syncEngine.deleteAllUserCloudData(uid);
+    const cutoff = offlineRoomDb.setDeletedBeforeAt(uid, Date.now());
     const verified = await verifyZeroCloudDataForUid(uid);
+    const allOk =
+      verified.verifiedCloudZero &&
+      verified.verifiedStorageZero &&
+      verified.backupInvalidated &&
+      verified.devicesZero;
     return {
+      ok: allOk,
       cloudDeletedCount: res.deletedDocs,
       storageDeletedCount: res.deletedFiles,
       devicesRevokedCount: localDevicesCount,
+      deletionGeneration: offlineRoomDb.getDeletionGeneration(uid),
+      deletedBeforeAt: cutoff,
+      minDeviceRegisteredAfterAt: cutoff,
+      backupInvalidatedBeforeAt: cutoff,
       verifiedCloudZero: verified.verifiedCloudZero,
       verifiedStorageZero: verified.verifiedStorageZero,
       stages: {
@@ -366,13 +444,17 @@ async function performCloudDeletionForUid(
         firestoreDeletion: verified.verifiedCloudZero ? 'completed' : 'failed',
         storageDeletion: verified.verifiedStorageZero ? 'completed' : 'failed',
         backupDeletion: verified.backupsZero ? 'completed' : 'failed',
+        backupInvalidation: verified.backupInvalidated ? 'completed' : 'failed',
         deviceRevocation: verified.devicesZero ? 'completed' : 'failed',
-        finalVerification: verified.verifiedCloudZero && verified.verifiedStorageZero ? 'completed' : 'failed',
+        finalVerification: allOk ? 'completed' : 'failed',
       },
     };
   }
 
-  // Prefer server-side callable Cloud Function `requestAccountDataDeletion` for recursive Firestore + Storage + writeLocks
+  // Primary server-side callable Cloud Function `DeleteMyAccountData`
+  // (strictly derives owner UID from verified Firebase Auth token, writes tombstone,
+  //  revokes pre-deletion devices, invalidates old backups, purges Firestore + Storage,
+  //  and performs independent zero verification before completion).
   try {
     const { getFunctions, httpsCallable } = await import('firebase/functions');
     const { app } = await import('../firebase/config');
@@ -380,47 +462,98 @@ async function performCloudDeletionForUid(
       const functions = getFunctions(app, 'asia-south1');
       const fn = httpsCallable<{ uid: string; requestId: string }, any>(
         functions,
-        'requestAccountDataDeletion'
+        'DeleteMyAccountData'
       );
       const res = await fn({ uid, requestId });
-      if (res?.data?.ok) {
-        // Ensure local UID data & vaults are wiped cleanly too
-        await syncEngine.deleteAllUserCloudData(uid).catch(() => {});
-        const verifiedCloudZero = Boolean(res.data.verifiedCloudZero ?? true);
-        const verifiedStorageZero = Boolean(res.data.verifiedStorageZero ?? true);
+      const data = res?.data;
+      if (data && typeof data === 'object') {
+        if (typeof data.deletionGeneration === 'number' && data.deletionGeneration > 0) {
+          offlineRoomDb.setDeletionGeneration(uid, data.deletionGeneration);
+        }
+        const serverDeletedBeforeAt = Number(data.deletedBeforeAt || data.tombstone?.deletedBeforeAt || 0);
+        if (serverDeletedBeforeAt > 0) {
+          offlineRoomDb.setDeletedBeforeAt(uid, serverDeletedBeforeAt);
+        }
+
+        const verifiedCloudZero = Boolean(data.verifiedCloudZero);
+        const verifiedStorageZero = Boolean(data.verifiedStorageZero);
+        const stages: AccountDeletionStageReport = data.stages || {
+          localDeletion: 'completed',
+          firestoreDeletion: verifiedCloudZero ? 'completed' : 'failed',
+          storageDeletion: verifiedStorageZero ? 'completed' : 'failed',
+          backupDeletion: verifiedCloudZero && verifiedStorageZero ? 'completed' : 'failed',
+          backupInvalidation: data.backupInvalidated !== false ? 'completed' : 'failed',
+          deviceRevocation: data.devicesRevoked !== false ? 'completed' : 'failed',
+          finalVerification:
+            data.ok && verifiedCloudZero && verifiedStorageZero ? 'completed' : 'failed',
+        };
+        if (!stages.backupInvalidation) {
+          stages.backupInvalidation =
+            data.backupInvalidated === false ? 'failed' : stages.backupDeletion;
+        }
+
+        if (data.ok && verifiedCloudZero && verifiedStorageZero) {
+          await syncEngine.deleteAllUserCloudData(uid).catch(() => {});
+        }
+
         return {
-          cloudDeletedCount: Number(res.data.cloudDeletedCount || 0),
-          storageDeletedCount: Number(res.data.storageDeletedCount || 0),
-          backupsDeletedCount: Number(res.data.backupsDeletedCount || 0),
-          devicesRevokedCount: Number(res.data.devicesRevokedCount || localDevicesCount),
+          ok: Boolean(
+            data.ok &&
+              verifiedCloudZero &&
+              verifiedStorageZero &&
+              stages.finalVerification === 'completed'
+          ),
+          cloudDeletedCount: Number(data.cloudDeletedCount || 0),
+          storageDeletedCount: Number(data.storageDeletedCount || 0),
+          backupsDeletedCount: Number(data.backupsDeletedCount || 0),
+          devicesRevokedCount: Number(data.devicesRevokedCount || localDevicesCount),
+          deletionGeneration: Number(
+            data.deletionGeneration || offlineRoomDb.getDeletionGeneration(uid)
+          ),
+          deletedBeforeAt: serverDeletedBeforeAt || offlineRoomDb.getDeletedBeforeAt(uid),
+          minDeviceRegisteredAfterAt: Number(
+            data.minDeviceRegisteredAfterAt || serverDeletedBeforeAt || 0
+          ),
+          backupInvalidatedBeforeAt: Number(
+            data.backupInvalidatedBeforeAt || serverDeletedBeforeAt || 0
+          ),
           verifiedCloudZero,
           verifiedStorageZero,
-          stages: res.data.stages || {
-            localDeletion: 'completed',
-            firestoreDeletion: verifiedCloudZero ? 'completed' : 'failed',
-            storageDeletion: verifiedStorageZero ? 'completed' : 'failed',
-            backupDeletion: verifiedCloudZero && verifiedStorageZero ? 'completed' : 'failed',
-            deviceRevocation: verifiedCloudZero ? 'completed' : 'failed',
-            finalVerification: verifiedCloudZero && verifiedStorageZero ? 'completed' : 'failed',
-          },
+          stages,
         };
       }
     }
   } catch (cfErr: any) {
     const code = String(cfErr?.code || '').toLowerCase();
-    // If permission denied or unauthenticated, fail loudly rather than faking confirmation
-    if (code.includes('permission-denied') || code.includes('unauthenticated')) {
+    // Never mask security/auth/validation errors or claim deletion succeeded
+    if (
+      code.includes('permission-denied') ||
+      code.includes('unauthenticated') ||
+      code.includes('invalid-argument')
+    ) {
       throw cfErr;
     }
-    // Otherwise fall through to verified client-SDK UID-scoped purge
+    // Only fall through to verified client-SDK UID-scoped purge when callable itself is unavailable
   }
 
   const res = await syncEngine.deleteAllUserCloudData(uid);
+  const cutoff = offlineRoomDb.setDeletedBeforeAt(uid, Date.now());
   const verified = await verifyZeroCloudDataForUid(uid);
+  const allOk =
+    verified.verifiedCloudZero &&
+    verified.verifiedStorageZero &&
+    verified.backupInvalidated &&
+    verified.devicesZero;
+
   return {
+    ok: allOk,
     cloudDeletedCount: res.deletedDocs,
     storageDeletedCount: res.deletedFiles,
     devicesRevokedCount: localDevicesCount,
+    deletionGeneration: offlineRoomDb.getDeletionGeneration(uid),
+    deletedBeforeAt: cutoff,
+    minDeviceRegisteredAfterAt: cutoff,
+    backupInvalidatedBeforeAt: cutoff,
     verifiedCloudZero: verified.verifiedCloudZero,
     verifiedStorageZero: verified.verifiedStorageZero,
     stages: {
@@ -428,8 +561,9 @@ async function performCloudDeletionForUid(
       firestoreDeletion: verified.verifiedCloudZero ? 'completed' : 'failed',
       storageDeletion: verified.verifiedStorageZero ? 'completed' : 'failed',
       backupDeletion: verified.backupsZero ? 'completed' : 'failed',
+      backupInvalidation: verified.backupInvalidated ? 'completed' : 'failed',
       deviceRevocation: verified.devicesZero ? 'completed' : 'failed',
-      finalVerification: verified.verifiedCloudZero && verified.verifiedStorageZero ? 'completed' : 'failed',
+      finalVerification: allOk ? 'completed' : 'failed',
     },
   };
 }
@@ -454,9 +588,12 @@ export async function executeDeleteAllMyData(params: {
   const now = Date.now();
   const isGuest = uid.startsWith('guest_');
   const nextGen = isGuest ? 1 : offlineRoomDb.incrementDeletionGeneration(uid);
+  if (!isGuest) {
+    offlineRoomDb.setDeletedBeforeAt(uid, now);
+  }
   const requestId = generateOperationId('acct_del');
 
-  // Step 1: Immediate local wipe of all module data, E2EE vaults, backups, and caches
+  // Step 1: Immediate local wipe of all module data, E2EE vaults, backups, temp files, and caches
   await wipeLocalUidAppDataOnly(uid);
 
   const isOnline =
@@ -470,6 +607,7 @@ export async function executeDeleteAllMyData(params: {
       uid,
       email: email || 'local_device',
       deletionGeneration: nextGen,
+      deletedBeforeAt: now,
       state: 'Completed',
       status: 'Completed',
       requestedAt: now,
@@ -485,6 +623,7 @@ export async function executeDeleteAllMyData(params: {
         firestoreDeletion: 'completed',
         storageDeletion: 'completed',
         backupDeletion: 'completed',
+        backupInvalidation: 'completed',
         deviceRevocation: 'completed',
         finalVerification: 'completed',
       },
@@ -517,6 +656,7 @@ export async function executeDeleteAllMyData(params: {
       uid,
       email,
       deletionGeneration: nextGen,
+      deletedBeforeAt: now,
       state: 'Waiting for Internet',
       status: 'Waiting for Internet',
       requestedAt: now,
@@ -554,6 +694,7 @@ async function runCloudAccountDeletionPipeline(
     uid,
     email,
     deletionGeneration,
+    deletedBeforeAt: offlineRoomDb.getDeletedBeforeAt(uid) || requestedAt,
     state: 'Request Submitted',
     status: 'Request Submitted',
     requestedAt,
@@ -565,6 +706,7 @@ async function runCloudAccountDeletionPipeline(
       firestoreDeletion: 'pending',
       storageDeletion: 'pending',
       backupDeletion: 'pending',
+      backupInvalidation: 'pending',
       deviceRevocation: 'pending',
       finalVerification: 'pending',
     },
@@ -587,10 +729,24 @@ async function runCloudAccountDeletionPipeline(
     // Re-wipe local caches & vaults to ensure zero leftover entries after cloud purge
     await wipeLocalUidAppDataOnly(uid);
 
-    if (!cloudRes.verifiedCloudZero || !cloudRes.verifiedStorageZero) {
+    const allStagesConfirmed =
+      cloudRes.ok &&
+      cloudRes.verifiedCloudZero &&
+      cloudRes.verifiedStorageZero &&
+      cloudRes.stages.firestoreDeletion === 'completed' &&
+      cloudRes.stages.storageDeletion === 'completed' &&
+      cloudRes.stages.backupInvalidation !== 'failed' &&
+      cloudRes.stages.deviceRevocation === 'completed' &&
+      cloudRes.stages.finalVerification === 'completed';
+
+    if (!allStagesConfirmed) {
       const failAt = Date.now();
       const partialReq: AccountDeletionRequest = {
         ...inProgressReq,
+        deletionGeneration: cloudRes.deletionGeneration ?? deletionGeneration,
+        deletedBeforeAt: cloudRes.deletedBeforeAt ?? inProgressReq.deletedBeforeAt,
+        minDeviceRegisteredAfterAt: cloudRes.minDeviceRegisteredAfterAt,
+        backupInvalidatedBeforeAt: cloudRes.backupInvalidatedBeforeAt,
         state: 'Partial Failure',
         status: 'Partial Failure',
         retryCount: retryCount + 1,
@@ -601,7 +757,7 @@ async function runCloudAccountDeletionPipeline(
         verifiedCloudZero: cloudRes.verifiedCloudZero,
         verifiedStorageZero: cloudRes.verifiedStorageZero,
         stages: cloudRes.stages,
-        lastError: 'Verification found remaining cloud items. Please retry with internet connected.',
+        lastError: 'Verification found remaining cloud items or unconfirmed stage. Please retry.',
         updatedAt: failAt,
       };
       offlineRoomDb.saveAccountDeletionRequest(partialReq);
@@ -619,6 +775,10 @@ async function runCloudAccountDeletionPipeline(
     const confirmedAt = Date.now();
     const confirmedReq: AccountDeletionRequest = {
       ...inProgressReq,
+      deletionGeneration: cloudRes.deletionGeneration ?? deletionGeneration,
+      deletedBeforeAt: cloudRes.deletedBeforeAt ?? inProgressReq.deletedBeforeAt,
+      minDeviceRegisteredAfterAt: cloudRes.minDeviceRegisteredAfterAt,
+      backupInvalidatedBeforeAt: cloudRes.backupInvalidatedBeforeAt,
       state: 'Firebase Deletion Confirmed',
       status: 'Firebase Deletion Confirmed',
       confirmedAt,
@@ -679,6 +839,7 @@ async function runCloudAccountDeletionPipeline(
         firestoreDeletion: 'failed',
         storageDeletion: 'failed',
         backupDeletion: 'failed',
+        backupInvalidation: 'failed',
         deviceRevocation: 'failed',
         finalVerification: 'failed',
       },
@@ -734,3 +895,4 @@ export async function resumePendingAccountDeletion(uid: string): Promise<Execute
 }
 
 export const resumePendingAccountDeletionIfAny = resumePendingAccountDeletion;
+

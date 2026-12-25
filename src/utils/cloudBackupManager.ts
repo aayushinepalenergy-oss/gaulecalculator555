@@ -470,8 +470,14 @@ class CloudBackupManager {
             summary.notesCount,
           storagePath,
           triggerType: 'manual',
+          deletionGeneration: currentDelGen,
+          createdAtMs: timestamp,
         });
-      } catch {
+      } catch (valErr: any) {
+        const code = String(valErr?.code || '').toLowerCase();
+        if (code.includes('permission-denied') || code.includes('failed-precondition')) {
+          throw valErr;
+        }
         // Non-fatal if offline or callable temporarily unavailable
       }
     }
@@ -582,6 +588,56 @@ class CloudBackupManager {
     };
   }
 
+  private async getAuthoritativeDeletionWatermark(uid: string): Promise<{
+    deletionGeneration: number;
+    deletedBeforeAt: number;
+  }> {
+    let deletionGeneration = offlineRoomDb.getDeletionGeneration(uid);
+    let deletedBeforeAt = offlineRoomDb.getDeletedBeforeAt(uid);
+    const localReq = offlineRoomDb.getAccountDeletionRequest(uid);
+    if (localReq) {
+      deletionGeneration = Math.max(deletionGeneration, Number(localReq.deletionGeneration || 0));
+      deletedBeforeAt = Math.max(
+        deletedBeforeAt,
+        Number(localReq.backupInvalidatedBeforeAt || localReq.deletedBeforeAt || localReq.confirmedAt || 0)
+      );
+    }
+
+    const isOffline =
+      Boolean((globalThis as any).__GHAULE_OFFLINE_TEST__) ||
+      (typeof navigator !== 'undefined' && navigator.onLine === false);
+    if (!isOffline && auth?.currentUser?.uid === uid && db) {
+      const [tombSnap, reqSnap] = await Promise.all([
+        getDoc(doc(db, 'deletionTombstones', uid)).catch(() => null),
+        getDoc(doc(db, 'accountDeletionRequests', uid)).catch(() => null),
+      ]);
+      if (tombSnap?.exists()) {
+        const td = tombSnap.data() || {};
+        deletionGeneration = Math.max(deletionGeneration, Number(td.deletionGeneration || 0));
+        deletedBeforeAt = Math.max(
+          deletedBeforeAt,
+          Number(td.backupInvalidatedBeforeAt || td.deletedBeforeAt || td.updatedAt || 0)
+        );
+      }
+      if (reqSnap?.exists()) {
+        const rd = reqSnap.data() || {};
+        deletionGeneration = Math.max(deletionGeneration, Number(rd.deletionGeneration || 0));
+        deletedBeforeAt = Math.max(
+          deletedBeforeAt,
+          Number(rd.backupInvalidatedBeforeAt || rd.deletedBeforeAt || rd.confirmedAt || 0)
+        );
+      }
+    }
+
+    if (deletionGeneration > offlineRoomDb.getDeletionGeneration(uid)) {
+      offlineRoomDb.setDeletionGeneration(uid, deletionGeneration);
+    }
+    if (deletedBeforeAt > offlineRoomDb.getDeletedBeforeAt(uid)) {
+      offlineRoomDb.setDeletedBeforeAt(uid, deletedBeforeAt);
+    }
+    return { deletionGeneration, deletedBeforeAt };
+  }
+
   /**
    * Verifies SHA-256 integrity, enforces strict ownerUid match (rejecting foreign accounts),
    * decrypts AES-256-GCM envelope, and restores storage + offline pending Room records.
@@ -651,13 +707,20 @@ class CloudBackupManager {
       }
     }
 
-    const currentDelGen = offlineRoomDb.getDeletionGeneration(uid);
+    const watermark = await this.getAuthoritativeDeletionWatermark(uid);
+    const currentDelGen = watermark.deletionGeneration;
     const outerDelGen = Number(parsedWrapper.deletionGeneration ?? 0);
-    if (outerDelGen < currentDelGen) {
+    const outerCreatedAtMs = Number(
+      Date.parse(String(parsedWrapper.createdAt || '')) || 0
+    );
+    if (
+      outerDelGen < currentDelGen ||
+      (watermark.deletedBeforeAt > 0 && outerCreatedAtMs > 0 && outerCreatedAtMs <= watermark.deletedBeforeAt)
+    ) {
       void securityAuditLogger.record(
         uid,
         'STALE_BACKUP_REJECTED',
-        `Rejected encrypted local backup created under prior deletionGeneration (${outerDelGen} < ${currentDelGen}).`,
+        `Rejected encrypted local backup created under prior deletion watermark (${outerDelGen} < ${currentDelGen}, ts=${outerCreatedAtMs} <= ${watermark.deletedBeforeAt}).`,
         'warning'
       );
       throw new Error(
@@ -679,11 +742,17 @@ class CloudBackupManager {
     const backupDelGen = Number(
       decrypted.deletionGeneration ?? parsedWrapper.deletionGeneration ?? 0
     );
-    if (backupDelGen < currentDelGen) {
+    const backupTimestampMs = Number(
+      decrypted.timestamp || Date.parse(String(decrypted.exportedAt || decrypted.createdAt || parsedWrapper.createdAt || '')) || 0
+    );
+    if (
+      backupDelGen < currentDelGen ||
+      (watermark.deletedBeforeAt > 0 && backupTimestampMs > 0 && backupTimestampMs <= watermark.deletedBeforeAt)
+    ) {
       void securityAuditLogger.record(
         uid,
         'STALE_BACKUP_REJECTED',
-        `Rejected encrypted local backup created under prior deletionGeneration (${backupDelGen} < ${currentDelGen}).`,
+        `Rejected encrypted local backup created under prior deletion watermark (${backupDelGen} < ${currentDelGen}, ts=${backupTimestampMs} <= ${watermark.deletedBeforeAt}).`,
         'warning'
       );
       throw new Error(
@@ -859,13 +928,20 @@ class CloudBackupManager {
       throw new Error('This backup belongs to a different Google Account.');
     }
 
-    const currentDelGen = offlineRoomDb.getDeletionGeneration(user.uid);
+    const watermark = await this.getAuthoritativeDeletionWatermark(user.uid);
+    const currentDelGen = watermark.deletionGeneration;
     const backupDelGen = Number(parsed.deletionGeneration ?? meta.deletionGeneration ?? 0);
-    if (backupDelGen < currentDelGen) {
+    const cloudBackupTsMs = Number(
+      Date.parse(String(parsed.createdAt || meta.createdAt || '')) || 0
+    );
+    if (
+      backupDelGen < currentDelGen ||
+      (watermark.deletedBeforeAt > 0 && cloudBackupTsMs > 0 && cloudBackupTsMs <= watermark.deletedBeforeAt)
+    ) {
       void securityAuditLogger.record(
         user.uid,
         'STALE_BACKUP_REJECTED',
-        `Rejected Cloud backup ${backupId} created before account deletion (${backupDelGen} < ${currentDelGen}).`,
+        `Rejected Cloud backup ${backupId} created before account deletion (${backupDelGen} < ${currentDelGen}, ts=${cloudBackupTsMs} <= ${watermark.deletedBeforeAt}).`,
         'warning'
       );
       throw new Error('This Cloud backup was invalidated by a previous Delete All My Data action.');

@@ -991,6 +991,9 @@ class SyncEngine {
       }
       cloudAttachmentsCount = countedAtt;
     }
+    const userOwnedBackupsCount =
+      cachedStorage?.cloud.backupCount ??
+      allRecords.filter((r) => !r.deleted && r.module === 'backups').length;
 
     let computedStatus: SyncStatus = this.currentStatus;
     if (!isOnline) {
@@ -1039,6 +1042,7 @@ class SyncEngine {
       total: counts.total,
       permanentDeletePending,
       cloudAttachmentsCount,
+      userOwnedBackupsCount,
       lastSyncedAt,
       lastFailedSyncAt,
       lastPullAt: uid ? this.getLastPullTimestamp(uid) || null : null,
@@ -2206,6 +2210,111 @@ class SyncEngine {
     }
   }
 
+  public async syncServerDeletionTombstone(uid: string): Promise<{
+    locked: boolean;
+    deletionGeneration: number;
+    deletedBeforeAt: number;
+    minDeviceRegisteredAfterAt: number;
+    deviceRevoked: boolean;
+  }> {
+    let deletionGeneration = uid ? offlineRoomDb.getDeletionGeneration(uid) : 0;
+    let deletedBeforeAt = uid ? offlineRoomDb.getDeletedBeforeAt(uid) : 0;
+    let minDeviceRegisteredAfterAt = deletedBeforeAt;
+    let locked = false;
+    let deviceRevoked = uid ? isCurrentDeviceRevoked(uid) : false;
+
+    if (!uid || uid.startsWith('guest_') || !this.isOnline() || !this.canUseWebFirestoreSdk(uid)) {
+      return {
+        locked,
+        deletionGeneration,
+        deletedBeforeAt,
+        minDeviceRegisteredAfterAt,
+        deviceRevoked,
+      };
+    }
+
+    if (getTestTransport()) {
+      return {
+        locked,
+        deletionGeneration,
+        deletedBeforeAt,
+        minDeviceRegisteredAfterAt,
+        deviceRevoked,
+      };
+    }
+
+    const reg = offlineRoomDb.getOrCreateDeviceRegistration(uid);
+    const deviceId = reg?.deviceId || '';
+    const [lockSnap, tombSnap, reqSnap, devAuthSnap] = await Promise.all([
+      getDoc(doc(db, 'writeLocks', uid)).catch(() => null),
+      getDoc(doc(db, 'deletionTombstones', uid)).catch(() => null),
+      getDoc(doc(db, 'accountDeletionRequests', uid)).catch(() => null),
+      deviceId ? getDoc(doc(db, 'deviceAuthorizations', uid, 'devices', deviceId)).catch(() => null) : Promise.resolve(null),
+    ]);
+
+    if (lockSnap?.exists() && lockSnap.data()?.locked === true) {
+      locked = true;
+    }
+
+    if (tombSnap?.exists()) {
+      const td = tombSnap.data() || {};
+      deletionGeneration = Math.max(deletionGeneration, Number(td.deletionGeneration || 0));
+      deletedBeforeAt = Math.max(deletedBeforeAt, Number(td.deletedBeforeAt || 0));
+      minDeviceRegisteredAfterAt = Math.max(
+        minDeviceRegisteredAfterAt,
+        Number(td.minDeviceRegisteredAfterAt || td.deletedBeforeAt || 0)
+      );
+    }
+    if (reqSnap?.exists()) {
+      const rd = reqSnap.data() || {};
+      deletionGeneration = Math.max(deletionGeneration, Number(rd.deletionGeneration || 0));
+      deletedBeforeAt = Math.max(
+        deletedBeforeAt,
+        Number(rd.deletedBeforeAt || rd.confirmedAt || 0)
+      );
+      minDeviceRegisteredAfterAt = Math.max(
+        minDeviceRegisteredAfterAt,
+        Number(rd.minDeviceRegisteredAfterAt || rd.deletedBeforeAt || 0)
+      );
+    }
+
+    if (deletionGeneration > offlineRoomDb.getDeletionGeneration(uid)) {
+      offlineRoomDb.setDeletionGeneration(uid, deletionGeneration);
+    }
+    if (deletedBeforeAt > offlineRoomDb.getDeletedBeforeAt(uid)) {
+      offlineRoomDb.setDeletedBeforeAt(uid, deletedBeforeAt);
+    }
+
+    const devAuth = devAuthSnap?.exists() ? devAuthSnap.data() || {} : null;
+    const isServerRevoked =
+      Boolean(devAuth && (devAuth.authorized === false || devAuth.deviceStatus === 'revoked')) ||
+      Boolean(
+        reg &&
+          minDeviceRegisteredAfterAt > 0 &&
+          Number(reg.registeredAt || 0) <= minDeviceRegisteredAfterAt
+      );
+
+    if (isServerRevoked) {
+      deviceRevoked = true;
+      if (reg && (reg.authorized !== false || reg.deviceStatus !== 'revoked')) {
+        offlineRoomDb.saveCurrentDeviceRegistration({
+          ...reg,
+          authorized: false,
+          deviceStatus: 'revoked',
+          revokedAt: Number(devAuth?.revokedAt || minDeviceRegisteredAfterAt || Date.now()),
+        });
+      }
+    }
+
+    return {
+      locked,
+      deletionGeneration,
+      deletedBeforeAt,
+      minDeviceRegisteredAfterAt,
+      deviceRevoked,
+    };
+  }
+
   public async checkWriteLock(uid: string): Promise<boolean> {
     if (!uid || uid.startsWith('guest_') || !this.isOnline() || !this.canUseWebFirestoreSdk(uid)) {
       return false;
@@ -2528,14 +2637,16 @@ class SyncEngine {
     }
 
     const run = async () => {
-      if (isCurrentDeviceRevoked(currentUid)) {
+      const serverTombstone = await this.syncServerDeletionTombstone(currentUid);
+
+      if (serverTombstone.deviceRevoked || isCurrentDeviceRevoked(currentUid)) {
         this.lastErrorMessage = 'This device authorization was revoked. Cloud sync is paused.';
         this.currentStatus = 'error';
         this.notifyListeners();
         return;
       }
 
-      if (await this.checkWriteLock(currentUid)) {
+      if (serverTombstone.locked || (await this.checkWriteLock(currentUid))) {
         this.lastErrorMessage = 'Sync paused while account deletion is in progress.';
         this.currentStatus = 'pending';
         this.notifyListeners();
@@ -2546,6 +2657,10 @@ class SyncEngine {
       const legacyQueue = this.getLegacyPendingQueue(currentUid);
       legacyQueue.forEach((lq) => {
         if (!lq || String(lq.collection) === 'profile') return;
+        const ts = coerceFiniteTimestamp(lq.updatedAt ?? lq.timestamp, Date.now());
+        if (serverTombstone.deletedBeforeAt > 0 && ts <= serverTombstone.deletedBeforeAt) {
+          return;
+        }
         const normMod = normalizeSyncModuleName(lq.collection, lq.id, lq.data);
         const key = makeRoomLocalKey(currentUid, normMod, lq.id);
         const existing = offlineRoomDb.getRecordsForUid(currentUid).find((r) => r.localKey === key);
@@ -2557,7 +2672,7 @@ class SyncEngine {
             collectionPath: this.resolveCloudPath(currentUid, normMod, lq.id),
             action: lq.action,
             payload: lq.data,
-            updatedAt: coerceFiniteTimestamp(lq.updatedAt ?? lq.timestamp, Date.now()),
+            updatedAt: ts,
             version: lq.version,
           });
         }
@@ -2568,9 +2683,32 @@ class SyncEngine {
       const nowMs = Date.now();
       const forceRetryFailed = Boolean(options?.forceRetryFailed);
 
-      const allPendingOrFailed = offlineRoomDb
+      // Purge any stale pre-deletion queued records so wiped data can never be re-uploaded from an old offline queue
+      const rawPendingOrFailed = offlineRoomDb
         .getPendingAndFailedForUid(currentUid)
         .filter((r) => String(r.module) !== 'profile');
+      const allPendingOrFailed = rawPendingOrFailed.filter((rec) => {
+        const isStaleByTs =
+          serverTombstone.deletedBeforeAt > 0 &&
+          coerceFiniteTimestamp(rec.updatedAt, 0) <= serverTombstone.deletedBeforeAt;
+        const isStaleByGen =
+          serverTombstone.deletionGeneration > 0 &&
+          Number(rec.deletionGeneration ?? 0) < serverTombstone.deletionGeneration;
+        if (isStaleByTs || isStaleByGen) {
+          offlineRoomDb.removeRecordByKey(currentUid, rec.localKey);
+          if (rec.operationId) {
+            offlineRoomDb.updateQueueOperationStatus(
+              currentUid,
+              rec.operationId,
+              'cancelled',
+              'Stale pre-deletion record discarded'
+            );
+          }
+          this.removeFromLegacyQueue(currentUid, String(rec.module), rec.recordId);
+          return false;
+        }
+        return true;
+      });
 
       const pendingList = allPendingOrFailed.filter((rec) => {
         if (forceRetryFailed || rec.syncState !== 'FAILED') return true;
@@ -2849,6 +2987,11 @@ class SyncEngine {
       this.restoreStatusByUid.set(uid, 'restoring');
       this.notifyListeners();
 
+      const serverTombstone = await this.syncServerDeletionTombstone(uid);
+      if (serverTombstone.deviceRevoked || serverTombstone.locked) {
+        return result;
+      }
+
       const modifiedAfterMs = options?.fullResync ? 0 : this.getLastPullTimestamp(uid);
       const testTransport = getTestTransport();
       const pulledEnvelopes: Array<{ module: string; docId: string; raw: Record<string, any> }> = [];
@@ -2970,9 +3113,23 @@ class SyncEngine {
         const recId = String(raw.id || d?.id || item.docId);
         const isRecordDeleted = isDelete || d?.deleted === true;
         const updatedAt = Number(raw.updatedAt || d?.updatedAt || d?.timestamp || Date.now());
+        const remoteDeletionGen =
+          typeof raw.deletionGeneration === 'number' ? raw.deletionGeneration : undefined;
         maxRemoteTs = Math.max(maxRemoteTs, updatedAt);
 
-        if (!isRecordDeleted && (raw.deletionStatus === 'permanently_deleted' || offlineRoomDb.hasTombstone(uid, mod, recId))) {
+        const isStaleDeletedRecord =
+          !isRecordDeleted &&
+          ((serverTombstone.deletedBeforeAt > 0 && updatedAt <= serverTombstone.deletedBeforeAt) ||
+            (typeof remoteDeletionGen === 'number' &&
+              serverTombstone.deletionGeneration > 0 &&
+              remoteDeletionGen < serverTombstone.deletionGeneration));
+
+        if (
+          isStaleDeletedRecord ||
+          (!isRecordDeleted &&
+            (raw.deletionStatus === 'permanently_deleted' ||
+              offlineRoomDb.hasTombstone(uid, mod, recId)))
+        ) {
           continue;
         }
 
@@ -2986,6 +3143,7 @@ class SyncEngine {
           version: Number(raw.version || d?._version || 1),
           action: isRecordDeleted ? 'delete' : 'set',
           deleted: isRecordDeleted,
+          deletionGeneration: remoteDeletionGen,
         });
 
         result.pulledCount += 1;
@@ -3538,6 +3696,7 @@ class SyncEngine {
         if (
           k.startsWith('ghaule_acct_del_req_v1_') ||
           k.startsWith('ghaule_del_gen_v1_') ||
+          k.startsWith('ghaule_del_before_v1_') ||
           k.startsWith('ghaule_data_deletion_notif_v1_')
         ) {
           continue;
@@ -3573,7 +3732,9 @@ class SyncEngine {
         ).length;
     const cloudAttachmentsCount =
       cachedStorage?.cloud.attachmentsCount ?? cachedStorage?.cloud.storageFileCount ?? 0;
-    const userOwnedBackupsCount = cachedStorage?.cloud.backupCount ?? 0;
+    const userOwnedBackupsCount =
+      cachedStorage?.cloud.backupCount ??
+      roomRecords.filter((r) => !r.deleted && r.module === 'backups').length;
     const lastSuccessfulSyncAt = isGuest
       ? null
       : this.getPersistedSyncTimestamp(cleanUid, 'synced') ?? (this.lastSyncedTime || null);

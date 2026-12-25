@@ -14,7 +14,7 @@
  *   records ONLY when initiated by the authenticated owner UID.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.purgeExpiredRecycleBinRecords = exports.permanentlyDeleteRecycleBinItem = exports.restoreRecycleBinItem = exports.onRecycleBinWrite = exports.onAccountGovernanceWrite = exports.purgeUserAccount = exports.requestAccountDataDeletion = exports.sendUserNotification = exports.updateUserVerification = exports.updateAccountGovernance = exports.restoreVersionSnapshot = exports.permanentlyDeleteRecord = exports.validateBackupRecord = exports.revokeUserDevice = exports.registerUserDevice = exports.processSyncOperation = exports.verifyOwnershipAndWriteRecord = void 0;
+exports.purgeExpiredRecycleBinRecords = exports.permanentlyDeleteRecycleBinItem = exports.restoreRecycleBinItem = exports.onRecycleBinWrite = exports.onAccountGovernanceWrite = exports.purgeUserAccount = exports.requestAccountDataDeletion = exports.deleteMyAccountData = exports.DeleteMyAccountData = exports.sendUserNotification = exports.updateUserVerification = exports.updateAccountGovernance = exports.restoreVersionSnapshot = exports.permanentlyDeleteRecord = exports.validateBackupRecord = exports.revokeUserDevice = exports.registerUserDevice = exports.processSyncOperation = exports.verifyOwnershipAndWriteRecord = void 0;
 const app_1 = require("firebase-admin/app");
 const auth_1 = require("firebase-admin/auth");
 const firestore_1 = require("firebase-admin/firestore");
@@ -24,6 +24,7 @@ const firestore_2 = require("firebase-functions/v2/firestore");
 const scheduler_1 = require("firebase-functions/v2/scheduler");
 const validation_js_1 = require("./validation.js");
 const recycleBinLogic_js_1 = require("./recycleBinLogic.js");
+const accountWipeEngine_js_1 = require("./accountWipeEngine.js");
 (0, app_1.initializeApp)();
 const DATABASE_ID = 'ai-studio-gaulecalculator0-e943f2a9-3a59-4442-b278-b97ebe7eb957';
 function getProjectFirestore() {
@@ -45,14 +46,40 @@ async function assertUserNotWriteLocked(db, uid) {
         throw new https_1.HttpsError('failed-precondition', 'Account data deletion is currently in progress. Writes are temporarily locked.');
     }
 }
-async function assertDeviceAuthorized(db, uid, deviceId) {
-    if (!deviceId || typeof deviceId !== 'string')
-        return;
-    const authRef = db.collection('deviceAuthorizations').doc(uid).collection('devices').doc(deviceId);
-    const snap = await authRef.get();
-    if (snap.exists && (snap.data()?.authorized === false || snap.data()?.deviceStatus === 'revoked')) {
-        throw new https_1.HttpsError('permission-denied', 'Device authorization has been revoked.');
+async function assertSyncWriteAllowed(db, uid, options = {}) {
+    const [lockSnap, tombSnap, metaSnap, devSnap] = await Promise.all([
+        db.collection('writeLocks').doc(uid).get().catch(() => null),
+        db.collection('deletionTombstones').doc(uid).get().catch(() => null),
+        db.collection('users').doc(uid).collection('syncMetadata').doc('status').get().catch(() => null),
+        options.deviceId
+            ? db.collection('deviceAuthorizations').doc(uid).collection('devices').doc(options.deviceId).get().catch(() => null)
+            : Promise.resolve(null),
+    ]);
+    const devData = devSnap && devSnap.exists ? (devSnap.data() || {}) : null;
+    const guard = (0, validation_js_1.evaluateSyncWriteGuard)({
+        writeLocked: Boolean(lockSnap?.exists && lockSnap.data()?.locked === true),
+        deviceId: options.deviceId,
+        clientDeletionGeneration: options.clientDeletionGeneration,
+        recordUpdatedAt: options.recordUpdatedAt,
+        operationType: options.operationType,
+        tombstone: tombSnap?.exists ? tombSnap.data() : null,
+        syncMetaGeneration: Number(metaSnap?.data()?.deletionGeneration || 0),
+        deviceDoc: options.deviceId
+            ? {
+                exists: Boolean(devSnap?.exists),
+                authorized: devData?.authorized,
+                deviceStatus: devData?.deviceStatus,
+                registeredAt: Number(devData?.registeredAt || 0),
+            }
+            : null,
+    });
+    if (!guard.allowed) {
+        throw new https_1.HttpsError(guard.code || 'failed-precondition', guard.error || 'Sync operation rejected.');
     }
+    return {
+        effectiveDeletionGeneration: guard.effectiveDeletionGeneration,
+        deletedBeforeAt: guard.deletedBeforeAt,
+    };
 }
 async function touchDeviceLastSync(db, uid, deviceId, serverNowMs) {
     if (!deviceId || typeof deviceId !== 'string')
@@ -174,11 +201,17 @@ exports.verifyOwnershipAndWriteRecord = (0, https_1.onCall)({ enforceAppCheck: t
     }
     const { uid, module, recordId, action, version, updatedAt, operationId, deviceId, data } = request.data;
     const db = getProjectFirestore();
-    await assertUserNotWriteLocked(db, uid);
-    await assertDeviceAuthorized(db, uid, deviceId);
-    const serverNowMs = firestore_1.Timestamp.now().toMillis();
     const isDelete = action === 'delete';
     const isPermDelete = isDelete && Boolean(data?.permanentlyDeleted === true);
+    const guardState = await assertSyncWriteAllowed(db, uid, {
+        deviceId,
+        clientDeletionGeneration: typeof data?.deletionGeneration === 'number'
+            ? Number(data.deletionGeneration)
+            : undefined,
+        recordUpdatedAt: updatedAt,
+        operationType: isPermDelete ? 'PERMANENT_DELETE' : isDelete ? 'SOFT_DELETE' : 'UPDATE',
+    });
+    const serverNowMs = firestore_1.Timestamp.now().toMillis();
     if (!isDelete && module !== 'recycle_bin' && module !== 'recycleBin') {
         const blocked = await checkPermanentDeletionRegistry(db, uid, module, recordId);
         if (blocked) {
@@ -190,8 +223,7 @@ exports.verifyOwnershipAndWriteRecord = (0, https_1.onCall)({ enforceAppCheck: t
     const existingData = existingSnap.exists ? (existingSnap.data() || {}) : {};
     const existingVersion = Number(existingData.version || 0);
     const nextVersion = Math.max(1, Number(version || existingVersion + 1 || 1));
-    const metaSnap = await db.collection('users').doc(uid).collection('syncMetadata').doc('status').get();
-    const currentGen = Number(metaSnap.data()?.deletionGeneration || 0);
+    const currentGen = guardState.effectiveDeletionGeneration;
     const resolvedOpId = operationId || `srv_op_${serverNowMs}_${Math.random().toString(36).slice(2, 8)}`;
     if (isPermDelete) {
         await recursiveDeleteDoc(db, docRef);
@@ -275,8 +307,12 @@ exports.processSyncOperation = (0, https_1.onCall)({ enforceAppCheck: true, regi
     }
     const { uid, module, recordId, operationType, operationId, version, deletionGeneration, deviceId, data, } = request.data;
     const db = getProjectFirestore();
-    await assertUserNotWriteLocked(db, uid);
-    await assertDeviceAuthorized(db, uid, deviceId);
+    const guardState = await assertSyncWriteAllowed(db, uid, {
+        deviceId,
+        clientDeletionGeneration: deletionGeneration,
+        recordUpdatedAt: typeof data?.updatedAt === 'number' ? Number(data.updatedAt) : undefined,
+        operationType,
+    });
     const serverNowMs = firestore_1.Timestamp.now().toMillis();
     const resolvedOpId = operationId || `op_${serverNowMs}`;
     const docRef = db.collection('users').doc(uid).collection(module).doc(recordId);
@@ -298,14 +334,7 @@ exports.processSyncOperation = (0, https_1.onCall)({ enforceAppCheck: true, regi
             throw new https_1.HttpsError('failed-precondition', 'Rejected stale operation for permanently deleted record.');
         }
     }
-    const metaSnap = await db.collection('users').doc(uid).collection('syncMetadata').doc('status').get();
-    const serverGen = Number(metaSnap.data()?.deletionGeneration || 0);
-    if (typeof deletionGeneration === 'number' &&
-        deletionGeneration > 0 &&
-        deletionGeneration < serverGen &&
-        operationType === 'CREATE') {
-        throw new https_1.HttpsError('failed-precondition', 'Stale deletion generation rejected.');
-    }
+    const serverGen = guardState.effectiveDeletionGeneration;
     const existingSnap = await docRef.get();
     const existingData = existingSnap.exists ? (existingSnap.data() || {}) : {};
     if (existingData.operationId === resolvedOpId) {
@@ -403,20 +432,27 @@ exports.registerUserDevice = (0, https_1.onCall)({ enforceAppCheck: true, region
     const db = getProjectFirestore();
     await assertUserNotWriteLocked(db, uid);
     const serverNowMs = firestore_1.Timestamp.now().toMillis();
+    const tombSnap = await db.collection('deletionTombstones').doc(uid).get().catch(() => null);
+    const tombstoneData = tombSnap?.exists ? (tombSnap.data() || {}) : {};
+    const deletedBeforeAt = Number(tombstoneData.deletedBeforeAt || 0);
+    const tombstoneGen = Number(tombstoneData.deletionGeneration || 0);
     const authColRef = db.collection('deviceAuthorizations').doc(uid).collection('devices');
     const allDevicesSnap = await authColRef.get();
     const existingDevices = allDevicesSnap.docs.map((d) => {
         const data = d.data() || {};
+        const registeredAt = Number(data.registeredAt || 0);
+        const invalidatedByWipe = deletedBeforeAt > 0 && registeredAt <= deletedBeforeAt;
+        const isRevoked = data.authorized === false || data.deviceStatus === 'revoked' || invalidatedByWipe;
         return {
             deviceId: String(data.deviceId || d.id),
             deviceName: String(data.deviceName || data.deviceLabel || 'Device'),
             deviceLabel: String(data.deviceLabel || data.deviceName || 'Device'),
             platform: String(data.platform || 'web'),
-            registeredAt: Number(data.registeredAt || 0),
+            registeredAt,
             lastActiveAt: Number(data.lastActiveAt || 0),
             lastSuccessfulSyncAt: data.lastSuccessfulSyncAt ? Number(data.lastSuccessfulSyncAt) : null,
-            authorized: data.authorized !== false,
-            deviceStatus: (data.deviceStatus === 'revoked' || data.authorized === false ? 'revoked' : 'active'),
+            authorized: !isRevoked,
+            deviceStatus: (isRevoked ? 'revoked' : 'active'),
         };
     });
     const evalRes = (0, validation_js_1.evaluateDeviceRegistrationLimit)(existingDevices, {
@@ -469,6 +505,7 @@ exports.registerUserDevice = (0, https_1.onCall)({ enforceAppCheck: true, region
         authorized: true,
         deviceStatus: 'active',
         revokedAt: null,
+        deletionGeneration: tombstoneGen,
         registeredAt: Number(existingAuthDoc?.registeredAt || serverNowMs),
         lastActiveAt: serverNowMs,
         lastSuccessfulSyncAt: existingAuthDoc?.lastSuccessfulSyncAt ?? null,
@@ -486,6 +523,8 @@ exports.registerUserDevice = (0, https_1.onCall)({ enforceAppCheck: true, region
         maxDevices: validation_js_1.MAX_ACTIVE_DEVICES_PER_UID,
         deviceId,
         authorized: true,
+        deletionGeneration: tombstoneGen,
+        deletedBeforeAt,
         revokedDeviceId: evalRes.revokeDeviceId || null,
         registeredAt: payload.registeredAt,
         activeDevices: updatedActive,
@@ -536,10 +575,25 @@ exports.validateBackupRecord = (0, https_1.onCall)({ enforceAppCheck: true, regi
         throw new https_1.HttpsError('permission-denied', validation.error || 'Backup validation failed.');
     }
     const db = getProjectFirestore();
-    await assertUserNotWriteLocked(db, validation.sanitized.ownerUid);
+    const ownerUid = validation.sanitized.ownerUid;
+    await assertUserNotWriteLocked(db, ownerUid);
+    const [tombSnap, metaSnap] = await Promise.all([
+        db.collection('deletionTombstones').doc(ownerUid).get().catch(() => null),
+        db.collection('users').doc(ownerUid).collection('syncMetadata').doc('status').get().catch(() => null),
+    ]);
+    const bakCheck = (0, validation_js_1.evaluateBackupValidationGuard)({
+        backupDeletionGeneration: validation.sanitized.deletionGeneration,
+        backupTimestamp: validation.sanitized.createdAtMs,
+        tombstone: tombSnap?.exists ? tombSnap.data() : null,
+        syncMetaGeneration: Number(metaSnap?.data()?.deletionGeneration || 0),
+    });
+    if (!bakCheck.allowed) {
+        throw new https_1.HttpsError('failed-precondition', bakCheck.error || 'Backup generation invalidated.');
+    }
     const serverNowMs = firestore_1.Timestamp.now().toMillis();
     const backupMeta = {
         ...validation.sanitized,
+        deletionGeneration: Math.max(bakCheck.effectiveDeletionGeneration, Number(validation.sanitized.deletionGeneration || 0)),
         verified: true,
         serverVerifiedAt: serverNowMs,
         updatedAt: serverNowMs,
@@ -547,18 +601,28 @@ exports.validateBackupRecord = (0, https_1.onCall)({ enforceAppCheck: true, regi
     await Promise.all([
         db
             .collection('backupValidation')
-            .doc(validation.sanitized.ownerUid)
+            .doc(ownerUid)
             .collection('records')
             .doc(validation.sanitized.backupId)
             .set(backupMeta, { merge: true }),
         db
             .collection('users')
-            .doc(validation.sanitized.ownerUid)
+            .doc(ownerUid)
             .collection('backups')
             .doc(validation.sanitized.backupId)
-            .set({ verified: true, serverVerifiedAt: serverNowMs }, { merge: true }),
+            .set({
+            verified: true,
+            deletionGeneration: backupMeta.deletionGeneration,
+            serverVerifiedAt: serverNowMs,
+        }, { merge: true }),
     ]);
-    return { ok: true, backupId: validation.sanitized.backupId, verified: true, serverVerifiedAt: serverNowMs };
+    return {
+        ok: true,
+        backupId: validation.sanitized.backupId,
+        deletionGeneration: backupMeta.deletionGeneration,
+        verified: true,
+        serverVerifiedAt: serverNowMs,
+    };
 });
 exports.permanentlyDeleteRecord = (0, https_1.onCall)({ enforceAppCheck: true, region: 'asia-south1' }, async (request) => {
     const uid = request.auth?.uid;
@@ -611,7 +675,7 @@ exports.restoreVersionSnapshot = (0, https_1.onCall)({ enforceAppCheck: true, re
         throw new https_1.HttpsError('invalid-argument', 'versionId is required.');
     }
     const db = getProjectFirestore();
-    await assertUserNotWriteLocked(db, uid);
+    const guardState = await assertSyncWriteAllowed(db, uid, { operationType: 'VERSION_RESTORE' });
     const vhSnap = await db.collection('users').doc(uid).collection('versionHistory').doc(versionId).get();
     if (!vhSnap.exists) {
         throw new https_1.HttpsError('not-found', 'Version snapshot not found.');
@@ -621,6 +685,9 @@ exports.restoreVersionSnapshot = (0, https_1.onCall)({ enforceAppCheck: true, re
     const recordId = String(vh.recordId || '');
     if (!moduleName || !recordId || !validation_js_1.ALLOWED_CLOUD_MODULES.has(moduleName)) {
         throw new https_1.HttpsError('failed-precondition', 'Invalid version snapshot metadata.');
+    }
+    if (guardState.deletedBeforeAt > 0 && Number(vh.createdAt || 0) <= guardState.deletedBeforeAt) {
+        throw new https_1.HttpsError('failed-precondition', 'Version history from before account data deletion is invalidated.');
     }
     const blocked = await checkPermanentDeletionRegistry(db, uid, moduleName, recordId);
     if (blocked) {
@@ -632,8 +699,7 @@ exports.restoreVersionSnapshot = (0, https_1.onCall)({ enforceAppCheck: true, re
     const curData = curSnap.exists ? (curSnap.data() || {}) : {};
     const prevInner = curData.data && typeof curData.data === 'object' ? curData.data : null;
     const nextVersion = Math.max(Number(curData.version || 0), Number(vh.version || 0), 1) + 1;
-    const metaSnap = await db.collection('users').doc(uid).collection('syncMetadata').doc('status').get();
-    const currentGen = Number(metaSnap.data()?.deletionGeneration || 0);
+    const currentGen = guardState.effectiveDeletionGeneration;
     const opId = `vr_${serverNowMs}_${Math.random().toString(36).slice(2, 7)}`;
     const restoredSnapshot = {
         ...(vh.snapshot || {}),
@@ -869,141 +935,251 @@ exports.sendUserNotification = (0, https_1.onCall)({ enforceAppCheck: true, regi
     });
     return { ok: true, id: notifId, createdAt: now };
 });
-async function executeUidAccountDataWipe(db, uid, requestId) {
-    const serverNowMs = firestore_1.Timestamp.now().toMillis();
-    const reqRef = db.collection('accountDeletionRequests').doc(uid);
-    const lockRef = db.collection('writeLocks').doc(uid);
-    await reqRef.set({
-        requestId,
-        uid,
-        status: 'Request Submitted',
-        requestedAt: serverNowMs,
-        updatedAt: serverNowMs,
-    }, { merge: true });
-    await lockRef.set({
-        uid,
-        locked: true,
-        requestId,
-        reason: 'account_data_deletion',
-        lockedAt: serverNowMs,
-    }, { merge: true });
-    await reqRef.set({ status: 'Deletion in Progress', updatedAt: firestore_1.Timestamp.now().toMillis() }, { merge: true });
-    let cloudDeletedCount = 0;
-    let storageDeletedCount = 0;
-    try {
-        const userDocRef = db.collection('users').doc(uid);
-        for (const mod of validation_js_1.ALLOWED_CLOUD_MODULES) {
-            const snap = await userDocRef.collection(mod).get();
-            if (!snap.empty) {
-                cloudDeletedCount += snap.docs.length;
-                for (const d of snap.docs) {
-                    await recursiveDeleteDoc(db, d.ref);
+function createFirebaseWipeAdapter(db) {
+    const bucket = (0, storage_1.getStorage)().bucket();
+    const deleteDocBatch = async (refs) => {
+        for (let i = 0; i < refs.length; i += 250) {
+            const slice = refs.slice(i, i + 250);
+            const batch = db.batch();
+            let batchedCount = 0;
+            for (const ref of slice) {
+                const subCols = await ref.listCollections().catch(() => []);
+                if (subCols.length > 0) {
+                    await recursiveDeleteDoc(db, ref);
+                }
+                else {
+                    batch.delete(ref);
+                    batchedCount += 1;
                 }
             }
-        }
-        // Also delete any shared_hisab documents owned exclusively by this uid
-        const sharedSnap = await db.collection('shared_hisab').where('ownerUid', '==', uid).get().catch(() => null);
-        if (sharedSnap && !sharedSnap.empty) {
-            cloudDeletedCount += sharedSnap.docs.length;
-            for (const d of sharedSnap.docs) {
-                await recursiveDeleteDoc(db, d.ref);
+            if (batchedCount > 0) {
+                await batch.commit();
             }
         }
-        // Clean permanentDeletionRegistry & deviceAuthorizations subcollections for uid
-        const permSnap = await db.collection('permanentDeletionRegistry').doc(uid).collection('records').get().catch(() => null);
-        if (permSnap && !permSnap.empty) {
-            for (const d of permSnap.docs)
-                await d.ref.delete().catch(() => { });
-        }
-        const devAuthSnap = await db.collection('deviceAuthorizations').doc(uid).collection('devices').get().catch(() => null);
-        if (devAuthSnap && !devAuthSnap.empty) {
-            for (const d of devAuthSnap.docs)
-                await d.ref.delete().catch(() => { });
-        }
-        await userDocRef.delete().catch(() => { });
-        await db.collection('account_governance').doc(uid).delete().catch(() => { });
-        const bucket = (0, storage_1.getStorage)().bucket();
-        const [files] = await bucket.getFiles({ prefix: `users/${uid}/` }).catch(() => [[]]);
-        storageDeletedCount = Array.isArray(files) ? files.length : 0;
-        await bucket.deleteFiles({ prefix: `users/${uid}/` }).catch(() => { });
-        const confirmedAt = firestore_1.Timestamp.now().toMillis();
-        await reqRef.set({
-            requestId,
-            uid,
-            status: 'Firebase Deletion Confirmed',
-            confirmedAt,
-            updatedAt: confirmedAt,
-            cloudDeletedCount,
-            storageDeletedCount,
-        }, { merge: true });
-        const notifId = `del_ok_${confirmedAt}`;
-        await db.collection('user_notifications').doc(notifId).set({
-            id: notifId,
-            title: 'GAULE Calculator – Data Deletion Successful',
-            message: 'All data stored in your GAULE Calculator account has been permanently deleted from Firebase.',
-            type: 'account_data_deletion',
-            targetType: 'single',
-            targetUid: uid,
-            deliveryStatus: 'delivered',
-            createdAt: confirmedAt,
-        });
-        await lockRef.set({
-            uid,
-            locked: false,
-            unlockedAt: confirmedAt,
-            completedRequestId: requestId,
-        }, { merge: true });
-        // NOTE: Intentionally NEVER calls getAuth().deleteUser(uid). Google Account & Auth remain intact.
-        return { deletedUid: uid, requestId, cloudDeletedCount, storageDeletedCount };
-    }
-    catch (err) {
-        const errAt = firestore_1.Timestamp.now().toMillis();
-        await reqRef.set({
-            requestId,
-            uid,
-            status: 'Partial Failure',
-            lastError: String(err?.message || 'Cloud deletion interrupted').slice(0, 300),
-            updatedAt: errAt,
-        }, { merge: true });
-        await lockRef.set({ uid, locked: false, unlockedAt: errAt }, { merge: true }).catch(() => { });
-        throw err;
-    }
-}
-exports.requestAccountDataDeletion = (0, https_1.onCall)({ enforceAppCheck: true, region: 'asia-south1' }, async (request) => {
-    const uid = request.auth?.uid;
-    if (!uid || uid.startsWith('guest_')) {
-        throw new https_1.HttpsError('unauthenticated', 'Authenticated owner account required.');
-    }
-    const body = (request.data || {});
-    if (body.uid && body.uid !== uid) {
-        throw new https_1.HttpsError('permission-denied', 'Cannot delete another user account.');
-    }
-    const requestId = String(body.requestId || `acct_del_${Date.now()}`);
-    const db = getProjectFirestore();
-    const res = await executeUidAccountDataWipe(db, uid, requestId);
+    };
     return {
-        ok: true,
-        ...res,
-        notification: {
-            title: 'GAULE Calculator – Data Deletion Successful',
-            message: 'All data stored in your GAULE Calculator account has been permanently deleted from Firebase.',
+        nowMs: () => firestore_1.Timestamp.now().toMillis(),
+        async getRequestState(uid) {
+            const snap = await db.collection('accountDeletionRequests').doc(uid).get().catch(() => null);
+            return snap && snap.exists ? (snap.data() || {}) : null;
+        },
+        async saveRequestState(uid, patch) {
+            await db.collection('accountDeletionRequests').doc(uid).set(patch, { merge: true });
+        },
+        async getTombstone(uid) {
+            const snap = await db.collection('deletionTombstones').doc(uid).get().catch(() => null);
+            return snap && snap.exists ? (snap.data() || {}) : null;
+        },
+        async saveTombstone(uid, data) {
+            await db.collection('deletionTombstones').doc(uid).set(data, { merge: true });
+        },
+        async getSyncMetadataGen(uid) {
+            const snap = await db.collection('users').doc(uid).collection('syncMetadata').doc('status').get().catch(() => null);
+            return Number(snap?.data()?.deletionGeneration || 0);
+        },
+        async setWriteLock(uid, payload) {
+            await db.collection('writeLocks').doc(uid).set(payload, { merge: true });
+        },
+        async listUserSubcollections(uid) {
+            const subCols = await db.collection('users').doc(uid).listCollections().catch(() => []);
+            return subCols.map((c) => c.id);
+        },
+        async deleteSubcollectionPage(uid, subcollection, pageSize) {
+            const snap = await db.collection('users').doc(uid).collection(subcollection).limit(pageSize).get();
+            if (snap.empty)
+                return { deletedCount: 0, hasMore: false };
+            await deleteDocBatch(snap.docs.map((d) => d.ref));
+            return { deletedCount: snap.docs.length, hasMore: snap.docs.length >= pageSize };
+        },
+        async deleteUserRootDoc(uid) {
+            await db.collection('users').doc(uid).delete().catch(() => { });
+        },
+        async deleteQueryOwnedDocsPage(collectionName, uid, pageSize) {
+            const snap = await db.collection(collectionName).where('ownerUid', '==', uid).limit(pageSize).get();
+            if (snap.empty)
+                return { deletedCount: 0, hasMore: false };
+            await deleteDocBatch(snap.docs.map((d) => d.ref));
+            return { deletedCount: snap.docs.length, hasMore: snap.docs.length >= pageSize };
+        },
+        async deleteUidSubcollectionTreePage(rootCollection, uid, subcollection, pageSize) {
+            if (!subcollection)
+                return { deletedCount: 0, hasMore: false };
+            const snap = await db.collection(rootCollection).doc(uid).collection(subcollection).limit(pageSize).get();
+            if (snap.empty)
+                return { deletedCount: 0, hasMore: false };
+            await deleteDocBatch(snap.docs.map((d) => d.ref));
+            return { deletedCount: snap.docs.length, hasMore: snap.docs.length >= pageSize };
+        },
+        async deleteDocIfExists(collectionName, docId) {
+            const ref = db.collection(collectionName).doc(docId);
+            const snap = await ref.get().catch(() => null);
+            if (!snap || !snap.exists)
+                return false;
+            await ref.delete().catch(() => { });
+            return true;
+        },
+        async revokeAllPreDeletionDevices(uid, params) {
+            const authColRef = db.collection('deviceAuthorizations').doc(uid).collection('devices');
+            const snap = await authColRef.get().catch(() => null);
+            const userDevSnap = await db.collection('users').doc(uid).collection('devices').get().catch(() => null);
+            const deviceIds = new Set();
+            snap?.docs.forEach((d) => deviceIds.add(d.id));
+            userDevSnap?.docs.forEach((d) => deviceIds.add(d.id));
+            let revokedCount = 0;
+            const allIds = Array.from(deviceIds);
+            for (let i = 0; i < allIds.length; i += 250) {
+                const chunk = allIds.slice(i, i + 250);
+                const batch = db.batch();
+                for (const devId of chunk) {
+                    batch.set(authColRef.doc(devId), {
+                        deviceId: devId,
+                        ownerUid: uid,
+                        authorized: false,
+                        deviceStatus: 'revoked',
+                        revokedAt: params.cutoffMs,
+                        revokedByRequestId: params.requestId,
+                        deletionGeneration: params.deletionGeneration,
+                        updatedAt: params.cutoffMs,
+                    }, { merge: true });
+                    revokedCount += 1;
+                }
+                await batch.commit();
+            }
+            await db.collection('deviceAuthorizations').doc(uid).set({
+                uid,
+                allDevicesRevokedBeforeAt: params.cutoffMs,
+                deletionGeneration: params.deletionGeneration,
+                updatedAt: params.cutoffMs,
+            }, { merge: true });
+            return { revokedCount };
+        },
+        async deleteStoragePrefixPage(prefix, pageSize, pageToken) {
+            const [files, , apiResponse] = await bucket
+                .getFiles({
+                prefix,
+                maxResults: pageSize,
+                autoPaginate: false,
+                ...(pageToken ? { pageToken } : {}),
+            })
+                .catch(() => [[], null, {}]);
+            const list = Array.isArray(files) ? files : [];
+            let deletedCount = 0;
+            for (const f of list) {
+                await f.delete({ ignoreNotFound: true }).catch(() => { });
+                deletedCount += 1;
+            }
+            const nextToken = apiResponse?.nextPageToken;
+            return { deletedCount, nextPageToken: nextToken };
+        },
+        async verifyUserFirestoreEmpty(uid) {
+            const remainingPaths = [];
+            const userDocRef = db.collection('users').doc(uid);
+            const userRoot = await userDocRef.get().catch(() => null);
+            if (userRoot?.exists)
+                remainingPaths.push(`users/${uid}`);
+            const postSubcols = await userDocRef.listCollections().catch(() => []);
+            for (const subCol of postSubcols) {
+                const checkSnap = await subCol.limit(1).get().catch(() => null);
+                if (checkSnap && !checkSnap.empty) {
+                    remainingPaths.push(`users/${uid}/${subCol.id}/${checkSnap.docs[0].id}`);
+                }
+            }
+            for (const mod of ['backups', 'versionHistory', 'recycle_bin', 'recycleBin', 'syncMetadata', 'devices', 'keyVault']) {
+                const s = await userDocRef.collection(mod).limit(1).get().catch(() => null);
+                if (s && !s.empty) {
+                    remainingPaths.push(`users/${uid}/${mod}/${s.docs[0].id}`);
+                }
+            }
+            const sharedSnap = await db.collection('shared_hisab').where('ownerUid', '==', uid).limit(1).get().catch(() => null);
+            if (sharedSnap && !sharedSnap.empty)
+                remainingPaths.push(`shared_hisab/${sharedSnap.docs[0].id}`);
+            const adSnap = await db.collection('direct_ad_requests').where('ownerUid', '==', uid).limit(1).get().catch(() => null);
+            if (adSnap && !adSnap.empty)
+                remainingPaths.push(`direct_ad_requests/${adSnap.docs[0].id}`);
+            const bakVal = await db.collection('backupValidation').doc(uid).collection('records').limit(1).get().catch(() => null);
+            if (bakVal && !bakVal.empty)
+                remainingPaths.push(`backupValidation/${uid}/records/${bakVal.docs[0].id}`);
+            return { empty: remainingPaths.length === 0, remainingPaths };
+        },
+        async verifyUserStorageEmpty(_uid, prefixes) {
+            const remainingFiles = [];
+            for (const prefix of prefixes) {
+                const [files] = await bucket.getFiles({ prefix, maxResults: 1, autoPaginate: false }).catch(() => [[]]);
+                if (Array.isArray(files) && files.length > 0) {
+                    remainingFiles.push(files[0].name);
+                }
+            }
+            return { empty: remainingFiles.length === 0, remainingFiles };
+        },
+        async verifyBackupInvalidation(uid, expectedGen, cutoffMs) {
+            const tombSnap = await db.collection('deletionTombstones').doc(uid).get().catch(() => null);
+            if (!tombSnap?.exists)
+                return false;
+            const d = tombSnap.data() || {};
+            return (Number(d.deletionGeneration || 0) >= expectedGen &&
+                Number(d.backupInvalidatedBeforeAt || d.deletedBeforeAt || 0) >= cutoffMs);
+        },
+        async verifyPreDeletionDevicesRevoked(uid, cutoffMs) {
+            const devAuthSnap = await db.collection('deviceAuthorizations').doc(uid).collection('devices').get().catch(() => null);
+            if (devAuthSnap && !devAuthSnap.empty) {
+                for (const docSnap of devAuthSnap.docs) {
+                    const d = docSnap.data() || {};
+                    const regAt = Number(d.registeredAt || 0);
+                    if (regAt <= cutoffMs && d.authorized !== false && d.deviceStatus !== 'revoked') {
+                        return false;
+                    }
+                }
+            }
+            const rootAuth = await db.collection('deviceAuthorizations').doc(uid).get().catch(() => null);
+            return Number(rootAuth?.data()?.allDevicesRevokedBeforeAt || 0) >= cutoffMs;
+        },
+        async writeCompletionNotification(uid, confirmedAt) {
+            const notifId = `del_ok_${confirmedAt}`;
+            await db.collection('user_notifications').doc(notifId).set({
+                id: notifId,
+                title: 'GAULE Calculator – Data Deletion Successful',
+                message: 'All data stored in your GAULE Calculator account has been permanently deleted from Firebase.',
+                type: 'account_data_deletion',
+                targetType: 'single',
+                targetUid: uid,
+                deliveryStatus: 'delivered',
+                createdAt: confirmedAt,
+            });
         },
     };
-});
-exports.purgeUserAccount = (0, https_1.onCall)({ enforceAppCheck: true, region: 'asia-south1' }, async (request) => {
-    const uid = request.auth?.uid;
-    if (!uid || uid.startsWith('guest_')) {
-        throw new https_1.HttpsError('unauthenticated', 'Authenticated owner account required.');
-    }
-    const requestedUid = request.data?.uid;
-    if (requestedUid && requestedUid !== uid) {
-        throw new https_1.HttpsError('permission-denied', 'Cannot delete another user account.');
-    }
-    const requestId = String(request.data?.requestId || `purge_${Date.now()}`);
+}
+async function handleDeleteMyAccountDataCall(request) {
+    const authUid = request.auth?.uid;
+    const body = (request.data || {});
     const db = getProjectFirestore();
-    const res = await executeUidAccountDataWipe(db, uid, requestId);
-    return { ok: true, deletedUid: res.deletedUid, cloudDeletedCount: res.cloudDeletedCount, storageDeletedCount: res.storageDeletedCount };
-});
+    try {
+        const res = await (0, accountWipeEngine_js_1.executeServerAccountDataWipe)(createFirebaseWipeAdapter(db), {
+            authUid,
+            bodyUid: body.uid,
+            requestId: body.requestId,
+            pageSize: body.pageSize,
+        });
+        return {
+            ...res,
+            notification: {
+                title: 'GAULE Calculator – Data Deletion Successful',
+                message: 'All data stored in your GAULE Calculator account has been permanently deleted from Firebase.',
+            },
+        };
+    }
+    catch (err) {
+        if (err instanceof accountWipeEngine_js_1.WipePermissionError) {
+            throw new https_1.HttpsError(err.code, err.message);
+        }
+        if (err instanceof https_1.HttpsError)
+            throw err;
+        throw new https_1.HttpsError('internal', String(err?.message || 'Account data deletion failed.'));
+    }
+}
+exports.DeleteMyAccountData = (0, https_1.onCall)({ enforceAppCheck: true, region: 'asia-south1' }, async (request) => handleDeleteMyAccountDataCall(request));
+exports.deleteMyAccountData = (0, https_1.onCall)({ enforceAppCheck: true, region: 'asia-south1' }, async (request) => handleDeleteMyAccountDataCall(request));
+exports.requestAccountDataDeletion = (0, https_1.onCall)({ enforceAppCheck: true, region: 'asia-south1' }, async (request) => handleDeleteMyAccountDataCall(request));
+exports.purgeUserAccount = (0, https_1.onCall)({ enforceAppCheck: true, region: 'asia-south1' }, async (request) => handleDeleteMyAccountDataCall(request));
 exports.onAccountGovernanceWrite = (0, firestore_2.onDocumentWritten)({ document: 'account_governance/{userId}', database: DATABASE_ID, region: 'asia-south1' }, async () => {
     const db = getProjectFirestore();
     const nowMs = Date.now();
@@ -1139,7 +1315,10 @@ exports.restoreRecycleBinItem = (0, https_1.onCall)({ enforceAppCheck: true, reg
     if (!originalCollection || !originalDocumentId || !validation_js_1.ALLOWED_CLOUD_MODULES.has(originalCollection)) {
         throw new https_1.HttpsError('failed-precondition', 'Original module or document ID is invalid.');
     }
-    await assertUserNotWriteLocked(db, uid);
+    await assertSyncWriteAllowed(db, uid, {
+        operationType: 'RESTORE',
+        recordUpdatedAt: Number(inner.deletedAt || 0),
+    });
     const blocked = await checkPermanentDeletionRegistry(db, uid, originalCollection, originalDocumentId);
     if (blocked) {
         throw new https_1.HttpsError('failed-precondition', 'This record was permanently deleted and can no longer be restored.');

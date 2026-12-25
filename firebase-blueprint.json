@@ -713,6 +713,25 @@
         "data": { "type": ["object", "null"] }
       },
       "required": ["id", "ownerUid", "module", "action", "deleted", "version", "updatedAt"]
+    },
+    "DeletionTombstone": {
+      "title": "DeletionTombstone",
+      "description": "Minimal persistent anti-resurrection tombstone preserved after Delete All My Data (no PII)",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "requestId": { "type": "string" },
+        "deletionGeneration": { "type": "number" },
+        "deletedBeforeAt": { "type": "number" },
+        "minDeviceRegisteredAfterAt": { "type": "number" },
+        "backupInvalidatedBeforeAt": { "type": "number" },
+        "status": { "type": "string", "enum": ["deleting", "completed", "partial_failure"] },
+        "authAccountPreserved": { "type": "boolean" },
+        "firestoreVerifiedEmpty": { "type": "boolean" },
+        "storageVerifiedEmpty": { "type": "boolean" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["uid", "requestId", "deletionGeneration", "deletedBeforeAt", "status", "updatedAt"]
     }
   },
   "firestore": {
@@ -899,6 +918,10 @@
     "/backupValidation/{userId}/records/{backupId}": {
       "schema": "BackupValidationRecord",
       "description": "Private server-managed backup integrity & tombstone validation records"
+    },
+    "/deletionTombstones/{userId}": {
+      "schema": "DeletionTombstone",
+      "description": "Private server-managed minimal anti-resurrection tombstone blocking stale syncs, old backups, and revoked devices"
     },
     "/shared_hisab/{shareId}": {
       "schema": "SharedHisabRecord",

@@ -104,6 +104,19 @@ service firebase.storage {
       allow delete: if isOwner(userId);
     }
 
+    // Strict per-UID Temporary Files namespace: users/{uid}/temporary/... and users/{uid}/temp/...
+    match /users/{userId}/temporary/{allPaths=**} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isAllowedAttachmentUpload();
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/temp/{allPaths=**} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isAllowedAttachmentUpload();
+      allow delete: if isOwner(userId);
+    }
+
     // Fallback user namespace strictly scoped by authenticated UID
     match /users/{userId}/{allPaths=**} {
       allow read: if isOwner(userId);

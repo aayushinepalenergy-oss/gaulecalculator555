@@ -487,6 +487,8 @@ export function validateBackupMetadataPayload(
     recordCount: number;
     storagePath: string;
     triggerType: 'manual' | 'auto_24h' | 'pre_migration' | 'major_change';
+    deletionGeneration?: number;
+    createdAtMs?: number;
   };
 } {
   if (!callerUid || callerUid.startsWith('guest_')) {
@@ -520,6 +522,16 @@ export function validateBackupMetadataPayload(
       ? rawTrigger
       : 'manual'
   ) as 'manual' | 'auto_24h' | 'pre_migration' | 'major_change';
+  const deletionGeneration =
+    body.deletionGeneration !== undefined && Number.isFinite(Number(body.deletionGeneration))
+      ? Math.max(0, Math.floor(Number(body.deletionGeneration)))
+      : undefined;
+  const createdAtMs =
+    body.createdAtMs !== undefined && Number.isFinite(Number(body.createdAtMs))
+      ? Math.max(0, Number(body.createdAtMs))
+      : body.timestamp !== undefined && Number.isFinite(Number(body.timestamp))
+      ? Math.max(0, Number(body.timestamp))
+      : undefined;
 
   return {
     ok: true,
@@ -531,7 +543,161 @@ export function validateBackupMetadataPayload(
       recordCount,
       storagePath,
       triggerType,
+      ...(deletionGeneration !== undefined ? { deletionGeneration } : {}),
+      ...(createdAtMs !== undefined ? { createdAtMs } : {}),
     },
   };
 }
+
+export interface SyncWriteGuardResult {
+  allowed: boolean;
+  code?: 'failed-precondition' | 'permission-denied';
+  error?: string;
+  effectiveDeletionGeneration: number;
+  deletedBeforeAt: number;
+}
+
+export function evaluateSyncWriteGuard(params: {
+  writeLocked: boolean;
+  deviceId?: string;
+  clientDeletionGeneration?: number;
+  recordUpdatedAt?: number;
+  operationType?: string;
+  tombstone?: {
+    deletionGeneration?: number;
+    deletedBeforeAt?: number;
+    minDeviceRegisteredAfterAt?: number;
+  } | null;
+  syncMetaGeneration?: number;
+  deviceDoc?: {
+    exists: boolean;
+    authorized?: boolean;
+    deviceStatus?: string;
+    registeredAt?: number;
+  } | null;
+}): SyncWriteGuardResult {
+  const effectiveDeletionGeneration = Math.max(
+    Number(params.syncMetaGeneration || 0),
+    Number(params.tombstone?.deletionGeneration || 0)
+  );
+  const deletedBeforeAt = Number(params.tombstone?.deletedBeforeAt || 0);
+
+  if (params.writeLocked) {
+    return {
+      allowed: false,
+      code: 'failed-precondition',
+      error: 'Account data deletion is currently in progress. Writes are temporarily locked.',
+      effectiveDeletionGeneration,
+      deletedBeforeAt,
+    };
+  }
+
+  if (params.deviceId) {
+    if (
+      params.deviceDoc?.exists &&
+      (params.deviceDoc.authorized === false || params.deviceDoc.deviceStatus === 'revoked')
+    ) {
+      return {
+        allowed: false,
+        code: 'permission-denied',
+        error: 'Device authorization has been revoked.',
+        effectiveDeletionGeneration,
+        deletedBeforeAt,
+      };
+    }
+    const cutoff = Math.max(deletedBeforeAt, Number(params.tombstone?.minDeviceRegisteredAfterAt || 0));
+    if (cutoff > 0) {
+      if (!params.deviceDoc?.exists || Number(params.deviceDoc.registeredAt || 0) <= cutoff) {
+        return {
+          allowed: false,
+          code: 'permission-denied',
+          error: 'Device authorization was revoked by account data deletion.',
+          effectiveDeletionGeneration,
+          deletedBeforeAt,
+        };
+      }
+    }
+  }
+
+  const isBypassGenCheck =
+    params.operationType === 'PERMANENT_DELETE' || params.operationType === 'ACCOUNT_DELETE';
+
+  if (!isBypassGenCheck && effectiveDeletionGeneration > 0) {
+    if (
+      typeof params.clientDeletionGeneration === 'number' &&
+      params.clientDeletionGeneration < effectiveDeletionGeneration
+    ) {
+      return {
+        allowed: false,
+        code: 'failed-precondition',
+        error: 'Stale deletion generation rejected.',
+        effectiveDeletionGeneration,
+        deletedBeforeAt,
+      };
+    }
+    if (
+      deletedBeforeAt > 0 &&
+      typeof params.recordUpdatedAt === 'number' &&
+      params.recordUpdatedAt > 0 &&
+      params.recordUpdatedAt <= deletedBeforeAt
+    ) {
+      return {
+        allowed: false,
+        code: 'failed-precondition',
+        error: 'Stale pre-deletion sync operation rejected.',
+        effectiveDeletionGeneration,
+        deletedBeforeAt,
+      };
+    }
+  }
+
+  return {
+    allowed: true,
+    effectiveDeletionGeneration,
+    deletedBeforeAt,
+  };
+}
+
+export function evaluateBackupValidationGuard(params: {
+  backupDeletionGeneration?: number;
+  backupTimestamp?: number;
+  tombstone?: {
+    deletionGeneration?: number;
+    deletedBeforeAt?: number;
+    backupInvalidatedBeforeAt?: number;
+  } | null;
+  syncMetaGeneration?: number;
+}): { allowed: boolean; error?: string; effectiveDeletionGeneration: number } {
+  const effectiveDeletionGeneration = Math.max(
+    Number(params.syncMetaGeneration || 0),
+    Number(params.tombstone?.deletionGeneration || 0)
+  );
+  const cutoff = Math.max(
+    Number(params.tombstone?.backupInvalidatedBeforeAt || 0),
+    Number(params.tombstone?.deletedBeforeAt || 0)
+  );
+
+  if (effectiveDeletionGeneration > 0) {
+    if (
+      params.backupDeletionGeneration !== undefined &&
+      Number(params.backupDeletionGeneration) < effectiveDeletionGeneration
+    ) {
+      return {
+        allowed: false,
+        error: 'Backup generation was permanently invalidated by account data deletion.',
+        effectiveDeletionGeneration,
+      };
+    }
+    if (cutoff > 0 && (!params.backupTimestamp || Number(params.backupTimestamp) <= cutoff)) {
+      return {
+        allowed: false,
+        error: 'Pre-deletion backup is permanently invalidated and cannot be validated or restored.',
+        effectiveDeletionGeneration,
+      };
+    }
+  }
+
+  return { allowed: true, effectiveDeletionGeneration };
+}
+
 

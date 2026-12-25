@@ -405,6 +405,7 @@ export interface SyncStatusSummary {
   total: number;
   permanentDeletePending?: number;
   cloudAttachmentsCount?: number;
+  userOwnedBackupsCount?: number;
   lastSyncedAt: number | null;
   lastFailedSyncAt?: number | null;
   lastPullAt?: number | null;
