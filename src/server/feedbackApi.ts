@@ -35,6 +35,11 @@ import {
   FeedbackTicketStatus,
   UserNotificationRecord,
 } from '../types';
+import {
+  isValidFirestoreDatabaseId,
+  resolveFirebaseProjectId,
+  resolveFirestoreDatabaseId,
+} from './firebaseConfigResolver';
 
 const ALLOWED_CATEGORIES = new Set<FeedbackProblemCategory>([
   'app_not_working',
@@ -72,10 +77,14 @@ function loadFirebaseAppletConfig(): { projectId?: string; firestoreDatabaseId?:
 }
 
 const APPLET_CFG = loadFirebaseAppletConfig();
-const FIREBASE_PROJECT_ID =
-  process.env.FIREBASE_PROJECT_ID || APPLET_CFG.projectId || 'gen-lang-client-0255150793';
-const FIRESTORE_DATABASE_ID =
-  process.env.FIREBASE_DATABASE_ID || APPLET_CFG.firestoreDatabaseId || '(default)';
+const FIREBASE_PROJECT_ID = resolveFirebaseProjectId(
+  process.env.FIREBASE_PROJECT_ID,
+  APPLET_CFG.projectId
+);
+const FIRESTORE_DATABASE_ID = resolveFirestoreDatabaseId(
+  process.env.FIREBASE_DATABASE_ID,
+  APPLET_CFG.firestoreDatabaseId
+);
 const SUPER_ADMIN_EMAIL = (process.env.SUPER_ADMIN_EMAIL || 'gaulecalculator@gmail.com')
   .trim()
   .toLowerCase();
@@ -122,7 +131,7 @@ function getAdminApp(): App {
 
 function getAdminFirestore(): Firestore {
   const app = getAdminApp();
-  if (FIRESTORE_DATABASE_ID && FIRESTORE_DATABASE_ID !== '(default)') {
+  if (isValidFirestoreDatabaseId(FIRESTORE_DATABASE_ID) && FIRESTORE_DATABASE_ID !== '(default)') {
     return getFirestore(app, FIRESTORE_DATABASE_ID);
   }
   return getFirestore(app);
@@ -525,7 +534,7 @@ feedbackAdminRouter.get('/', async (req: Request, res: Response) => {
     if (isFirestoreIamPermissionError(err)) {
       res.status(503).json({
         success: false,
-        error: { code: 'ADMIN_IAM_UNAVAILABLE', message: 'Use client Super Admin Firestore SDK.' },
+        error: { code: 'ADMIN_IAM_UNAVAILABLE', message: 'Use client Admin Firestore SDK.' },
       });
       return;
     }
@@ -619,7 +628,7 @@ feedbackAdminRouter.post('/:ticketId/reply', async (req: Request, res: Response)
     if (isFirestoreIamPermissionError(err)) {
       res.status(503).json({
         success: false,
-        error: { code: 'ADMIN_IAM_UNAVAILABLE', message: 'Use client Super Admin Firestore SDK.' },
+        error: { code: 'ADMIN_IAM_UNAVAILABLE', message: 'Use client Admin Firestore SDK.' },
       });
       return;
     }
@@ -671,7 +680,7 @@ feedbackAdminRouter.patch('/:ticketId/status', async (req: Request, res: Respons
     if (isFirestoreIamPermissionError(err)) {
       res.status(503).json({
         success: false,
-        error: { code: 'ADMIN_IAM_UNAVAILABLE', message: 'Use client Super Admin Firestore SDK.' },
+        error: { code: 'ADMIN_IAM_UNAVAILABLE', message: 'Use client Admin Firestore SDK.' },
       });
       return;
     }
@@ -714,7 +723,7 @@ feedbackAdminRouter.delete('/:ticketId', async (req: Request, res: Response) => 
     if (isFirestoreIamPermissionError(err)) {
       res.status(503).json({
         success: false,
-        error: { code: 'ADMIN_IAM_UNAVAILABLE', message: 'Use client Super Admin Firestore SDK.' },
+        error: { code: 'ADMIN_IAM_UNAVAILABLE', message: 'Use client Admin Firestore SDK.' },
       });
       return;
     }

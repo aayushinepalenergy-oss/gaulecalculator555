@@ -39,6 +39,25 @@ export class ErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
+    if (
+      import.meta.env.DEV &&
+      typeof window !== 'undefined' &&
+      /Invalid hook call|Cannot read properties of null \(reading ['"]use(State|Effect|Ref|Context|Memo|Callback|Reducer)['"]\)/i.test(
+        error?.message || ''
+      )
+    ) {
+      try {
+        const key = 'ghaule_dev_hook_reload_at';
+        const lastReload = Number(window.sessionStorage.getItem(key) || '0');
+        if (!lastReload || Date.now() - lastReload > 10_000) {
+          window.sessionStorage.setItem(key, String(Date.now()));
+          window.location.reload();
+          return;
+        }
+      } catch {
+        // Fall through to standard calm ErrorBoundary UI
+      }
+    }
     const classified = classifyError(error, 'react_render');
     privateDiagnosticLogger.record(error, 'react_error_boundary', classified, {
       hasComponentStack: Boolean(info?.componentStack),

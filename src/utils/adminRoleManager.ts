@@ -111,7 +111,7 @@ export function evaluateSuperAdminClaimsSnapshot(
       status: hasSuperAdminClaim ? 'email_mismatch' : 'unverified_email',
       email,
       hasSuperAdminClaim,
-      reason: 'Verified Google email is required for Super Admin access.',
+      reason: 'Verified Google email is required for Admin access.',
     };
   }
 
@@ -121,7 +121,7 @@ export function evaluateSuperAdminClaimsSnapshot(
       status: hasSuperAdminClaim ? 'email_mismatch' : 'provider_mismatch',
       email,
       hasSuperAdminClaim,
-      reason: 'Google Sign-In authentication is required for Super Admin access.',
+      reason: 'Google Sign-In authentication is required for Admin access.',
     };
   }
 

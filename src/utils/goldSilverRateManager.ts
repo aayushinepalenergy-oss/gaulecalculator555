@@ -239,7 +239,7 @@ class GoldSilverRateManager {
     if (!adminRoleManager.isSuperAdmin()) {
       return {
         success: false,
-        error: 'Unauthorized: Only the authenticated Super Admin can update market rates.',
+        error: 'Unauthorized: Only the authenticated Admin (Owner) can update market rates.',
       };
     }
 

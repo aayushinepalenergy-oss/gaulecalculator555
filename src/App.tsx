@@ -933,12 +933,31 @@ export default function App() {
     );
   }
 
+  const isFullScreenAdminCommandCenter =
+    currentView === 'admin_panel' &&
+    allowAdminPlatform &&
+    isAuthorizedAdminUser &&
+    isAdminVerified;
+
   return (
-    <div className="min-h-[100dvh] bg-[#DFE7F2] dark:bg-[#0F1624] flex justify-center items-start text-[#18243A] dark:text-[#EFF4FB] font-sans antialiased">
-      {/* Android Shell Container */}
-      <div className="w-full max-w-lg min-h-[100dvh] bg-[#EAF0F8] dark:bg-[#151E2E] flex flex-col sm:shadow-2xl relative overflow-x-clip">
+    <div
+      className={`min-h-[100dvh] flex justify-center items-start font-sans antialiased ${
+        isFullScreenAdminCommandCenter
+          ? 'bg-[#040814] text-slate-100'
+          : 'bg-[#DFE7F2] dark:bg-[#0F1624] text-[#18243A] dark:text-[#EFF4FB]'
+      }`}
+    >
+      {/* Android Shell Container (Full-width Command Center for verified Admin) */}
+      <div
+        className={`w-full min-h-[100dvh] flex flex-col relative overflow-x-clip ${
+          isFullScreenAdminCommandCenter
+            ? 'max-w-none bg-[#050B18]'
+            : 'max-w-lg bg-[#EAF0F8] dark:bg-[#151E2E] sm:shadow-2xl'
+        }`}
+      >
         {/* App Header */}
-        <Header
+        {!isFullScreenAdminCommandCenter && (
+          <Header
           currentView={currentView}
           activeToolTitle={
             activeTool
@@ -1013,10 +1032,17 @@ export default function App() {
             }
           }}
           onOpenLoginModal={() => setIsLoginModalOpen(true)}
-        />
+          />
+        )}
 
         {/* Main View Area */}
-        <main className="flex-1 min-w-0 px-3 sm:px-3.5 pt-3 pb-[calc(5.75rem+env(safe-area-inset-bottom,0px))]">
+        <main
+          className={`flex-1 min-w-0 ${
+            isFullScreenAdminCommandCenter
+              ? 'p-0'
+              : 'px-3 sm:px-3.5 pt-3 pb-[calc(5.75rem+env(safe-area-inset-bottom,0px))]'
+          }`}
+        >
           {appConfig.maintenance.maintenanceMode && !isAuthorizedAdminUser && currentView !== 'admin_panel' ? (
             <div className="min-h-[60vh] flex flex-col items-center justify-center p-4 text-center" data-no-translate="true">
               <div className="neu-card rounded-3xl p-6 max-w-sm w-full space-y-4">
@@ -1297,6 +1323,7 @@ export default function App() {
               isAuthorizedAdminUser && isAdminVerified ? (
                 <AdminPanelView
                   language={language}
+                  onLanguageChange={handleLanguageChange}
                   user={user}
                   onLogout={handleLogout}
                   onSwitchAccount={() => {
@@ -1573,11 +1600,13 @@ export default function App() {
         </main>
 
         {/* Bottom Navigation */}
-        <BottomNav
-          currentView={currentView}
-          onNavigate={navigateTo}
-          language={language}
-        />
+        {!isFullScreenAdminCommandCenter && (
+          <BottomNav
+            currentView={currentView}
+            onNavigate={navigateTo}
+            language={language}
+          />
+        )}
 
         <Suspense fallback={null}>
           {/* Side Navigation Drawer */}

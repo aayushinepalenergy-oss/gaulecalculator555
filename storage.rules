@@ -25,7 +25,10 @@ service firebase.storage {
       return request.resource != null &&
         request.resource.size > 0 &&
         request.resource.size <= 15 * 1024 * 1024 &&
-        request.resource.contentType.matches('image/.*');
+        (
+          request.resource.contentType.matches('image/.*') ||
+          request.resource.contentType == 'application/octet-stream'
+        );
     }
 
     function isAdmin() {
@@ -139,7 +142,7 @@ service firebase.storage {
       allow delete: if isAdmin();
     }
 
-    // User Feedback Screenshot Attachments (strict image MIME allowlist, <= 5 MB, owner + Super Admin read/delete)
+    // User Feedback Screenshot Attachments (strict image MIME allowlist, <= 5 MB, owner + Admin (Owner) read/delete)
     function isAllowedFeedbackScreenshot() {
       return request.resource != null &&
         request.resource.size > 0 &&

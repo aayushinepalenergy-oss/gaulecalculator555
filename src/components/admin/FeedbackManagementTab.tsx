@@ -744,7 +744,7 @@ export const FeedbackManagementTab: React.FC<FeedbackManagementTabProps> = ({
                                 : 'text-[#18243A] dark:text-[#EFF4FB]'
                             }
                           >
-                            {isAdminMsg ? 'Super Admin (GAULE Support)' : msg.senderName || 'User'}
+                            {isAdminMsg ? 'Admin (GAULE Support)' : msg.senderName || 'User'}
                           </span>
                           <span className="text-[#68758A] dark:text-[#94A3B8]">
                             {formatFeedbackDateTime(msg.createdAt)}

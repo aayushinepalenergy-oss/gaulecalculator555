@@ -36,6 +36,11 @@ import {
   VerificationHistoryRecord,
 } from '../types';
 import { computeUniqueKathmanduDau, getKathmanduDateKey } from '../utils/kathmanduTime';
+import {
+  isValidFirestoreDatabaseId,
+  resolveFirebaseProjectId,
+  resolveFirestoreDatabaseId,
+} from './firebaseConfigResolver';
 
 const SUPER_ADMIN_EMAIL = (process.env.SUPER_ADMIN_EMAIL || 'gaulecalculator@gmail.com')
   .trim()
@@ -54,10 +59,14 @@ function loadFirebaseAppletConfig(): { projectId?: string; firestoreDatabaseId?:
 }
 
 const APPLET_CFG = loadFirebaseAppletConfig();
-const FIREBASE_PROJECT_ID =
-  process.env.FIREBASE_PROJECT_ID || APPLET_CFG.projectId || 'gen-lang-client-0255150793';
-const FIRESTORE_DATABASE_ID =
-  process.env.FIREBASE_DATABASE_ID || APPLET_CFG.firestoreDatabaseId || '(default)';
+const FIREBASE_PROJECT_ID = resolveFirebaseProjectId(
+  process.env.FIREBASE_PROJECT_ID,
+  APPLET_CFG.projectId
+);
+const FIRESTORE_DATABASE_ID = resolveFirestoreDatabaseId(
+  process.env.FIREBASE_DATABASE_ID,
+  APPLET_CFG.firestoreDatabaseId
+);
 
 export interface GovernancePersistenceAdapter {
   listAuthUsers: () => Promise<Array<{
@@ -123,7 +132,7 @@ function getAdminApp(): App {
 
 function getAdminFirestore(): Firestore {
   const app = getAdminApp();
-  if (FIRESTORE_DATABASE_ID && FIRESTORE_DATABASE_ID !== '(default)') {
+  if (isValidFirestoreDatabaseId(FIRESTORE_DATABASE_ID) && FIRESTORE_DATABASE_ID !== '(default)') {
     return getFirestore(app, FIRESTORE_DATABASE_ID);
   }
   return getFirestore(app);
@@ -134,8 +143,29 @@ function isFirestoreIamPermissionError(err: any): boolean {
   return (
     err?.code === 7 ||
     err?.code === 'permission-denied' ||
-    /PERMISSION_DENIED|Missing or insufficient permissions/i.test(msg)
+    /PERMISSION_DENIED|Missing or insufficient permissions|Could not load the default credentials/i.test(msg)
   );
+}
+
+function isGoogleAuthIamError(err: any): boolean {
+  const msg = String(err?.message || err || '');
+  const code = String(err?.code || '');
+  return (
+    isFirestoreIamPermissionError(err) ||
+    code === 'auth/insufficient-permission' ||
+    code === 'app/invalid-credential' ||
+    /insufficient permission|PERMISSION_DENIED|IAM|default credentials|identitytoolkit|UNAUTHENTICATED/i.test(
+      msg
+    )
+  );
+}
+
+function sanitizeSafePhotoUrl(raw: unknown): string {
+  const value = String(raw || '').trim();
+  if (!value || /^data:image\//i.test(value) || !/^https?:\/\//i.test(value)) {
+    return '';
+  }
+  return value.slice(0, 1024);
 }
 
 function mapAuthUserRecord(u: UserRecord) {
@@ -441,10 +471,16 @@ userAccountsAdminRouter.get('/users/overview', async (_req: Request, res: Respon
 
   let authUsers: Awaited<ReturnType<GovernancePersistenceAdapter['listAuthUsers']>> = [];
   let authError: string | null = null;
+  let authNotice: string | null = null;
   try {
     authUsers = await adapter.listAuthUsers();
   } catch (err: any) {
-    authError = err?.message || 'Unable to list Firebase Auth users.';
+    if (isGoogleAuthIamError(err)) {
+      authNotice =
+        'Using verified Firestore governance directory (server Auth IAM listing not active in this runtime).';
+    } else {
+      authError = err?.message || 'Unable to list Firebase Auth users.';
+    }
   }
 
   let govDocs: Record<string, any>[] = [];
@@ -503,6 +539,7 @@ userAccountsAdminRouter.get('/users/overview', async (_req: Request, res: Respon
     success: true,
     firestoreAdminAvailable,
     firestorePermissionNotice,
+    authNotice,
     authError,
     analytics,
     users,
@@ -626,31 +663,44 @@ userAccountsAdminRouter.post('/users/:uid/status', async (req: Request, res: Res
 
   const shouldDisableAuth = nextStatus === 'suspended' || nextStatus === 'blocked';
   let authUpdated = false;
+  let authNotice: string | null = null;
   if (authUser) {
     try {
       await adapter.setAuthUserDisabled(targetUid, shouldDisableAuth);
       authUpdated = true;
     } catch (err: any) {
-      return res.status(500).json({
-        success: false,
-        error: err?.message || 'Failed to enforce account restriction on Firebase Auth.',
-      });
+      if (isGoogleAuthIamError(err)) {
+        authNotice =
+          'Account status saved in Firestore governance; Firebase Auth Admin disable skipped due to runtime IAM permissions.';
+      } else {
+        return res.status(500).json({
+          success: false,
+          error: err?.message || 'Failed to enforce account restriction on Firebase Auth.',
+        });
+      }
     }
   }
+
+  const normalizedAdminEmail = (superAdmin.email || SUPER_ADMIN_EMAIL).trim().toLowerCase();
+  const safePlan = ['free', 'premium_monthly', 'premium_yearly', 'lifetime_pro'].includes(
+    String(existingGov?.subscriptionPlan || '')
+  )
+    ? String(existingGov?.subscriptionPlan)
+    : 'free';
 
   const govPatch: Record<string, any> = {
     uid: targetUid,
     displayLabel: String(existingGov?.displayLabel || authUser?.displayName || 'Gaule User').slice(0, 120),
     email: String(existingGov?.email || authUser?.email || '').slice(0, 256),
     phoneNumber: String(existingGov?.phoneNumber || authUser?.phoneNumber || '').slice(0, 32),
-    photoURL: String(existingGov?.photoURL || authUser?.photoURL || '').slice(0, 1024),
+    photoURL: sanitizeSafePhotoUrl(existingGov?.photoURL || authUser?.photoURL),
     provider: String(existingGov?.provider || authUser?.provider || 'google.com').slice(0, 32),
     accountStatus: nextStatus,
     accountStatusReason:
       nextStatus === 'active' ? reason || 'Reactivated by Admin' : reason,
     accountStatusUpdatedAt: nowMs,
-    accountStatusUpdatedBy: superAdmin.email,
-    subscriptionPlan: 'free',
+    accountStatusUpdatedBy: normalizedAdminEmail,
+    subscriptionPlan: safePlan,
     subscriptionStatus: nextStatus === 'suspended' ? 'suspended' : nextStatus === 'blocked' ? 'blocked' : 'free',
     updatedAt: nowMs,
   };
@@ -664,14 +714,14 @@ userAccountsAdminRouter.post('/users/:uid/status', async (req: Request, res: Res
     newStatus: nextStatus,
     reason: govPatch.accountStatusReason,
     adminUid: superAdmin.uid,
-    adminEmail: superAdmin.email,
+    adminEmail: normalizedAdminEmail,
     timestamp: nowMs,
   };
 
   const auditEntry: AdminAuditLogRecord = {
     id: `aud_${nowMs}_${Math.random().toString(36).slice(2, 8)}`,
     adminUid: superAdmin.uid,
-    adminEmail: superAdmin.email,
+    adminEmail: normalizedAdminEmail,
     targetUid,
     actionType: `ACCOUNT_${actionType.toUpperCase()}`,
     previousStatus,
@@ -700,6 +750,7 @@ userAccountsAdminRouter.post('/users/:uid/status', async (req: Request, res: Res
     success: true,
     firestorePersisted: firestoreAdminAvailable,
     authEnforced: authUpdated,
+    authNotice,
     previousStatus,
     newStatus: nextStatus,
     govPatch,
@@ -787,16 +838,33 @@ userAccountsAdminRouter.post('/users/:uid/verification', async (req: Request, re
     newBlueTick = newStatus === 'approved' ? Boolean(req.body?.blueTick ?? previousBlueTick) : false;
   }
 
+  const normalizedAdminEmail = (superAdmin.email || SUPER_ADMIN_EMAIL).trim().toLowerCase();
+  const safeAccountStatus = ['active', 'suspended', 'blocked', 'guest'].includes(
+    String(existingGov?.accountStatus || '')
+  )
+    ? String(existingGov?.accountStatus)
+    : 'active';
+  const safePlan = ['free', 'premium_monthly', 'premium_yearly', 'lifetime_pro'].includes(
+    String(existingGov?.subscriptionPlan || '')
+  )
+    ? String(existingGov?.subscriptionPlan)
+    : 'free';
+  const safeSubStatus = ['active', 'expired', 'free', 'suspended', 'blocked'].includes(
+    String(existingGov?.subscriptionStatus || '')
+  )
+    ? String(existingGov?.subscriptionStatus)
+    : 'free';
+
   const govPatch: Record<string, any> = {
     uid: targetUid,
     displayLabel: String(existingGov?.displayLabel || authUser?.displayName || 'Gaule User').slice(0, 120),
     email: String(existingGov?.email || authUser?.email || '').slice(0, 256),
     phoneNumber: String(existingGov?.phoneNumber || authUser?.phoneNumber || '').slice(0, 32),
-    photoURL: String(existingGov?.photoURL || authUser?.photoURL || '').slice(0, 1024),
+    photoURL: sanitizeSafePhotoUrl(existingGov?.photoURL || authUser?.photoURL),
     provider: String(existingGov?.provider || authUser?.provider || 'google.com').slice(0, 32),
-    accountStatus: existingGov?.accountStatus || 'active',
-    subscriptionPlan: 'free',
-    subscriptionStatus: existingGov?.subscriptionStatus || 'free',
+    accountStatus: safeAccountStatus,
+    subscriptionPlan: safePlan,
+    subscriptionStatus: safeSubStatus,
     verificationStatus: newStatus,
     blueTick: newBlueTick,
     verificationReason:
@@ -805,7 +873,7 @@ userAccountsAdminRouter.post('/users/:uid/verification', async (req: Request, re
         ? 'Verified official account by Admin'
         : `Verification status set to ${newStatus}`),
     verifiedAt: newBlueTick || newStatus === 'approved' ? nowMs : null,
-    verifiedBy: superAdmin.email,
+    verifiedBy: normalizedAdminEmail,
     updatedAt: nowMs,
   };
 
@@ -820,14 +888,14 @@ userAccountsAdminRouter.post('/users/:uid/verification', async (req: Request, re
     newBlueTick,
     reason: govPatch.verificationReason,
     adminUid: superAdmin.uid,
-    adminEmail: superAdmin.email,
+    adminEmail: normalizedAdminEmail,
     timestamp: nowMs,
   };
 
   const auditEntry: AdminAuditLogRecord = {
     id: `aud_${nowMs}_${Math.random().toString(36).slice(2, 8)}`,
     adminUid: superAdmin.uid,
-    adminEmail: superAdmin.email,
+    adminEmail: normalizedAdminEmail,
     targetUid,
     actionType: `VERIFICATION_${actionType.toUpperCase()}`,
     previousStatus: `${previousStatus} (blueTick=${previousBlueTick})`,

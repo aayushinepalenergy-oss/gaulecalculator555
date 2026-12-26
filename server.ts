@@ -37,6 +37,10 @@ import {
   generateSitemapXml,
 } from './src/seo/seoConfig';
 import { injectSeoIntoHtml, isPageHtmlRequest } from './src/seo/serverSeo';
+import {
+  resolveFirebaseProjectId,
+  resolveFirestoreDatabaseId,
+} from './src/server/firebaseConfigResolver';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -93,10 +97,15 @@ app.get('/api/firebase/status', async (req: Request, res: Response) => {
     const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
     if (fs.existsSync(configPath)) {
       const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-      projectId = typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '';
-      if (typeof parsed.firestoreDatabaseId === 'string' && parsed.firestoreDatabaseId.trim()) {
-        databaseId = parsed.firestoreDatabaseId.trim();
-      }
+      const rawProject = typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '';
+      projectId =
+        rawProject === 'remixed-project-id'
+          ? rawProject
+          : resolveFirebaseProjectId(process.env.FIREBASE_PROJECT_ID, rawProject, '');
+      databaseId = resolveFirestoreDatabaseId(
+        process.env.FIREBASE_DATABASE_ID,
+        parsed.firestoreDatabaseId
+      );
     }
   } catch {
     // Fallback below
@@ -352,6 +361,7 @@ async function startServer() {
           if (status === 404 || html.includes('content="noindex')) {
             res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
           }
+          res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
           res.status(status).setHeader('Content-Type', 'text/html; charset=utf-8').send(html);
         } catch (err) {
           vite.ssrFixStacktrace(err as Error);

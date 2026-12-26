@@ -45,6 +45,30 @@
   --neu-border-subtle: rgba(10, 15, 26, 0.55);
 }
 
+/* Scoped Enterprise Dark Command Center Tokens for Admin Panel */
+.admin-command-theme {
+  --neu-bg: #050B18;
+  --neu-surface: #0B1426;
+  --neu-surface-alt: #0F1C34;
+  --neu-blue: #2563EB;
+  --neu-blue-dark: #1D4ED8;
+  --neu-blue-light: #3B82F6;
+  --neu-text: #F1F5F9;
+  --neu-muted: #94A3B8;
+  --neu-shadow-light: rgba(56, 189, 248, 0.06);
+  --neu-shadow-dark: rgba(2, 6, 18, 0.85);
+  --neu-border: rgba(56, 189, 248, 0.16);
+  --neu-border-subtle: rgba(148, 163, 184, 0.14);
+  background: radial-gradient(circle at 18% 0%, rgba(37, 99, 235, 0.16) 0%, rgba(5, 11, 24, 0.98) 48%, #040814 100%);
+  color: #F1F5F9;
+}
+
+.admin-glass-card {
+  background: linear-gradient(180deg, rgba(14, 25, 48, 0.92) 0%, rgba(9, 17, 34, 0.96) 100%);
+  border: 1px solid rgba(56, 189, 248, 0.15);
+  box-shadow: 0 12px 28px -12px rgba(2, 6, 20, 0.85);
+}
+
 html,
 body {
   width: 100%;

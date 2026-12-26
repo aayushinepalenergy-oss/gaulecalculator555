@@ -471,7 +471,7 @@ export function isAndroidBiometricEnabled(): boolean {
 }
 
 export function promptAndroidBiometric(
-  title = 'Super Admin Verification',
+  title = 'Admin Verification',
   subtitle = 'Verify fingerprint or device biometric to unlock Gaule Control Center'
 ): Promise<{ success: boolean; error?: string; proof?: string }> {
   return new Promise((resolve) => {

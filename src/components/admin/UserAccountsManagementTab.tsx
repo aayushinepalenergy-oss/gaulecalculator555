@@ -2,9 +2,9 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * Super Admin — Complete User Accounts Management
- * Exclusively manages non-private identities, account access, Blue Tick verification,
- * announcements/notifications, operational DAU (Asia/Kathmandu), and immutable audit logs.
+ * Super Admin — User Accounts Governance, Blue Tick & Operational Analytics
+ * Exclusively manages non-private identities, account access (Suspend/Block/Activate),
+ * Official Blue Tick verification, announcements/notifications, Kathmandu DAU, and audit logs.
  * Zero access to user Khata, Milk Hisab, Byaj, Bills, Notes, or Photos.
  */
 
@@ -12,11 +12,14 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  BadgeCheck,
   Ban,
   Bell,
+  Check,
   CheckCircle2,
   Clock,
-  Filter,
+  Copy,
+  Fingerprint,
   History,
   Lock,
   Mail,
@@ -82,32 +85,42 @@ type PendingConfirmAction =
     };
 
 const STATUS_BADGE_MAP: Record<string, string> = {
-  active:
-    'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/60',
-  suspended:
-    'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/60',
-  blocked:
-    'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/60',
+  active: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+  suspended: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+  blocked: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
 };
 
 const VERIFICATION_BADGE_MAP: Record<UserVerificationStatus, { label: string; tone: string }> = {
   not_verified: {
     label: 'Not Verified',
-    tone: 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800/70 dark:text-slate-300 dark:border-slate-700',
+    tone: 'bg-slate-800/80 text-slate-300 border-slate-700',
   },
   pending: {
     label: 'Pending',
-    tone: 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/60',
+    tone: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
   },
   approved: {
     label: 'Approved',
-    tone: 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/50 dark:text-blue-300 dark:border-blue-800/60',
+    tone: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
   },
   rejected: {
     label: 'Rejected',
-    tone: 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/60',
+    tone: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
   },
 };
+
+const ACCESS_REASON_PRESETS = [
+  'Policy Violation',
+  'Suspicious Activity',
+  'Spam / Misuse',
+  'Account Verified & Restored',
+];
+
+const BLUE_TICK_REASON_PRESETS = [
+  'Verified Official Account',
+  'Trusted Merchant / Dairy Hub',
+  'Re-verification Needed',
+];
 
 export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps> = ({
   language,
@@ -121,13 +134,15 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
   const [notifications, setNotifications] = useState<UserNotificationRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<AdminAuditLogRecord[]>([]);
 
-  // Directory Search & Filters
+  // Directory & Blue Tick Search / Filters
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [verificationFilter, setVerificationFilter] = useState<string>('ALL');
   const [blueTickOnly, setBlueTickOnly] = useState<boolean>(false);
+  const [quickUidInput, setQuickUidInput] = useState<string>('');
+  const [copiedUid, setCopiedUid] = useState<string | null>(null);
 
-  // Selected User Detail Drawer State
+  // Selected User Detail Modal State
   const [selectedUser, setSelectedUser] = useState<ManagedUserAccountRecord | null>(null);
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
   const [actionHistory, setActionHistory] = useState<AccountActionHistoryRecord[]>([]);
@@ -156,7 +171,7 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
       setUsers(data.users);
       setNotifications(data.notifications);
       setAuditLogs(data.auditLogs);
-      if (data.authError) {
+      if (data.authError && data.users.length === 0) {
         setErrorMsg(data.authError);
       }
       if (selectedUser) {
@@ -188,17 +203,46 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
       setSelectedUser(detail.user);
       setActionHistory(detail.actionHistory);
       setVerificationHistory(detail.verificationHistory);
-    } catch (err: any) {
-      showToast(err?.message || 'Unable to load user activity history');
+    } catch {
+      // Keep non-private row info visible even if detail history fetch had partial latency
     } finally {
       setDetailLoading(false);
     }
   };
 
+  const handleCopyUid = async (uid: string, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    playTapSound();
+    try {
+      await navigator.clipboard.writeText(uid);
+      setCopiedUid(uid);
+      showToast(`User ID copied: ${uid}`);
+      window.setTimeout(() => {
+        setCopiedUid((curr) => (curr === uid ? null : curr));
+      }, 1800);
+    } catch {
+      showToast(`User ID: ${uid}`);
+    }
+  };
+
+  const blueTickCount = useMemo(
+    () => users.filter((u) => hasOfficialBlueTick(u)).length,
+    [users]
+  );
+
+  const restrictedCount = useMemo(
+    () => (analytics?.suspendedAccounts ?? 0) + (analytics?.blockedAccounts ?? 0),
+    [analytics]
+  );
+
   const filteredUsers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return users.filter((u) => {
-      if (statusFilter !== 'ALL' && u.accountStatus !== statusFilter) return false;
+      if (statusFilter === 'restricted') {
+        if (u.accountStatus !== 'suspended' && u.accountStatus !== 'blocked') return false;
+      } else if (statusFilter !== 'ALL' && u.accountStatus !== statusFilter) {
+        return false;
+      }
       if (verificationFilter !== 'ALL' && u.verificationStatus !== verificationFilter) return false;
       if (blueTickOnly && !hasOfficialBlueTick(u)) return false;
       if (q) {
@@ -238,7 +282,7 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
         showToast(
           res.blueTick
             ? 'Official Blue Tick granted & verified'
-            : `Verification updated to ${res.verificationStatus}`
+            : `Blue Tick / verification updated to ${res.verificationStatus}`
         );
         setVerificationReasonInput('');
       }
@@ -257,6 +301,89 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
     } finally {
       setMutationBusy(false);
     }
+  };
+
+  const handleQuickBlueTickClick = (row: ManagedUserAccountRecord, e: React.MouseEvent) => {
+    e.stopPropagation();
+    playTapSound();
+    const currentlyVerified = hasOfficialBlueTick(row);
+    if (currentlyVerified) {
+      setPendingConfirm({
+        kind: 'verification',
+        uid: row.uid,
+        label: row.displayLabel,
+        actionType: 'remove_blue_tick',
+        blueTick: false,
+        reason: 'Blue Tick removed by Admin',
+      });
+    } else {
+      setPendingConfirm({
+        kind: 'verification',
+        uid: row.uid,
+        label: row.displayLabel,
+        actionType: 'grant_blue_tick',
+        verificationStatus: 'approved',
+        blueTick: true,
+        reason: 'Official Blue Tick granted by Admin',
+      });
+    }
+  };
+
+  const handleQuickUidBlueTickAction = (mode: 'grant' | 'open') => {
+    playTapSound();
+    const needle = quickUidInput.trim().toLowerCase();
+    if (!needle) {
+      showToast('Enter or select a User ID or email first.');
+      return;
+    }
+    const matched = users.find(
+      (u) => u.uid.toLowerCase() === needle || u.email.toLowerCase() === needle
+    );
+    const targetUid = matched?.uid || quickUidInput.trim();
+    const targetLabel = matched?.displayLabel || targetUid;
+
+    if (mode === 'open') {
+      if (matched) {
+        void openUserProfile(matched);
+      } else {
+        void openUserProfile({
+          uid: targetUid,
+          displayLabel: targetUid,
+          email: '',
+          phoneNumber: '',
+          photoURL: '',
+          provider: 'google.com',
+          accountStatus: 'active',
+          accountStatusReason: '',
+          accountStatusUpdatedAt: null,
+          accountStatusUpdatedBy: '',
+          verificationStatus: 'not_verified',
+          blueTick: false,
+          verificationReason: '',
+          verifiedAt: null,
+          verifiedBy: '',
+          appVersion: '5.0.0',
+          registeredAt: null,
+          lastLoginAt: null,
+          lastActiveAt: null,
+          lastActiveDateKathmandu: '',
+          updatedAt: Date.now(),
+          authDisabled: false,
+          activeTodayKathmandu: false,
+        });
+      }
+      return;
+    }
+
+    setPendingConfirm({
+      kind: 'verification',
+      uid: targetUid,
+      label: targetLabel,
+      actionType: 'grant_blue_tick',
+      verificationStatus: 'approved',
+      blueTick: true,
+      reason: 'Official Blue Tick granted via User ID by Admin',
+    });
   };
 
   const handleSendNotification = async (e: React.FormEvent) => {
@@ -302,94 +429,116 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
 
   return (
     <div className="space-y-4">
-      {/* Header + 4 Live Non-Private Operational Analytics Cards */}
-      <section className="rounded-2xl bg-white dark:bg-[#111B2E] border border-[#DCE5F2] dark:border-[#22314F] p-4 space-y-3.5">
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="min-w-0">
-            <h2 className="text-xs font-extrabold uppercase tracking-wider text-[#155EEF] dark:text-[#7BA5FF] flex items-center gap-1.5">
-              <Users className="w-4 h-4 shrink-0" />
-              <span>User Accounts &amp; Operational Analytics</span>
+      {/* Command Center Overview Header + 4 KPI Cards */}
+      <section className="admin-glass-card rounded-2xl p-4 space-y-4">
+        <div className="flex items-start justify-between gap-3 flex-wrap">
+          <div className="min-w-0 space-y-0.5">
+            <h2 className="text-xs sm:text-sm font-extrabold uppercase tracking-wider text-sky-300 flex items-center gap-2">
+              <Users className="w-4 h-4 shrink-0 text-sky-400" />
+              <span>User Governance &amp; Blue Tick Hub</span>
             </h2>
-            <p className="text-[11px] text-[#667085] dark:text-[#94A3B8] mt-0.5 tabular-nums">
-              Timezone: Asia/Kathmandu
-              {analytics?.dauDateKey ? ` • Today: ${analytics.dauDateKey}` : ''}
+            <p className="text-[11px] text-slate-400 tabular-nums">
+              Kathmandu DAU: {analytics?.dailyActiveUsers ?? 0} active today
+              {analytics?.dauDateKey ? ` • ${analytics.dauDateKey}` : ''}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              playTapSound();
-              void loadOverview();
-            }}
-            disabled={loading}
-            className="min-h-[36px] px-3 rounded-xl bg-[#EFF4FF] dark:bg-[#162B52] hover:bg-[#E1ECFF] text-[#155EEF] dark:text-[#93C5FD] border border-[#C7D7FE] dark:border-[#23417A] text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span>Refresh</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                playTapSound();
+                setSubTab('verification');
+              }}
+              className="min-h-[36px] px-3 rounded-xl bg-[#1D9BF0]/15 hover:bg-[#1D9BF0]/25 text-sky-300 border border-[#1D9BF0]/35 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+            >
+              <BadgeCheck className="w-3.5 h-3.5 text-[#1D9BF0]" />
+              <span>Blue Tick ({blueTickCount})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                playTapSound();
+                void loadOverview();
+              }}
+              disabled={loading}
+              className="min-h-[36px] px-3 rounded-xl bg-slate-800/80 hover:bg-slate-700/80 text-slate-100 border border-slate-700 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
+            </button>
+          </div>
         </div>
 
-        {/* Strict Privacy Guarantee Banner */}
-        <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60 text-[11px] text-emerald-800 dark:text-emerald-200 flex items-start gap-2">
-          <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-          <span>
-            <strong>Privacy Guard Active:</strong> Only non-private account identities, status, verification, and operational DAU appear here. Private Khata, Milk Hisab, Byaj, Notes, Bills, and Photos remain strictly inaccessible.
-          </span>
-        </div>
-
-        {/* Exactly 4 Non-Private Analytics Cards (Real Data Only) */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-          <div className="p-3 rounded-xl bg-[#F7F9FC] dark:bg-[#0D1526] border border-[#E4EAF2] dark:border-[#22314F]">
-            <span className="text-[10px] font-bold text-[#667085] dark:text-[#94A3B8] block">
-              Total Accounts
+        {/* 4 Non-Private KPI Cards */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+          <div className="p-3 rounded-xl bg-[#071022] border border-slate-800/90">
+            <span className="text-[10px] font-bold uppercase tracking-wide text-slate-400 block">
+              Total Users
             </span>
-            <strong className="text-xl font-extrabold tabular-nums text-[#172B4D] dark:text-[#EFF4FB]">
+            <strong className="text-xl font-extrabold tabular-nums text-white mt-0.5 block">
               {loading && !analytics ? '—' : analytics?.totalAccounts ?? 0}
             </strong>
           </div>
 
-          <div className="p-3 rounded-xl bg-[#F7F9FC] dark:bg-[#0D1526] border border-[#E4EAF2] dark:border-[#22314F]">
-            <span className="text-[10px] font-bold text-[#667085] dark:text-[#94A3B8] block">
-              Active
+          <div className="p-3 rounded-xl bg-[#071022] border border-emerald-500/20">
+            <span className="text-[10px] font-bold uppercase tracking-wide text-emerald-400/90 block">
+              Active Accounts
             </span>
-            <strong className="text-xl font-extrabold tabular-nums text-emerald-600 dark:text-emerald-400">
+            <strong className="text-xl font-extrabold tabular-nums text-emerald-400 mt-0.5 block">
               {loading && !analytics ? '—' : analytics?.activeAccounts ?? 0}
             </strong>
           </div>
 
-          <div className="p-3 rounded-xl bg-[#F7F9FC] dark:bg-[#0D1526] border border-[#E4EAF2] dark:border-[#22314F]">
-            <span className="text-[10px] font-bold text-[#667085] dark:text-[#94A3B8] block">
-              Suspended
+          <div className="p-3 rounded-xl bg-[#071022] border border-sky-500/25">
+            <span className="text-[10px] font-bold uppercase tracking-wide text-sky-300 block">
+              Blue Tick Verified
             </span>
-            <strong className="text-xl font-extrabold tabular-nums text-amber-600 dark:text-amber-400">
-              {loading && !analytics ? '—' : analytics?.suspendedAccounts ?? 0}
+            <strong className="text-xl font-extrabold tabular-nums text-[#38BDF8] mt-0.5 block">
+              {loading && users.length === 0 ? '—' : blueTickCount}
             </strong>
           </div>
 
-          <div className="p-3 rounded-xl bg-[#F7F9FC] dark:bg-[#0D1526] border border-[#E4EAF2] dark:border-[#22314F]">
-            <span className="text-[10px] font-bold text-[#667085] dark:text-[#94A3B8] block">
-              Daily Active Users
+          <div className="p-3 rounded-xl bg-[#071022] border border-rose-500/20">
+            <span className="text-[10px] font-bold uppercase tracking-wide text-rose-300 block">
+              Suspended / Blocked
             </span>
-            <strong className="text-xl font-extrabold tabular-nums text-[#155EEF] dark:text-[#60A5FA]">
-              {loading && !analytics ? '—' : analytics?.dailyActiveUsers ?? 0}
+            <strong className="text-xl font-extrabold tabular-nums text-rose-400 mt-0.5 block">
+              {loading && !analytics ? '—' : restrictedCount}
             </strong>
           </div>
         </div>
+
+        {/* Strict Privacy Isolation Line */}
+        <p className="text-[11px] text-emerald-300/90 flex items-center gap-1.5 pt-0.5">
+          <Lock className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
+          <span>
+            Privacy Guard Active: Admin only sees Account ID, Identity, Status &amp; Blue Tick — user Khata, Milk, Byaj, Notes &amp; Photos stay strictly private.
+          </span>
+        </p>
       </section>
 
       {errorMsg && (
-        <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/35 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 font-semibold flex items-start gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-          <span>{errorMsg}</span>
+        <div className="p-3 rounded-2xl bg-rose-950/50 border border-rose-500/35 text-xs text-rose-200 font-semibold flex items-center justify-between gap-2">
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+            <span className="break-words">{errorMsg}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadOverview()}
+            className="px-2.5 py-1 rounded-lg bg-rose-600/80 hover:bg-rose-600 text-white text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0"
+          >
+            Retry
+          </button>
         </div>
       )}
 
-      {/* Sub-Navigation Pills */}
-      <div className="grid grid-cols-4 gap-1.5 p-1 rounded-2xl bg-[#F7F9FC] dark:bg-[#0D1526] border border-[#DCE5F2] dark:border-[#22314F]">
+      {/* Sub-Navigation Bar */}
+      <div className="grid grid-cols-4 gap-1.5 p-1.5 rounded-2xl bg-[#071022] border border-slate-800/90">
         {(
           [
-            { id: 'directory', icon: Users, label: 'Accounts' },
-            { id: 'verification', icon: ShieldCheck, label: 'Blue Tick' },
+            { id: 'directory', icon: Users, label: 'All Users' },
+            { id: 'verification', icon: BadgeCheck, label: 'Blue Tick' },
             { id: 'notifications', icon: Bell, label: 'Notices' },
             { id: 'audit', icon: History, label: 'Audit Logs' },
           ] as Array<{ id: AccountsSubTab; icon: React.ComponentType<{ className?: string }>; label: string }>
@@ -407,10 +556,10 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
                   setBlueTickOnly(false);
                 }
               }}
-              className={`min-h-[38px] px-2 py-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+              className={`min-h-[38px] px-2 py-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap ${
                 active
-                  ? 'bg-[#155EEF] text-white shadow-xs'
-                  : 'text-[#667085] dark:text-[#94A3B8] hover:text-[#172B4D] dark:hover:text-white'
+                  ? 'bg-[#2563EB] text-white shadow-sm'
+                  : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/50'
               }`}
             >
               <Icon className="w-3.5 h-3.5 shrink-0" />
@@ -420,81 +569,121 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
         })}
       </div>
 
-      {/* DIRECTORY & VERIFICATION VIEWS */}
+      {/* DIRECTORY & BLUE TICK WORKSPACE */}
       {(subTab === 'directory' || subTab === 'verification') && (
-        <section className="rounded-2xl bg-white dark:bg-[#111B2E] border border-[#DCE5F2] dark:border-[#22314F] p-4 space-y-3">
+        <section className="admin-glass-card rounded-2xl p-4 space-y-3.5">
+          {/* Quick Blue Tick by User ID Bar (shown prominently in Blue Tick tab) */}
+          {subTab === 'verification' && (
+            <div className="p-3.5 rounded-xl bg-[#071022] border border-[#1D9BF0]/30 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <BlueTickBadge size="sm" />
+                  <div>
+                    <h3 className="text-xs font-extrabold text-white">
+                      Quick Blue Tick &amp; User ID Control
+                    </h3>
+                    <p className="text-[11px] text-slate-400">
+                      Click any User ID below or paste a User ID / Email to grant Blue Tick or Suspend/Block.
+                    </p>
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={quickUidInput}
+                  onChange={(e) => setQuickUidInput(e.target.value)}
+                  placeholder="Paste User ID (UID) or Email..."
+                  className="flex-1 h-9 px-3 rounded-xl border border-slate-700 bg-[#0B152A] text-xs font-mono text-slate-100 placeholder:text-slate-500 outline-none focus:border-[#1D9BF0]"
+                />
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={mutationBusy}
+                    onClick={() => handleQuickUidBlueTickAction('grant')}
+                    className="h-9 px-3.5 rounded-xl bg-[#1D9BF0] hover:bg-[#1A8CD8] text-white text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <BadgeCheck className="w-3.5 h-3.5" />
+                    <span>Give Blue Tick</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleQuickUidBlueTickAction('open')}
+                    className="h-9 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <ShieldAlert className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Suspend / Block</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Search & Filters */}
-          <div className="space-y-2">
+          <div className="space-y-2.5">
             <div className="relative">
-              <Search className="w-4 h-4 text-[#667085] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search by full name, Google email, phone, or Account UID..."
-                className="w-full h-10 pl-9 pr-3 rounded-xl border border-[#DCE5F2] dark:border-[#22314F] bg-[#F7F9FC] dark:bg-[#0D1526] text-xs font-medium text-[#172B4D] dark:text-[#EFF4FB] outline-none focus:border-[#155EEF]"
+                placeholder="Search by Name, Email, Phone, or User ID (UID)..."
+                className="w-full h-10 pl-9 pr-3 rounded-xl border border-slate-700/80 bg-[#071022] text-xs font-medium text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-500"
               />
             </div>
 
             <div className="flex flex-wrap items-center gap-2 text-[11px]">
-              <div className="flex items-center gap-1 text-[#667085] dark:text-[#94A3B8] font-bold">
-                <Filter className="w-3.5 h-3.5" />
-                <span>Filters:</span>
-              </div>
-
               <select
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value)}
-                className="h-8 px-2.5 rounded-lg border border-[#DCE5F2] dark:border-[#22314F] bg-[#F7F9FC] dark:bg-[#0D1526] font-bold text-[#172B4D] dark:text-[#EFF4FB] outline-none"
+                className="h-8 px-2.5 rounded-lg border border-slate-700 bg-[#071022] font-bold text-slate-200 outline-none focus:border-sky-500"
               >
                 <option value="ALL">All Statuses</option>
-                <option value="active">Active</option>
-                <option value="suspended">Suspended</option>
-                <option value="blocked">Blocked</option>
+                <option value="active">Active Only</option>
+                <option value="restricted">Suspended / Blocked</option>
+                <option value="suspended">Suspended Only</option>
+                <option value="blocked">Blocked Only</option>
               </select>
 
               <select
                 value={verificationFilter}
                 onChange={(e) => setVerificationFilter(e.target.value)}
-                className="h-8 px-2.5 rounded-lg border border-[#DCE5F2] dark:border-[#22314F] bg-[#F7F9FC] dark:bg-[#0D1526] font-bold text-[#172B4D] dark:text-[#EFF4FB] outline-none"
+                className="h-8 px-2.5 rounded-lg border border-slate-700 bg-[#071022] font-bold text-slate-200 outline-none focus:border-sky-500"
               >
                 <option value="ALL">All Verification</option>
+                <option value="approved">Approved</option>
                 <option value="not_verified">Not Verified</option>
                 <option value="pending">Pending</option>
-                <option value="approved">Approved</option>
                 <option value="rejected">Rejected</option>
               </select>
 
               <button
                 type="button"
                 onClick={() => setBlueTickOnly((v) => !v)}
-                className={`h-8 px-2.5 rounded-lg border font-bold flex items-center gap-1 cursor-pointer ${
+                className={`h-8 px-3 rounded-lg border font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
                   blueTickOnly
-                    ? 'bg-[#EFF4FF] border-[#155EEF] text-[#155EEF] dark:bg-[#162B52] dark:text-[#93C5FD]'
-                    : 'bg-[#F7F9FC] border-[#DCE5F2] text-[#667085] dark:bg-[#0D1526] dark:border-[#22314F] dark:text-[#94A3B8]'
+                    ? 'bg-[#1D9BF0]/20 border-[#1D9BF0] text-sky-300'
+                    : 'bg-[#071022] border-slate-700 text-slate-300 hover:border-slate-500'
                 }`}
               >
                 <BlueTickBadge size="xs" />
                 <span>Blue Tick Only</span>
               </button>
+
+              <span className="ml-auto text-[11px] text-slate-400 font-semibold tabular-nums">
+                {filteredUsers.length} / {users.length} users
+              </span>
             </div>
           </div>
 
-          <div className="flex items-center justify-between text-[11px] text-[#667085] dark:text-[#94A3B8] font-semibold">
-            <span className="tabular-nums">
-              Showing {filteredUsers.length} of {users.length} account(s)
-            </span>
-            <span>Tap any user to manage access &amp; Blue Tick</span>
-          </div>
-
-          {/* User Directory List */}
-          <div className="divide-y divide-[#E4EAF2] dark:divide-[#22314F] max-h-[58vh] overflow-y-auto">
+          {/* User Directory Rows */}
+          <div className="divide-y divide-slate-800/80 max-h-[60vh] overflow-y-auto pr-0.5">
             {loading && users.length === 0 ? (
-              <div className="py-10 text-center text-xs text-[#667085]">
+              <div className="py-10 text-center text-xs text-slate-400">
                 Loading non-private user directory...
               </div>
             ) : filteredUsers.length === 0 ? (
-              <div className="py-10 text-center text-xs text-[#667085]">
+              <div className="py-10 text-center text-xs text-slate-400">
                 No registered user accounts match your current filters.
               </div>
             ) : (
@@ -504,17 +693,27 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
                   VERIFICATION_BADGE_MAP.not_verified;
                 const statusTone = STATUS_BADGE_MAP[row.accountStatus] || STATUS_BADGE_MAP.active;
                 const verifiedBlueTick = hasOfficialBlueTick(row);
+                const isRestricted =
+                  row.accountStatus === 'suspended' || row.accountStatus === 'blocked';
 
                 return (
-                  <button
+                  <div
                     key={row.uid}
-                    type="button"
                     onClick={() => void openUserProfile(row)}
-                    className="w-full text-left py-3 px-2 rounded-xl hover:bg-[#F7F9FC] dark:hover:bg-[#17243D] transition-colors cursor-pointer space-y-2"
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        void openUserProfile(row);
+                      }
+                    }}
+                    className="py-3.5 px-2.5 rounded-xl hover:bg-[#0D1A33]/75 transition-colors cursor-pointer space-y-2.5"
                   >
-                    <div className="flex items-start justify-between gap-2.5">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <div className="w-10 h-10 rounded-full bg-[#EFF4FF] dark:bg-[#162B52] border border-[#DCE5F2] dark:border-[#253657] overflow-hidden flex items-center justify-center shrink-0">
+                    <div className="flex items-start justify-between gap-3 flex-wrap sm:flex-nowrap">
+                      {/* Left: Avatar + Name + Blue Tick + Email + Phone */}
+                      <div className="flex items-start gap-3 min-w-0 flex-1">
+                        <div className="w-10 h-10 rounded-full bg-sky-500/15 border border-sky-400/25 overflow-hidden flex items-center justify-center shrink-0">
                           {row.photoURL ? (
                             <img
                               src={row.photoURL}
@@ -523,57 +722,131 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
                               referrerPolicy="no-referrer"
                             />
                           ) : (
-                            <span className="text-xs font-extrabold text-[#155EEF] dark:text-[#93C5FD]">
+                            <span className="text-xs font-extrabold text-sky-300">
                               {(row.displayLabel || 'U').charAt(0).toUpperCase()}
                             </span>
                           )}
                         </div>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1 min-w-0">
-                            <p className="text-xs font-extrabold text-[#172B4D] dark:text-[#EFF4FB] truncate">
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                            <p className="text-xs sm:text-sm font-extrabold text-white truncate">
                               {row.displayLabel}
                             </p>
                             {verifiedBlueTick && <BlueTickBadge size="xs" />}
-                            {row.activeTodayKathmandu && (
-                              <span
-                                className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"
-                                title="Active Today (Asia/Kathmandu)"
-                              />
-                            )}
+                            <span
+                              className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-md border whitespace-nowrap shrink-0 ${statusTone}`}
+                            >
+                              {row.accountStatus}
+                            </span>
+                            <span
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-md border whitespace-nowrap shrink-0 ${verMeta.tone}`}
+                            >
+                              {verifiedBlueTick ? 'Blue Tick' : verMeta.label}
+                            </span>
                           </div>
-                          <p className="text-[11px] text-[#667085] dark:text-[#94A3B8] truncate flex items-center gap-1">
-                            <Mail className="w-3 h-3 shrink-0" />
+
+                          <p className="text-[11px] text-slate-300 truncate flex items-center gap-1.5">
+                            <Mail className="w-3 h-3 shrink-0 text-slate-400" />
                             <span className="truncate">{row.email || 'No email'}</span>
                           </p>
+
                           {row.phoneNumber && (
-                            <p className="text-[10px] text-[#667085] dark:text-[#94A3B8] tabular-nums flex items-center gap-1">
-                              <Phone className="w-2.5 h-2.5 shrink-0" />
+                            <p className="text-[11px] text-slate-400 tabular-nums flex items-center gap-1.5">
+                              <Phone className="w-3 h-3 shrink-0" />
                               <span>{row.phoneNumber}</span>
                             </p>
                           )}
                         </div>
                       </div>
 
-                      <div className="flex flex-col items-end gap-1 shrink-0">
-                        <span
-                          className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-md border ${statusTone}`}
+                      {/* Right: Direct 1-Click Blue Tick + Suspend/Block Quick Actions */}
+                      <div className="flex items-center gap-1.5 shrink-0 w-full sm:w-auto justify-end">
+                        <button
+                          type="button"
+                          disabled={mutationBusy}
+                          onClick={(e) => handleQuickBlueTickClick(row, e)}
+                          className={`min-h-[34px] px-2.5 rounded-lg border text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                            verifiedBlueTick
+                              ? 'bg-[#1D9BF0]/20 border-[#1D9BF0]/50 text-sky-300 hover:bg-[#1D9BF0]/30'
+                              : 'bg-[#1D9BF0] hover:bg-[#1A8CD8] border-transparent text-white'
+                          }`}
+                          title={
+                            verifiedBlueTick
+                              ? 'Blue Tick Active — Click to manage/remove'
+                              : 'Click to grant Official Blue Tick'
+                          }
                         >
-                          {row.accountStatus}
-                        </span>
-                        <span
-                          className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${verMeta.tone}`}
+                          <BadgeCheck className="w-3.5 h-3.5 shrink-0" />
+                          <span>{verifiedBlueTick ? 'Blue Tick On' : 'Give Blue Tick'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void openUserProfile(row);
+                          }}
+                          className={`min-h-[34px] px-2.5 rounded-lg border text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+                            isRestricted
+                              ? 'bg-emerald-600/20 border-emerald-500/40 text-emerald-300 hover:bg-emerald-600/30'
+                              : 'bg-rose-500/15 border-rose-500/35 text-rose-300 hover:bg-rose-500/25'
+                          }`}
                         >
-                          {verifiedBlueTick ? 'Blue Tick' : verMeta.label}
-                        </span>
+                          {isRestricted ? (
+                            <>
+                              <UserCheck className="w-3.5 h-3.5 shrink-0" />
+                              <span>Restore</span>
+                            </>
+                          ) : (
+                            <>
+                              <Ban className="w-3.5 h-3.5 shrink-0" />
+                              <span>Suspend / Block</span>
+                            </>
+                          )}
+                        </button>
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#667085] dark:text-[#94A3B8] tabular-nums pl-12">
-                      <span>Reg: {formatKathmanduDate(row.registeredAt)}</span>
-                      <span>Active: {formatKathmanduDateTime(row.lastActiveAt || row.lastLoginAt)}</span>
-                      <span className="font-mono">v{row.appVersion}</span>
+                    {/* Clickable User ID + Metadata Row */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pl-0 sm:pl-13 text-[10px] text-slate-400 tabular-nums">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void openUserProfile(row);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#071022] border border-sky-400/25 text-sky-300 hover:border-sky-400/60 font-mono font-bold cursor-pointer max-w-[230px] truncate"
+                          title="Click User ID to grant Blue Tick or Suspend/Block"
+                        >
+                          <Fingerprint className="w-3 h-3 shrink-0 text-sky-400" />
+                          <span className="truncate">ID: {row.uid}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => void handleCopyUid(row.uid, e)}
+                          className="p-1 rounded-md bg-[#071022] border border-slate-800 text-slate-400 hover:text-white cursor-pointer"
+                          title="Copy User ID"
+                          aria-label="Copy User ID"
+                        >
+                          {copiedUid === row.uid ? (
+                            <Check className="w-3 h-3 text-emerald-400" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                        {row.activeTodayKathmandu && (
+                          <span className="text-emerald-400 font-bold">Active Today</span>
+                        )}
+                        <span>Reg: {formatKathmanduDate(row.registeredAt)}</span>
+                        <span>Active: {formatKathmanduDateTime(row.lastActiveAt || row.lastLoginAt)}</span>
+                        <span className="font-mono text-slate-500">v{row.appVersion}</span>
+                      </div>
                     </div>
-                  </button>
+                  </div>
                 );
               })
             )}
@@ -586,10 +859,10 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
         <div className="space-y-4">
           <form
             onSubmit={handleSendNotification}
-            className="rounded-2xl bg-white dark:bg-[#111B2E] border border-[#DCE5F2] dark:border-[#22314F] p-4 space-y-3 text-xs"
+            className="admin-glass-card rounded-2xl p-4 space-y-3 text-xs"
           >
-            <h3 className="font-extrabold uppercase tracking-wider text-[#155EEF] dark:text-[#7BA5FF] flex items-center gap-1.5">
-              <Megaphone className="w-4 h-4" />
+            <h3 className="font-extrabold uppercase tracking-wider text-sky-300 flex items-center gap-1.5">
+              <Megaphone className="w-4 h-4 text-sky-400" />
               <span>Send User Notification / Announcement</span>
             </h3>
 
@@ -597,10 +870,10 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
               <button
                 type="button"
                 onClick={() => setNotifTargetType('all')}
-                className={`min-h-[38px] rounded-xl font-bold border cursor-pointer ${
+                className={`min-h-[38px] rounded-xl font-bold border cursor-pointer transition-colors ${
                   notifTargetType === 'all'
-                    ? 'bg-[#155EEF] text-white border-[#155EEF]'
-                    : 'bg-[#F7F9FC] dark:bg-[#0D1526] text-[#667085] border-[#DCE5F2] dark:border-[#22314F]'
+                    ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                    : 'bg-[#071022] text-slate-400 border-slate-700 hover:text-white'
                 }`}
               >
                 Broadcast to All Users
@@ -608,10 +881,10 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
               <button
                 type="button"
                 onClick={() => setNotifTargetType('single')}
-                className={`min-h-[38px] rounded-xl font-bold border cursor-pointer ${
+                className={`min-h-[38px] rounded-xl font-bold border cursor-pointer transition-colors ${
                   notifTargetType === 'single'
-                    ? 'bg-[#155EEF] text-white border-[#155EEF]'
-                    : 'bg-[#F7F9FC] dark:bg-[#0D1526] text-[#667085] border-[#DCE5F2] dark:border-[#22314F]'
+                    ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                    : 'bg-[#071022] text-slate-400 border-slate-700 hover:text-white'
                 }`}
               >
                 One Selected User
@@ -620,13 +893,13 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
 
             {notifTargetType === 'single' && (
               <div>
-                <label className="block text-[10px] font-bold text-[#667085] mb-1">
+                <label className="block text-[10px] font-bold text-slate-400 mb-1">
                   Target User
                 </label>
                 <select
                   value={notifTargetUid}
                   onChange={(e) => setNotifTargetUid(e.target.value)}
-                  className="w-full h-10 px-3 rounded-xl border border-[#DCE5F2] dark:border-[#22314F] bg-[#F7F9FC] dark:bg-[#0D1526] text-xs font-semibold outline-none"
+                  className="w-full h-10 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs font-semibold text-slate-100 outline-none focus:border-sky-500"
                 >
                   <option value="">-- Choose user --</option>
                   {users.map((u) => (
@@ -640,13 +913,13 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div>
-                <label className="block text-[10px] font-bold text-[#667085] mb-1">
+                <label className="block text-[10px] font-bold text-slate-400 mb-1">
                   Notification Type
                 </label>
                 <select
                   value={notifType}
                   onChange={(e) => setNotifType(e.target.value as UserNotificationType)}
-                  className="w-full h-10 px-3 rounded-xl border border-[#DCE5F2] dark:border-[#22314F] bg-[#F7F9FC] dark:bg-[#0D1526] text-xs font-semibold outline-none"
+                  className="w-full h-10 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs font-semibold text-slate-100 outline-none focus:border-sky-500"
                 >
                   <option value="announcement">Announcement</option>
                   <option value="maintenance">Maintenance Notice</option>
@@ -656,36 +929,32 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
                 </select>
               </div>
               <div>
-                <label className="block text-[10px] font-bold text-[#667085] mb-1">
-                  Title
-                </label>
+                <label className="block text-[10px] font-bold text-slate-400 mb-1">Title</label>
                 <input
                   type="text"
                   value={notifTitle}
                   onChange={(e) => setNotifTitle(e.target.value)}
                   placeholder="e.g. Scheduled Update v5.1"
-                  className="w-full h-10 px-3 rounded-xl border border-[#DCE5F2] dark:border-[#22314F] bg-[#F7F9FC] dark:bg-[#0D1526] text-xs font-semibold outline-none focus:border-[#155EEF]"
+                  className="w-full h-10 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs font-semibold text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-500"
                 />
               </div>
             </div>
 
             <div>
-              <label className="block text-[10px] font-bold text-[#667085] mb-1">
-                Message
-              </label>
+              <label className="block text-[10px] font-bold text-slate-400 mb-1">Message</label>
               <textarea
                 rows={3}
                 value={notifMessage}
                 onChange={(e) => setNotifMessage(e.target.value)}
                 placeholder="Write a clear notice for users..."
-                className="w-full p-3 rounded-xl border border-[#DCE5F2] dark:border-[#22314F] bg-[#F7F9FC] dark:bg-[#0D1526] text-xs outline-none focus:border-[#155EEF]"
+                className="w-full p-3 rounded-xl border border-slate-700 bg-[#071022] text-xs text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-500"
               />
             </div>
 
             <button
               type="submit"
               disabled={notifSending}
-              className="w-full min-h-[42px] rounded-xl bg-[#155EEF] hover:bg-[#1249C4] text-white font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+              className="w-full min-h-[42px] rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 transition-colors"
             >
               <Send className="w-3.5 h-3.5" />
               <span>{notifSending ? 'Sending...' : 'Send Notification'}</span>
@@ -693,28 +962,24 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
           </form>
 
           {/* Delivery Log */}
-          <div className="rounded-2xl bg-white dark:bg-[#111B2E] border border-[#DCE5F2] dark:border-[#22314F] p-4 space-y-2.5">
-            <h4 className="text-xs font-extrabold uppercase tracking-wider text-[#667085] dark:text-[#94A3B8]">
+          <div className="admin-glass-card rounded-2xl p-4 space-y-2.5">
+            <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-300">
               Recent Announcements &amp; Delivery Status ({notifications.length})
             </h4>
-            <div className="divide-y divide-[#E4EAF2] dark:divide-[#22314F] max-h-72 overflow-y-auto">
+            <div className="divide-y divide-slate-800/80 max-h-72 overflow-y-auto">
               {notifications.length === 0 ? (
-                <p className="py-6 text-center text-xs text-[#667085]">
-                  No notifications sent yet.
-                </p>
+                <p className="py-6 text-center text-xs text-slate-400">No notifications sent yet.</p>
               ) : (
                 notifications.map((n) => (
                   <div key={n.id} className="py-2.5 space-y-1 text-xs">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-extrabold text-[#172B4D] dark:text-[#EFF4FB]">
-                        {n.title}
-                      </span>
-                      <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/60">
+                      <span className="font-extrabold text-white">{n.title}</span>
+                      <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 whitespace-nowrap shrink-0">
                         {n.deliveryStatus}
                       </span>
                     </div>
-                    <p className="text-[11px] text-[#475467] dark:text-[#CBD5E1]">{n.message}</p>
-                    <p className="text-[10px] text-[#667085] dark:text-[#94A3B8] tabular-nums">
+                    <p className="text-[11px] text-slate-300">{n.message}</p>
+                    <p className="text-[10px] text-slate-400 tabular-nums">
                       Type: {n.type} • Target:{' '}
                       {n.targetType === 'all'
                         ? 'All Users'
@@ -731,47 +996,45 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
 
       {/* IMMUTABLE AUDIT LOGS VIEW */}
       {subTab === 'audit' && (
-        <section className="rounded-2xl bg-white dark:bg-[#111B2E] border border-[#DCE5F2] dark:border-[#22314F] p-4 space-y-3">
-          <div className="flex items-center justify-between">
+        <section className="admin-glass-card rounded-2xl p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
             <div>
-              <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#155EEF] dark:text-[#7BA5FF]">
+              <h3 className="text-xs font-extrabold uppercase tracking-wider text-sky-300">
                 Immutable Governance Audit Trail
               </h3>
-              <p className="text-[10px] text-[#667085] dark:text-[#94A3B8]">
+              <p className="text-[11px] text-slate-400">
                 Every status change, Blue Tick grant/removal, and notification is permanently logged.
               </p>
             </div>
-            <span className="text-[11px] font-bold text-[#667085] tabular-nums">
+            <span className="text-[11px] font-bold text-slate-400 tabular-nums whitespace-nowrap shrink-0">
               {auditLogs.length} entries
             </span>
           </div>
 
-          <div className="divide-y divide-[#E4EAF2] dark:divide-[#22314F] max-h-[55vh] overflow-y-auto">
+          <div className="divide-y divide-slate-800/80 max-h-[55vh] overflow-y-auto">
             {auditLogs.length === 0 ? (
-              <p className="py-8 text-center text-xs text-[#667085]">No audit events recorded yet.</p>
+              <p className="py-8 text-center text-xs text-slate-400">No audit events recorded yet.</p>
             ) : (
               auditLogs.map((log) => (
                 <div key={log.id} className="py-2.5 space-y-1 text-xs">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="px-2 py-0.5 rounded-md bg-[#EFF4FF] dark:bg-[#162B52] text-[#155EEF] dark:text-[#93C5FD] text-[10px] font-extrabold font-mono">
+                    <span className="px-2 py-0.5 rounded-md bg-sky-500/15 border border-sky-500/30 text-sky-300 text-[10px] font-extrabold font-mono">
                       {log.actionType}
                     </span>
-                    <span className="text-[10px] text-[#667085] tabular-nums">
+                    <span className="text-[10px] text-slate-400 tabular-nums">
                       {formatKathmanduDateTime(log.timestamp)}
                     </span>
                   </div>
                   {(log.previousStatus || log.newStatus) && (
-                    <p className="text-[11px] font-semibold text-[#172B4D] dark:text-[#EFF4FB]">
+                    <p className="text-[11px] font-semibold text-slate-100">
                       {log.previousStatus ? `${log.previousStatus} → ` : ''}
                       {log.newStatus}
                     </p>
                   )}
                   {log.reason && (
-                    <p className="text-[11px] text-[#475467] dark:text-[#CBD5E1]">
-                      Reason: {log.reason}
-                    </p>
+                    <p className="text-[11px] text-slate-300">Reason: {log.reason}</p>
                   )}
-                  <p className="text-[10px] font-mono text-[#667085]">
+                  <p className="text-[10px] font-mono text-slate-400">
                     Actor: {log.adminEmail} • Target: {log.targetUid}
                   </p>
                 </div>
@@ -781,22 +1044,22 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
         </section>
       )}
 
-      {/* USER NON-PRIVATE PROFILE, ACCESS & BLUE TICK MANAGEMENT MODAL */}
+      {/* USER NON-PRIVATE PROFILE, BLUE TICK & ACCESS CONTROL MODAL */}
       {selectedUser && (
         <div
-          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-3 sm:p-4"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
           role="dialog"
           aria-modal="true"
           onClick={() => setSelectedUser(null)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-lg max-h-[90dvh] rounded-3xl bg-[#F7F9FC] dark:bg-[#0B1220] border border-[#DCE5F2] dark:border-[#22314F] shadow-2xl flex flex-col overflow-hidden"
+            className="w-full max-w-lg max-h-[92dvh] rounded-3xl bg-[#070E1D] border border-sky-400/25 shadow-2xl flex flex-col overflow-hidden text-slate-100"
           >
             {/* Modal Header */}
-            <header className="px-4 py-3.5 bg-[#12316B] dark:bg-[#0F1B33] text-white flex items-center justify-between gap-2 shrink-0">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-9 h-9 rounded-full bg-white/20 overflow-hidden flex items-center justify-center shrink-0">
+            <header className="px-4 py-3.5 bg-[#0D1B36] border-b border-sky-400/20 text-white flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-full bg-sky-500/20 border border-sky-400/30 overflow-hidden flex items-center justify-center shrink-0">
                   {selectedUser.photoURL ? (
                     <img
                       src={selectedUser.photoURL}
@@ -805,248 +1068,110 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
                       referrerPolicy="no-referrer"
                     />
                   ) : (
-                    <span className="text-xs font-extrabold">
+                    <span className="text-sm font-extrabold text-sky-300">
                       {(selectedUser.displayLabel || 'U').charAt(0).toUpperCase()}
                     </span>
                   )}
                 </div>
                 <div className="min-w-0">
-                  <div className="flex items-center gap-1">
+                  <div className="flex items-center gap-1.5">
                     <h3 className="text-sm font-bold truncate">{selectedUser.displayLabel}</h3>
                     {hasOfficialBlueTick(selectedUser) && <BlueTickBadge size="sm" />}
                   </div>
-                  <p className="text-[11px] text-[#DCE7FF] truncate">
+                  <p className="text-[11px] text-sky-200/80 truncate">
                     {selectedUser.email || selectedUser.phoneNumber || selectedUser.uid}
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setSelectedUser(null)}
-                className="w-8 h-8 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
-                aria-label="Close"
-              >
-                <X className="w-4.5 h-4.5" />
-              </button>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNotifTargetType('single');
+                    setNotifTargetUid(selectedUser.uid);
+                    setSubTab('notifications');
+                    setSelectedUser(null);
+                  }}
+                  className="min-h-[32px] px-2.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/30 text-[11px] font-bold text-sky-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  <Bell className="w-3 h-3" />
+                  <span>Notice</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedUser(null)}
+                  className="w-8 h-8 rounded-lg hover:bg-white/10 flex items-center justify-center cursor-pointer"
+                  aria-label="Close"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </header>
 
             <div className="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
-              {/* Non-Private Identity & Operational Activity Summary */}
-              <div className="rounded-2xl bg-white dark:bg-[#111B2E] border border-[#DCE5F2] dark:border-[#22314F] p-3.5 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#155EEF] dark:text-[#7BA5FF] flex items-center gap-1.5">
-                    <Activity className="w-3.5 h-3.5" />
-                    <span>Non-Private Profile &amp; Activity</span>
+              {/* Clickable / Copyable Account UID Banner */}
+              <div className="p-3 rounded-2xl bg-[#0B152A] border border-slate-800 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <span className="text-[10px] font-bold uppercase text-slate-400 block">
+                    User ID (UID)
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setNotifTargetType('single');
-                      setNotifTargetUid(selectedUser.uid);
-                      setSubTab('notifications');
-                      setSelectedUser(null);
-                    }}
-                    className="text-[11px] font-bold text-[#155EEF] dark:text-[#93C5FD] hover:underline flex items-center gap-1 cursor-pointer"
-                  >
-                    <Bell className="w-3 h-3" />
-                    <span>Send Notice</span>
-                  </button>
+                  <span className="font-mono text-xs font-bold text-sky-300 break-all">
+                    {selectedUser.uid}
+                  </span>
                 </div>
-
-                <div className="grid grid-cols-2 gap-2 text-[11px] pt-1">
-                  <div>
-                    <span className="text-[#667085] block">Account UID</span>
-                    <span className="font-mono font-bold break-all">{selectedUser.uid}</span>
-                  </div>
-                  <div>
-                    <span className="text-[#667085] block">Phone Number</span>
-                    <span className="font-bold tabular-nums">
-                      {selectedUser.phoneNumber || '—'}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-[#667085] block">Registration Date</span>
-                    <span className="font-semibold tabular-nums">
-                      {formatKathmanduDateTime(selectedUser.registeredAt)}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-[#667085] block">Last Login</span>
-                    <span className="font-semibold tabular-nums">
-                      {formatKathmanduDateTime(selectedUser.lastLoginAt)}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-[#667085] block">Last Active (Kathmandu)</span>
-                    <span className="font-semibold tabular-nums">
-                      {formatKathmanduDateTime(selectedUser.lastActiveAt)}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-[#667085] block">App Version</span>
-                    <span className="font-mono font-bold">v{selectedUser.appVersion}</span>
-                  </div>
-                  <div>
-                    <span className="text-[#667085] block">Account Status</span>
-                    <span className="font-extrabold uppercase">{selectedUser.accountStatus}</span>
-                  </div>
-                  <div>
-                    <span className="text-[#667085] block">Official Blue Tick</span>
-                    <span className="font-bold">
-                      {hasOfficialBlueTick(selectedUser) ? 'Granted (Official)' : 'Not Granted'}
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              {/* ACCOUNT ACCESS MANAGEMENT CONTROLS */}
-              <div className="rounded-2xl bg-white dark:bg-[#111B2E] border border-[#DCE5F2] dark:border-[#22314F] p-3.5 space-y-2.5">
-                <h4 className="text-[11px] font-extrabold uppercase tracking-wider text-[#155EEF] dark:text-[#7BA5FF] flex items-center gap-1.5">
-                  <ShieldAlert className="w-3.5 h-3.5" />
-                  <span>Account Access Controls (Server-Enforced)</span>
-                </h4>
-
-                {selectedUser.accountStatusReason && (
-                  <p className="text-[11px] p-2 rounded-lg bg-[#F7F9FC] dark:bg-[#0D1526] text-[#475467] dark:text-[#CBD5E1]">
-                    Current Reason: <strong>{selectedUser.accountStatusReason}</strong>
-                  </p>
-                )}
-
-                <input
-                  type="text"
-                  value={statusReasonInput}
-                  onChange={(e) => setStatusReasonInput(e.target.value)}
-                  placeholder="Enter reason (required for Suspend / Block)"
-                  className="w-full h-9 px-3 rounded-xl border border-[#DCE5F2] dark:border-[#22314F] bg-[#F7F9FC] dark:bg-[#0D1526] text-xs outline-none focus:border-[#155EEF]"
-                />
-
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  <button
-                    type="button"
-                    disabled={mutationBusy || selectedUser.accountStatus === 'active'}
-                    onClick={() =>
-                      setPendingConfirm({
-                        kind: 'status',
-                        uid: selectedUser.uid,
-                        label: selectedUser.displayLabel,
-                        actionType: 'activate',
-                        reason: statusReasonInput.trim() || 'Activated by Admin',
-                      })
-                    }
-                    className="min-h-[36px] px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40"
-                  >
-                    <UserCheck className="w-3.5 h-3.5" />
-                    <span>Activate</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={mutationBusy || selectedUser.accountStatus === 'suspended'}
-                    onClick={() => {
-                      if (statusReasonInput.trim().length < 3) {
-                        showToast('Please enter a clear suspension reason (min 3 chars).');
-                        return;
-                      }
-                      setPendingConfirm({
-                        kind: 'status',
-                        uid: selectedUser.uid,
-                        label: selectedUser.displayLabel,
-                        actionType: 'suspend',
-                        reason: statusReasonInput.trim(),
-                      });
-                    }}
-                    className="min-h-[36px] px-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40"
-                  >
-                    <Clock className="w-3.5 h-3.5" />
-                    <span>Suspend</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={mutationBusy || selectedUser.accountStatus === 'blocked'}
-                    onClick={() => {
-                      if (statusReasonInput.trim().length < 3) {
-                        showToast('Please enter a clear block reason (min 3 chars).');
-                        return;
-                      }
-                      setPendingConfirm({
-                        kind: 'status',
-                        uid: selectedUser.uid,
-                        label: selectedUser.displayLabel,
-                        actionType: 'block',
-                        reason: statusReasonInput.trim(),
-                      });
-                    }}
-                    className="min-h-[36px] px-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40"
-                  >
-                    <Ban className="w-3.5 h-3.5" />
-                    <span>Block</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={mutationBusy || selectedUser.accountStatus === 'active'}
-                    onClick={() =>
-                      setPendingConfirm({
-                        kind: 'status',
-                        uid: selectedUser.uid,
-                        label: selectedUser.displayLabel,
-                        actionType: 'unblock',
-                        reason: statusReasonInput.trim() || 'Unblocked by Admin',
-                      })
-                    }
-                    className="min-h-[36px] px-2.5 rounded-xl bg-[#155EEF] hover:bg-[#1249C4] text-white text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40"
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>Unblock</span>
-                  </button>
-                </div>
-
-                {/* Account Action History */}
-                <div className="pt-2 border-t border-[#E4EAF2] dark:border-[#22314F] space-y-1.5">
-                  <p className="text-[10px] font-bold text-[#667085] uppercase">
-                    Account Action History ({actionHistory.length})
-                  </p>
-                  {detailLoading ? (
-                    <p className="text-[11px] text-[#667085]">Loading history...</p>
-                  ) : actionHistory.length === 0 ? (
-                    <p className="text-[11px] text-[#667085]">No prior status actions.</p>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyUid(selectedUser.uid)}
+                  className="min-h-[32px] px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-slate-200 flex items-center gap-1 cursor-pointer shrink-0"
+                >
+                  {copiedUid === selectedUser.uid ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
                   ) : (
-                    <div className="space-y-1 max-h-32 overflow-y-auto">
-                      {actionHistory.map((h) => (
-                        <div
-                          key={h.id}
-                          className="p-2 rounded-lg bg-[#F7F9FC] dark:bg-[#0D1526] text-[10px] space-y-0.5"
-                        >
-                          <div className="flex justify-between font-bold">
-                            <span className="uppercase">{h.actionType}</span>
-                            <span className="tabular-nums text-[#667085]">
-                              {formatKathmanduDateTime(h.timestamp)}
-                            </span>
-                          </div>
-                          <p>
-                            {h.previousStatus} → <strong>{h.newStatus}</strong> • {h.reason}
-                          </p>
-                        </div>
-                      ))}
-                    </div>
+                    <Copy className="w-3.5 h-3.5" />
                   )}
-                </div>
+                  <span>{copiedUid === selectedUser.uid ? 'Copied' : 'Copy ID'}</span>
+                </button>
               </div>
 
-              {/* BLUE TICK & VERIFICATION MANAGEMENT CONTROLS */}
-              <div className="rounded-2xl bg-white dark:bg-[#111B2E] border border-[#DCE5F2] dark:border-[#22314F] p-3.5 space-y-2.5">
-                <h4 className="text-[11px] font-extrabold uppercase tracking-wider text-[#155EEF] dark:text-[#7BA5FF] flex items-center gap-1.5">
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  <span>Blue Tick &amp; Verification Management</span>
-                </h4>
+              {/* 1. BLUE TICK & VERIFICATION MANAGEMENT */}
+              <div className="rounded-2xl bg-[#0B152A] border border-[#1D9BF0]/30 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="text-[11px] font-extrabold uppercase tracking-wider text-sky-300 flex items-center gap-1.5">
+                    <ShieldCheck className="w-4 h-4 text-[#1D9BF0]" />
+                    <span>Official Blue Tick Control</span>
+                  </h4>
+                  <span
+                    className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${
+                      hasOfficialBlueTick(selectedUser)
+                        ? 'bg-[#1D9BF0]/20 text-sky-300 border-[#1D9BF0]/40'
+                        : 'bg-slate-800 text-slate-300 border-slate-700'
+                    }`}
+                  >
+                    {hasOfficialBlueTick(selectedUser) ? 'Blue Tick Active' : 'Not Verified'}
+                  </span>
+                </div>
+
+                {/* Preset reason chips for Blue Tick */}
+                <div className="flex flex-wrap gap-1.5">
+                  {BLUE_TICK_REASON_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setVerificationReasonInput(preset)}
+                      className="px-2 py-1 rounded-lg bg-[#071022] hover:bg-slate-800 border border-slate-700 text-[10px] font-semibold text-slate-300 cursor-pointer"
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
 
                 <input
                   type="text"
                   value={verificationReasonInput}
                   onChange={(e) => setVerificationReasonInput(e.target.value)}
-                  placeholder="Verification reason / note (required when rejecting or removing Blue Tick)"
-                  className="w-full h-9 px-3 rounded-xl border border-[#DCE5F2] dark:border-[#22314F] bg-[#F7F9FC] dark:bg-[#0D1526] text-xs outline-none focus:border-[#155EEF]"
+                  placeholder="Verification note (optional to Grant, required to Remove/Reject)"
+                  className="w-full h-9 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs text-slate-100 placeholder:text-slate-500 outline-none focus:border-[#1D9BF0]"
                 />
 
                 <div className="grid grid-cols-2 gap-2">
@@ -1062,36 +1187,31 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
                         verificationStatus: 'approved',
                         blueTick: true,
                         reason:
-                          verificationReasonInput.trim() ||
-                          'Official Blue Tick granted by Admin',
+                          verificationReasonInput.trim() || 'Official Blue Tick granted by Admin',
                       })
                     }
-                    className="min-h-[38px] px-3 rounded-xl bg-[#1D9BF0] hover:bg-[#1A8CD8] text-white text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
+                    className="min-h-[38px] px-3 rounded-xl bg-[#1D9BF0] hover:bg-[#1A8CD8] text-white text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap"
                   >
-                    <ShieldCheck className="w-3.5 h-3.5" />
-                    <span>Grant Blue Tick</span>
+                    <BadgeCheck className="w-4 h-4 shrink-0" />
+                    <span>Give Blue Tick</span>
                   </button>
 
                   <button
                     type="button"
                     disabled={mutationBusy || !selectedUser.blueTick}
-                    onClick={() => {
-                      if (verificationReasonInput.trim().length < 2) {
-                        showToast('Please enter a reason to remove Blue Tick.');
-                        return;
-                      }
+                    onClick={() =>
                       setPendingConfirm({
                         kind: 'verification',
                         uid: selectedUser.uid,
                         label: selectedUser.displayLabel,
                         actionType: 'remove_blue_tick',
                         blueTick: false,
-                        reason: verificationReasonInput.trim(),
-                      });
-                    }}
-                    className="min-h-[38px] px-3 rounded-xl bg-slate-700 hover:bg-slate-800 text-white text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
+                        reason: verificationReasonInput.trim() || 'Blue Tick removed by Admin',
+                      })
+                    }
+                    className="min-h-[38px] px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap"
                   >
-                    <ShieldX className="w-3.5 h-3.5" />
+                    <ShieldX className="w-3.5 h-3.5 shrink-0 text-rose-400" />
                     <span>Remove Blue Tick</span>
                   </button>
 
@@ -1107,14 +1227,13 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
                         verificationStatus: 'approved',
                         blueTick: true,
                         reason:
-                          verificationReasonInput.trim() ||
-                          'Verification approved by Admin',
+                          verificationReasonInput.trim() || 'Verification approved by Admin',
                       })
                     }
-                    className="min-h-[36px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40"
+                    className="min-h-[36px] px-3 rounded-xl bg-emerald-600/90 hover:bg-emerald-600 text-white text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap"
                   >
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>Approve Verification</span>
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Approve Verify</span>
                   </button>
 
                   <button
@@ -1122,7 +1241,7 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
                     disabled={mutationBusy}
                     onClick={() => {
                       if (verificationReasonInput.trim().length < 2) {
-                        showToast('Please enter a reason when rejecting verification.');
+                        showToast('Please enter or tap a reason when rejecting verification.');
                         return;
                       }
                       setPendingConfirm({
@@ -1135,21 +1254,21 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
                         reason: verificationReasonInput.trim(),
                       });
                     }}
-                    className="min-h-[36px] px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40"
+                    className="min-h-[36px] px-3 rounded-xl bg-rose-600/90 hover:bg-rose-600 text-white text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap"
                   >
-                    <XCircle className="w-3.5 h-3.5" />
-                    <span>Reject Verification</span>
+                    <XCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>Reject Verify</span>
                   </button>
                 </div>
 
-                {/* Change Verification Status Selector */}
+                {/* Verification Status Selector */}
                 <div className="flex gap-2 items-center pt-1">
                   <select
                     value={selectedVerStatusInput}
                     onChange={(e) =>
                       setSelectedVerStatusInput(e.target.value as UserVerificationStatus)
                     }
-                    className="flex-1 h-9 px-2.5 rounded-xl border border-[#DCE5F2] dark:border-[#22314F] bg-[#F7F9FC] dark:bg-[#0D1526] text-xs font-bold outline-none"
+                    className="flex-1 h-9 px-2.5 rounded-xl border border-slate-700 bg-[#071022] text-xs font-bold text-slate-100 outline-none"
                   >
                     <option value="not_verified">Not Verified</option>
                     <option value="pending">Pending</option>
@@ -1166,43 +1285,236 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
                         label: selectedUser.displayLabel,
                         actionType: 'set_verification_status',
                         verificationStatus: selectedVerStatusInput,
-                        blueTick: selectedVerStatusInput === 'approved' ? selectedUser.blueTick : false,
+                        blueTick:
+                          selectedVerStatusInput === 'approved' ? selectedUser.blueTick : false,
                         reason:
                           verificationReasonInput.trim() ||
                           `Verification status changed to ${selectedVerStatusInput}`,
                       })
                     }
-                    className="h-9 px-3 rounded-xl bg-[#155EEF] hover:bg-[#1249C4] text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                    className="h-9 px-3.5 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[11px] font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
                   >
                     Set Status
                   </button>
                 </div>
+              </div>
 
-                {/* Verification History */}
-                <div className="pt-2 border-t border-[#E4EAF2] dark:border-[#22314F] space-y-1.5">
-                  <p className="text-[10px] font-bold text-[#667085] uppercase">
-                    Verification History ({verificationHistory.length})
+              {/* 2. ACCOUNT ACCESS MANAGEMENT CONTROLS (SUSPEND / BLOCK / ACTIVATE) */}
+              <div className="rounded-2xl bg-[#0B152A] border border-slate-800 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="text-[11px] font-extrabold uppercase tracking-wider text-rose-300 flex items-center gap-1.5">
+                    <ShieldAlert className="w-3.5 h-3.5 text-rose-400" />
+                    <span>Suspend / Block Account</span>
+                  </h4>
+                  <span
+                    className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-md border ${
+                      STATUS_BADGE_MAP[selectedUser.accountStatus] || STATUS_BADGE_MAP.active
+                    }`}
+                  >
+                    {selectedUser.accountStatus}
+                  </span>
+                </div>
+
+                {selectedUser.accountStatusReason && (
+                  <p className="text-[11px] p-2 rounded-lg bg-[#071022] border border-slate-800 text-slate-300">
+                    Current Reason: <strong className="text-white">{selectedUser.accountStatusReason}</strong>
+                  </p>
+                )}
+
+                {/* Preset quick reason chips for Suspend / Block */}
+                <div className="flex flex-wrap gap-1.5">
+                  {ACCESS_REASON_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setStatusReasonInput(preset)}
+                      className="px-2 py-1 rounded-lg bg-[#071022] hover:bg-slate-800 border border-slate-700 text-[10px] font-semibold text-slate-300 cursor-pointer"
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+
+                <input
+                  type="text"
+                  value={statusReasonInput}
+                  onChange={(e) => setStatusReasonInput(e.target.value)}
+                  placeholder="Enter or pick reason above (required for Suspend / Block)"
+                  className="w-full h-9 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs text-slate-100 placeholder:text-slate-500 outline-none focus:border-rose-500"
+                />
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <button
+                    type="button"
+                    disabled={mutationBusy || selectedUser.accountStatus === 'active'}
+                    onClick={() =>
+                      setPendingConfirm({
+                        kind: 'status',
+                        uid: selectedUser.uid,
+                        label: selectedUser.displayLabel,
+                        actionType: 'activate',
+                        reason: statusReasonInput.trim() || 'Activated by Admin',
+                      })
+                    }
+                    className="min-h-[36px] px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                  >
+                    <UserCheck className="w-3.5 h-3.5 shrink-0" />
+                    <span>Activate</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={mutationBusy || selectedUser.accountStatus === 'suspended'}
+                    onClick={() => {
+                      if (statusReasonInput.trim().length < 3) {
+                        showToast('Tap a reason chip or type a suspension reason (min 3 chars).');
+                        return;
+                      }
+                      setPendingConfirm({
+                        kind: 'status',
+                        uid: selectedUser.uid,
+                        label: selectedUser.displayLabel,
+                        actionType: 'suspend',
+                        reason: statusReasonInput.trim(),
+                      });
+                    }}
+                    className="min-h-[36px] px-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                  >
+                    <Clock className="w-3.5 h-3.5 shrink-0" />
+                    <span>Suspend</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={mutationBusy || selectedUser.accountStatus === 'blocked'}
+                    onClick={() => {
+                      if (statusReasonInput.trim().length < 3) {
+                        showToast('Tap a reason chip or type a block reason (min 3 chars).');
+                        return;
+                      }
+                      setPendingConfirm({
+                        kind: 'status',
+                        uid: selectedUser.uid,
+                        label: selectedUser.displayLabel,
+                        actionType: 'block',
+                        reason: statusReasonInput.trim(),
+                      });
+                    }}
+                    className="min-h-[36px] px-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                  >
+                    <Ban className="w-3.5 h-3.5 shrink-0" />
+                    <span>Block</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={mutationBusy || selectedUser.accountStatus === 'active'}
+                    onClick={() =>
+                      setPendingConfirm({
+                        kind: 'status',
+                        uid: selectedUser.uid,
+                        label: selectedUser.displayLabel,
+                        actionType: 'unblock',
+                        reason: statusReasonInput.trim() || 'Unblocked by Admin',
+                      })
+                    }
+                    className="min-h-[36px] px-2.5 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Unblock</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* 3. NON-PRIVATE ACTIVITY & HISTORY */}
+              <div className="rounded-2xl bg-[#0B152A] border border-slate-800 p-3.5 space-y-3">
+                <span className="text-[11px] font-extrabold uppercase tracking-wider text-sky-300 flex items-center gap-1.5">
+                  <Activity className="w-3.5 h-3.5 text-sky-400" />
+                  <span>Non-Private Profile &amp; Logs</span>
+                </span>
+
+                <div className="grid grid-cols-2 gap-2.5 text-[11px]">
+                  <div>
+                    <span className="text-slate-400 block">Phone Number</span>
+                    <span className="font-bold tabular-nums text-white">
+                      {selectedUser.phoneNumber || '—'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block">App Version</span>
+                    <span className="font-mono font-bold text-white">v{selectedUser.appVersion}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block">Registration Date</span>
+                    <span className="font-semibold tabular-nums text-slate-200">
+                      {formatKathmanduDateTime(selectedUser.registeredAt)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block">Last Active (Kathmandu)</span>
+                    <span className="font-semibold tabular-nums text-slate-200">
+                      {formatKathmanduDateTime(selectedUser.lastActiveAt || selectedUser.lastLoginAt)}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Account Action History */}
+                <div className="pt-2 border-t border-slate-800 space-y-1.5">
+                  <p className="text-[10px] font-bold text-slate-400 uppercase">
+                    Account Action History ({actionHistory.length})
                   </p>
                   {detailLoading ? (
-                    <p className="text-[11px] text-[#667085]">Loading verification history...</p>
-                  ) : verificationHistory.length === 0 ? (
-                    <p className="text-[11px] text-[#667085]">No prior verification changes.</p>
+                    <p className="text-[11px] text-slate-400">Loading history...</p>
+                  ) : actionHistory.length === 0 ? (
+                    <p className="text-[11px] text-slate-500">No prior status actions.</p>
                   ) : (
-                    <div className="space-y-1 max-h-32 overflow-y-auto">
+                    <div className="space-y-1.5 max-h-28 overflow-y-auto">
+                      {actionHistory.map((h) => (
+                        <div
+                          key={h.id}
+                          className="p-2 rounded-lg bg-[#071022] border border-slate-800 text-[10px] space-y-0.5"
+                        >
+                          <div className="flex justify-between font-bold text-slate-200">
+                            <span className="uppercase">{h.actionType}</span>
+                            <span className="tabular-nums text-slate-400">
+                              {formatKathmanduDateTime(h.timestamp)}
+                            </span>
+                          </div>
+                          <p className="text-slate-300">
+                            {h.previousStatus} → <strong className="text-white">{h.newStatus}</strong> •{' '}
+                            {h.reason}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Verification History */}
+                <div className="pt-2 border-t border-slate-800 space-y-1.5">
+                  <p className="text-[10px] font-bold text-slate-400 uppercase">
+                    Blue Tick &amp; Verification History ({verificationHistory.length})
+                  </p>
+                  {detailLoading ? (
+                    <p className="text-[11px] text-slate-400">Loading verification history...</p>
+                  ) : verificationHistory.length === 0 ? (
+                    <p className="text-[11px] text-slate-500">No prior verification changes.</p>
+                  ) : (
+                    <div className="space-y-1.5 max-h-28 overflow-y-auto">
                       {verificationHistory.map((vh) => (
                         <div
                           key={vh.id}
-                          className="p-2 rounded-lg bg-[#F7F9FC] dark:bg-[#0D1526] text-[10px] space-y-0.5"
+                          className="p-2 rounded-lg bg-[#071022] border border-slate-800 text-[10px] space-y-0.5"
                         >
-                          <div className="flex justify-between font-bold">
+                          <div className="flex justify-between font-bold text-slate-200">
                             <span className="uppercase">{vh.actionType.replace(/_/g, ' ')}</span>
-                            <span className="tabular-nums text-[#667085]">
+                            <span className="tabular-nums text-slate-400">
                               {formatKathmanduDateTime(vh.timestamp)}
                             </span>
                           </div>
-                          <p>
-                            {vh.previousStatus} → <strong>{vh.newStatus}</strong> • Blue Tick:{' '}
-                            {vh.newBlueTick ? 'Granted' : 'None'} • {vh.reason}
+                          <p className="text-slate-300">
+                            {vh.previousStatus} → <strong className="text-white">{vh.newStatus}</strong> •
+                            Blue Tick: {vh.newBlueTick ? 'Granted' : 'None'} • {vh.reason}
                           </p>
                         </div>
                       ))}
@@ -1218,6 +1530,7 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
       {/* Confirm Dialog */}
       <ConfirmDialog
         isOpen={pendingConfirm !== null}
+        darkSurface
         onCancel={() => setPendingConfirm(null)}
         language={language}
         destructive={
@@ -1229,7 +1542,7 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
         title={
           pendingConfirm?.kind === 'status'
             ? `Confirm ${pendingConfirm.actionType.toUpperCase()} Account?`
-            : 'Confirm Verification / Blue Tick Change?'
+            : 'Confirm Blue Tick / Verification Change?'
         }
         message={
           pendingConfirm?.kind === 'status'

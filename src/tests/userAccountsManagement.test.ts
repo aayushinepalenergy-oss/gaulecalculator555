@@ -487,3 +487,87 @@ test('Complete User Accounts Management HTTP API: analytics, security, Blue Tick
     await srv.close();
   }
 });
+
+test('Auth IAM unavailability degrades gracefully without HTTP 500 or false authError, and govPatch sanitizes data-URL photos', async () => {
+  const store = createInMemoryGovernanceStore();
+  // Seed Firestore governance doc with invalid data:image photoURL and existing premium plan
+  store.govDocs.set('user_ram_123', {
+    uid: 'user_ram_123',
+    displayLabel: 'Ram Bahadur',
+    email: 'ram.farmer@gmail.com',
+    photoURL: 'data:image/png;base64,abc123',
+    accountStatus: 'active',
+    subscriptionPlan: 'premium_monthly',
+    updatedAt: Date.now(),
+  });
+
+  const iamErr = Object.assign(new Error('PERMISSION_DENIED: Missing Firebase Auth IAM role'), {
+    code: 'auth/insufficient-permission',
+  });
+
+  const iamLimitedAdapter: GovernancePersistenceAdapter = {
+    ...store.adapter,
+    async listAuthUsers() {
+      throw iamErr;
+    },
+    async setAuthUserDisabled() {
+      throw iamErr;
+    },
+  };
+
+  setAccountGovernanceStoreForTesting(iamLimitedAdapter);
+  const adminToken = issueSuperAdminSessionToken(
+    'YgImci5nduYdIeipMHrIh6vTEwe2',
+    'gaulecalculator@gmail.com'
+  );
+  const srv = await startTestServer();
+
+  try {
+    // 1. Overview succeeds with authError === null & populates authNotice
+    const ovResp = await fetch(`${srv.baseUrl}/api/v1/admin/users/overview`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(ovResp.status, 200);
+    const ovBody = (await ovResp.json()) as any;
+    assert.equal(ovBody.success, true);
+    assert.equal(ovBody.authError, null);
+    assert.ok(ovBody.authNotice);
+    assert.equal(ovBody.users.length, 1);
+
+    // 2. Suspend succeeds cleanly via Firestore governance even when setAuthUserDisabled lacks IAM
+    const suspendResp = await fetch(`${srv.baseUrl}/api/v1/admin/users/user_ram_123/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ actionType: 'suspend', reason: 'Policy Violation' }),
+    });
+    assert.equal(suspendResp.status, 200);
+    const suspendBody = (await suspendResp.json()) as any;
+    assert.equal(suspendBody.success, true);
+    assert.equal(suspendBody.authEnforced, false);
+    assert.equal(suspendBody.newStatus, 'suspended');
+    assert.equal(suspendBody.govPatch.photoURL, '');
+    assert.equal(suspendBody.govPatch.subscriptionPlan, 'premium_monthly');
+
+    // 3. Blue Tick grant succeeds and retains valid fields required by firestore.rules
+    const blueResp = await fetch(
+      `${srv.baseUrl}/api/v1/admin/users/user_ram_123/verification`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({
+          actionType: 'grant_blue_tick',
+          reason: 'Verified Official Account',
+        }),
+      }
+    );
+    assert.equal(blueResp.status, 200);
+    const blueBody = (await blueResp.json()) as any;
+    assert.equal(blueBody.blueTick, true);
+    assert.equal(blueBody.govPatch.photoURL, 'https://example.com/ram.jpg');
+    assert.equal(blueBody.govPatch.subscriptionPlan, 'premium_monthly');
+    assert.equal(blueBody.govPatch.accountStatus, 'suspended');
+  } finally {
+    setAccountGovernanceStoreForTesting(null);
+    await srv.close();
+  }
+});

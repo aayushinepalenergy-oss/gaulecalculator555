@@ -727,7 +727,7 @@ class OfflineSyncRepository(context: Context) {
                                 )
                                 val envelope = hashMapOf<String, Any?>(
                                     "id" to safeId,
-                                    "recordId" to record.recordId,
+                                    "recordId" to safeId,
                                     "ownerUid" to currentUid,
                                     "module" to record.module,
                                     "moduleName" to record.moduleName.ifBlank { record.module },

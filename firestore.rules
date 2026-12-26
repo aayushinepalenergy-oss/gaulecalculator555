@@ -384,6 +384,8 @@ service cloud.firestore {
           'operationId',
           'deletionGeneration',
           'serverUpdatedAt',
+          'e2ee',
+          'keyEpoch',
           'data'
         ]) : (
           data.keys().hasOnly([
@@ -403,6 +405,8 @@ service cloud.firestore {
             'operationId',
             'deletionGeneration',
             'serverUpdatedAt',
+            'e2ee',
+            'keyEpoch',
             'data',
             'expiresAtMs',
             'serverDeletedAt',
@@ -438,7 +442,7 @@ service cloud.firestore {
       data.version >= 1 &&
       data.updatedAt is number &&
       data.updatedAt >= 0 &&
-      (!('recordId' in data) || (data.recordId is string && data.recordId == recordId)) &&
+      (!('recordId' in data) || (data.recordId is string && data.recordId.size() > 0 && data.recordId.size() <= 160)) &&
       (!('moduleName' in data) || (data.moduleName is string && data.moduleName.size() <= 64)) &&
       (!('createdAt' in data) || data.createdAt == null || (data.createdAt is number && data.createdAt >= 0) || data.createdAt is timestamp) &&
       (!('syncedAt' in data) || data.syncedAt == null || data.syncedAt is number) &&
@@ -447,6 +451,8 @@ service cloud.firestore {
       (!('operationId' in data) || (data.operationId is string && data.operationId.size() <= 128)) &&
       (!('deletionGeneration' in data) || (data.deletionGeneration is number && data.deletionGeneration >= 0)) &&
       (!('serverUpdatedAt' in data) || data.serverUpdatedAt == null || data.serverUpdatedAt is timestamp || data.serverUpdatedAt is number) &&
+      (!('e2ee' in data) || data.e2ee is bool) &&
+      (!('keyEpoch' in data) || (data.keyEpoch is number && data.keyEpoch >= 1)) &&
       (!('data' in data) || data.data == null || data.data is map);
     }
 
@@ -1342,7 +1348,7 @@ service cloud.firestore {
 
     // -------------------------------------------------------------
     // USER ACCOUNT PROFILE & PER-UID PRIVATE DATA COLLECTIONS
-    // - Strictly owned by `request.auth.uid == userId` (NO Super Admin bypass!)
+    // - Strictly owned by `request.auth.uid == userId` (NO Admin bypass!)
     // - `/users` root listing denied to prevent directory scraping
     // -------------------------------------------------------------
     match /users/{userId} {
@@ -1746,7 +1752,7 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------
-    // IMMUTABLE SUPER ADMIN AUDIT LOGS (/admin_audit_logs/{logId})
+    // IMMUTABLE OWNER ADMIN AUDIT LOGS (/admin_audit_logs/{logId})
     // -------------------------------------------------------------
     match /admin_audit_logs/{logId} {
       allow get, list: if isAdmin();
@@ -1771,7 +1777,7 @@ service cloud.firestore {
     // -------------------------------------------------------------
     // DIRECT ADVERTISEMENT REQUESTS (/direct_ad_requests/{requestId})
     // Separate from Google AdMob. Advertisers read only their own requests;
-    // ONLY verified Super Admin can approve, reject, or mark published.
+    // ONLY verified Admin (Owner) can approve, reject, or mark published.
     // -------------------------------------------------------------
     match /direct_ad_requests/{requestId} {
       allow get: if isValidId(requestId) && (
@@ -1801,7 +1807,7 @@ service cloud.firestore {
     // -------------------------------------------------------------
     // DIRECT ADVERTISEMENT CAMPAIGNS (/direct_ad_campaigns/{campaignId})
     // Public read so active direct sponsors render inside app & APK;
-    // ONLY verified Super Admin can create/edit/toggle/delete;
+    // ONLY verified Admin (Owner) can create/edit/toggle/delete;
     // public clients may ONLY increment impressions/clicks by +1.
     // -------------------------------------------------------------
     match /direct_ad_campaigns/{campaignId} {
@@ -1826,7 +1832,7 @@ service cloud.firestore {
     // Users (including Firebase Anonymous guest accounts) can create & read ONLY
     // their own tickets, mark unread replies read, and send follow-up replies
     // (never touching admin fields or other users' tickets).
-    // ONLY verified Super Admin can read all, reply, change status, or delete.
+    // ONLY verified Admin (Owner) can read all, reply, change status, or delete.
     // -------------------------------------------------------------
     match /feedback_tickets/{ticketId} {
       allow get: if isValidFeedbackTicketId(ticketId) && (

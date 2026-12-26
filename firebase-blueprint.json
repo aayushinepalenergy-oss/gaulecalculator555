@@ -55,6 +55,8 @@
         "deletionStatus": { "type": "string" },
         "operationId": { "type": "string" },
         "deletionGeneration": { "type": "number" },
+        "e2ee": { "type": "boolean" },
+        "keyEpoch": { "type": "number" },
         "data": { "type": ["object", "null"] }
       },
       "required": ["id", "ownerUid", "module", "action", "deleted", "version", "updatedAt"]

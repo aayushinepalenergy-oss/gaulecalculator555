@@ -51,8 +51,16 @@ try {
 }
 
 // Initialize Firestore safely (zero IndexedDB startup overhead in 100% offline runtime)
+function getValidatedClientDatabaseId(): string | undefined {
+  const raw = String((firebaseConfig as any).firestoreDatabaseId || '').trim();
+  if (!raw || raw === '(default)' || raw.includes('://') || raw.includes('/') || raw.includes(':')) {
+    return undefined;
+  }
+  return /^[a-z][a-z0-9-]{2,61}[a-z0-9]$/.test(raw) ? raw : undefined;
+}
+
 function getSafeFirestoreInstance() {
-  const dbId = (firebaseConfig as any).firestoreDatabaseId;
+  const dbId = getValidatedClientDatabaseId();
   if (typeof window === 'undefined') {
     try {
       return dbId

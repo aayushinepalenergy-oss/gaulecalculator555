@@ -26,7 +26,9 @@ export type TruthfulStatus =
 export interface RedisCacheStatusReport {
   status: 'CONNECTED' | 'NOT CONNECTED' | 'ERROR';
   configured: boolean;
+  connectionSource: 'runtime_link' | 'env' | 'none';
   hostLabel: string | null;
+  maskedUrl: string | null;
   tlsEnabled: boolean;
   pingLatencyMs: number | null;
   lastCheckedAt: number;
@@ -65,17 +67,31 @@ class OptionalRedisCacheService {
   private lastPingMs: number | null = null;
   private lastError: string | null = null;
   private lastConnected = false;
+  private runtimeUrlOverride: string | null | undefined = undefined;
+
+  private getEffectiveRawUrl(): { raw: string; source: 'runtime_link' | 'env' | 'none' } {
+    if (this.runtimeUrlOverride === null) {
+      return { raw: '', source: 'none' };
+    }
+    if (typeof this.runtimeUrlOverride === 'string' && this.runtimeUrlOverride.trim()) {
+      return { raw: this.runtimeUrlOverride.trim(), source: 'runtime_link' };
+    }
+    const envRaw = String(process.env.REDIS_URL || '').trim();
+    return envRaw ? { raw: envRaw, source: 'env' } : { raw: '', source: 'none' };
+  }
 
   private parseConfig(): {
     configured: boolean;
+    source: 'runtime_link' | 'env' | 'none';
     protocol: 'redis:' | 'rediss:';
     host: string;
     port: number;
     password?: string;
     username?: string;
     db: number;
+    maskedUrl: string;
   } | null {
-    const raw = String(process.env.REDIS_URL || '').trim();
+    const { raw, source } = this.getEffectiveRawUrl();
     if (!raw) return null;
     try {
       const parsed = new URL(raw);
@@ -84,14 +100,20 @@ class OptionalRedisCacheService {
       }
       const dbSegment = parsed.pathname.replace(/^\/+/, '');
       const db = dbSegment ? Math.max(0, parseInt(dbSegment, 10) || 0) : 0;
+      const port = parsed.port ? parseInt(parsed.port, 10) : 6379;
+      const host = parsed.hostname || '127.0.0.1';
+      const hasCreds = Boolean(parsed.username || parsed.password);
+      const maskedUrl = `${parsed.protocol}//${hasCreds ? '***@' : ''}${host}:${port}${db > 0 ? `/${db}` : ''}`;
       return {
         configured: true,
+        source,
         protocol: parsed.protocol,
-        host: parsed.hostname || '127.0.0.1',
-        port: parsed.port ? parseInt(parsed.port, 10) : 6379,
+        host,
+        port,
         password: parsed.password ? decodeURIComponent(parsed.password) : undefined,
         username: parsed.username ? decodeURIComponent(parsed.username) : undefined,
         db,
+        maskedUrl,
       };
     } catch {
       return null;
@@ -100,6 +122,76 @@ class OptionalRedisCacheService {
 
   public isConfigured(): boolean {
     return this.parseConfig() !== null;
+  }
+
+  public async connectWithUrl(rawUrl: string): Promise<{
+    connected: boolean;
+    status: 'CONNECTED' | 'NOT CONNECTED' | 'ERROR';
+    latencyMs: number | null;
+    hostLabel: string | null;
+    maskedUrl: string | null;
+    tlsEnabled: boolean;
+    error: string | null;
+  }> {
+    const prevOverride = this.runtimeUrlOverride;
+    const prevConnected = this.lastConnected;
+    const prevPing = this.lastPingMs;
+    const prevError = this.lastError;
+    const trimmed = String(rawUrl || '').trim();
+    this.runtimeUrlOverride = trimmed;
+    const cfg = this.parseConfig();
+    if (!cfg) {
+      this.runtimeUrlOverride = prevOverride;
+      return {
+        connected: false,
+        status: 'ERROR',
+        latencyMs: null,
+        hostLabel: null,
+        maskedUrl: null,
+        tlsEnabled: false,
+        error: 'Invalid Redis URL. Expected redis:// or rediss://.',
+      };
+    }
+    const pingRes = await this.ping();
+    if (!pingRes.connected) {
+      // Revert runtime override so failing probe does not persist broken URL silently
+      this.runtimeUrlOverride = prevOverride;
+      this.lastConnected = prevConnected;
+      this.lastPingMs = prevPing;
+      this.lastError = prevError;
+      return {
+        connected: false,
+        status: 'ERROR',
+        latencyMs: null,
+        hostLabel: `${cfg.host}:${cfg.port}`,
+        maskedUrl: cfg.maskedUrl,
+        tlsEnabled: cfg.protocol === 'rediss:',
+        error: pingRes.error || 'Redis PING failed',
+      };
+    }
+    return {
+      connected: true,
+      status: 'CONNECTED',
+      latencyMs: pingRes.latencyMs,
+      hostLabel: `${cfg.host}:${cfg.port}`,
+      maskedUrl: cfg.maskedUrl,
+      tlsEnabled: cfg.protocol === 'rediss:',
+      error: null,
+    };
+  }
+
+  public disconnect(): void {
+    this.runtimeUrlOverride = null;
+    this.lastConnected = false;
+    this.lastPingMs = null;
+    this.lastError = null;
+    this.lastCheckedAt = Date.now();
+  }
+
+  public resetToEnv(): void {
+    this.runtimeUrlOverride = undefined;
+    this.lastError = null;
+    this.lastCheckedAt = 0;
   }
 
   private assertSafePublicKey(key: string): string {
@@ -355,7 +447,9 @@ class OptionalRedisCacheService {
       return {
         status: 'NOT CONNECTED',
         configured: false,
+        connectionSource: 'none',
         hostLabel: null,
+        maskedUrl: null,
         tlsEnabled: false,
         pingLatencyMs: null,
         lastCheckedAt: Date.now(),
@@ -401,7 +495,9 @@ class OptionalRedisCacheService {
     return {
       status: this.lastConnected ? 'CONNECTED' : this.lastError ? 'ERROR' : 'NOT CONNECTED',
       configured: true,
+      connectionSource: cfg.source,
       hostLabel: `${cfg.host}:${cfg.port}`,
+      maskedUrl: cfg.maskedUrl,
       tlsEnabled: cfg.protocol === 'rediss:',
       pingLatencyMs: this.lastPingMs,
       lastCheckedAt: this.lastCheckedAt || Date.now(),

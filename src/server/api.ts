@@ -32,6 +32,10 @@ import {
 } from '../utils/panchangEngine';
 import { calculate24Horas } from '../utils/horaEngine';
 import { patroDb } from '../utils/patroDatabase';
+import {
+  resolveFirebaseProjectId,
+  resolveFirestoreDatabaseId,
+} from './firebaseConfigResolver';
 
 export const calendarApiRouter = Router();
 
@@ -423,10 +427,14 @@ const APPLET_FIREBASE_CONFIG = readAppletFirebaseConfig();
 const SUPER_ADMIN_EMAIL = (process.env.SUPER_ADMIN_EMAIL || 'gaulecalculator@gmail.com')
   .trim()
   .toLowerCase();
-const FIREBASE_PROJECT_ID =
-  process.env.FIREBASE_PROJECT_ID || APPLET_FIREBASE_CONFIG.projectId || 'gen-lang-client-0255150793';
-const FIRESTORE_DATABASE_ID =
-  process.env.FIREBASE_DATABASE_ID || APPLET_FIREBASE_CONFIG.firestoreDatabaseId || '(default)';
+const FIREBASE_PROJECT_ID = resolveFirebaseProjectId(
+  process.env.FIREBASE_PROJECT_ID,
+  APPLET_FIREBASE_CONFIG.projectId
+);
+const FIRESTORE_DATABASE_ID = resolveFirestoreDatabaseId(
+  process.env.FIREBASE_DATABASE_ID,
+  APPLET_FIREBASE_CONFIG.firestoreDatabaseId
+);
 const SESSION_SECRET =
   process.env.ADMIN_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 

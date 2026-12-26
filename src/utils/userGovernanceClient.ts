@@ -61,6 +61,7 @@ export interface AdminUsersOverviewPayload {
   users: ManagedUserAccountRecord[];
   notifications: UserNotificationRecord[];
   auditLogs: AdminAuditLogRecord[];
+  authNotice?: string | null;
   authError?: string | null;
   firestoreMode: 'admin_sdk' | 'super_admin_rules';
 }
@@ -473,6 +474,7 @@ export async function fetchAdminUsersOverview(): Promise<AdminUsersOverviewPaylo
       users: payload.users || [],
       notifications: payload.notifications || [],
       auditLogs: payload.auditLogs || [],
+      authNotice: payload.authNotice || null,
       authError: payload.authError || null,
       firestoreMode: 'admin_sdk',
     };
@@ -554,6 +556,7 @@ export async function fetchAdminUsersOverview(): Promise<AdminUsersOverviewPaylo
     users: mergedUsers,
     notifications,
     auditLogs,
+    authNotice: payload.authNotice || null,
     authError: payload.authError || null,
     firestoreMode: 'super_admin_rules',
   };

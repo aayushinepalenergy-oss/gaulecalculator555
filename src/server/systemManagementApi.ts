@@ -30,6 +30,16 @@ import {
 } from './api';
 import { optionalRedisCache, TruthfulStatus } from './redisCache';
 import { classifyFirestoreProbeResponse } from '../firebase/databaseStatus';
+import {
+  ServiceConnectionKey,
+  getServiceSetupMetadata,
+  maskConnectionUrl,
+  parseCloudflareCdnInput,
+  parseFirestoreConnectionInput,
+  parseHttpsProbeUrl,
+  parseRedisConnectionUrl,
+  parseStorageBucketFromLink,
+} from '../utils/serviceConnectionHelpers';
 
 const execFileAsync = promisify(execFile);
 
@@ -382,8 +392,101 @@ telemetryApiRouter.get('/feature-flags', (_req: Request, res: Response) => {
 });
 
 // ---------------------------------------------------------------------------
-// REAL INFRASTRUCTURE CHECK HELPERS (NEVER FAKE STATUSES)
+// REAL INFRASTRUCTURE CHECK HELPERS & RUNTIME INTEGRATIONS (NEVER FAKE)
 // ---------------------------------------------------------------------------
+interface RuntimeServiceIntegrationState {
+  website_api: { disabled: boolean; customProbeUrl: string | null; maskedUrl: string | null };
+  firebase_auth: { disabled: boolean; customAuthDomainUrl: string | null; maskedUrl: string | null };
+  firestore: {
+    disabled: boolean;
+    customProjectId: string | null;
+    customDatabaseId: string | null;
+    maskedUrl: string | null;
+  };
+  firebase_storage: { disabled: boolean; customBucket: string | null; maskedUrl: string | null };
+  cloud_functions: { disabled: boolean; customBaseUrl: string | null; maskedUrl: string | null };
+  background_sync: { disabled: boolean; customSyncUrl: string | null; maskedUrl: string | null };
+  cdn_cloudflare: {
+    disabled: boolean;
+    customDomain: string | null;
+    customUrl: string | null;
+    maskedUrl: string | null;
+  };
+}
+
+const runtimeServiceIntegrations: RuntimeServiceIntegrationState = {
+  website_api: { disabled: false, customProbeUrl: null, maskedUrl: null },
+  firebase_auth: { disabled: false, customAuthDomainUrl: null, maskedUrl: null },
+  firestore: { disabled: false, customProjectId: null, customDatabaseId: null, maskedUrl: null },
+  firebase_storage: { disabled: false, customBucket: null, maskedUrl: null },
+  cloud_functions: { disabled: false, customBaseUrl: null, maskedUrl: null },
+  background_sync: { disabled: false, customSyncUrl: null, maskedUrl: null },
+  cdn_cloudflare: { disabled: false, customDomain: null, customUrl: null, maskedUrl: null },
+};
+
+const serviceConnectionEvents: Array<{
+  id: string;
+  type: 'success' | 'warning' | 'info';
+  title: string;
+  timestamp: number;
+  source: string;
+}> = [];
+
+function recordServiceConnectionEvent(
+  type: 'success' | 'warning' | 'info',
+  title: string
+) {
+  serviceConnectionEvents.unshift({
+    id: `svc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    type,
+    title: redactTelemetryText(title, 180),
+    timestamp: Date.now(),
+    source: 'services',
+  });
+  if (serviceConnectionEvents.length > 25) {
+    serviceConnectionEvents.length = 25;
+  }
+}
+
+async function probeHttpEndpoint(
+  url: string,
+  timeoutMs = 4000
+): Promise<{
+  ok: boolean;
+  statusCode: number | null;
+  latencyMs: number | null;
+  cfRay: string | null;
+  serverHeader: string | null;
+  error: string | null;
+}> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const start = performance.now();
+  try {
+    const resp = await fetch(url, { method: 'GET', signal: controller.signal });
+    const latencyMs = Math.round(performance.now() - start);
+    return {
+      ok: resp.status < 500,
+      statusCode: resp.status,
+      latencyMs,
+      cfRay: resp.headers.get('cf-ray'),
+      serverHeader: resp.headers.get('server'),
+      error: resp.status >= 500 ? `Endpoint returned HTTP ${resp.status}` : null,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      statusCode: null,
+      latencyMs: null,
+      cfRay: null,
+      serverHeader: null,
+      error: redactTelemetryText(err?.message || 'HTTP probe failed', 140),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function runRealHealthCheck() {
   const checkedAt = Date.now();
   const fb = getFirebaseRuntimeInfo();
@@ -392,27 +495,55 @@ async function runRealHealthCheck() {
   let authStatus: TruthfulStatus = 'HEALTHY';
   let authDetail = 'Firebase Auth RS256 public certificates loaded';
   let authLatencyMs: number | null = null;
-  try {
-    const start = performance.now();
-    const certs = await getFirebasePublicCerts();
-    authLatencyMs = Math.round(performance.now() - start);
-    if (!certs || Object.keys(certs).length === 0) {
+  const authMaskedLink =
+    runtimeServiceIntegrations.firebase_auth.maskedUrl ||
+    (fb.authDomain ? `https://${fb.authDomain}` : null);
+  if (runtimeServiceIntegrations.firebase_auth.disabled) {
+    authStatus = 'DISABLED';
+    authDetail = 'Disconnected by Admin — click to reconnect';
+  } else {
+    try {
+      const start = performance.now();
+      const certs = await getFirebasePublicCerts();
+      authLatencyMs = Math.round(performance.now() - start);
+      if (!certs || Object.keys(certs).length === 0) {
+        authStatus = 'ERROR';
+        authDetail = 'No Google SecureToken signing keys available';
+      } else if (runtimeServiceIntegrations.firebase_auth.customAuthDomainUrl) {
+        const probe = await probeHttpEndpoint(
+          runtimeServiceIntegrations.firebase_auth.customAuthDomainUrl
+        );
+        authLatencyMs = probe.latencyMs ?? authLatencyMs;
+        if (probe.ok) {
+          authStatus = 'CONNECTED';
+          authDetail = `JWKS ready · Auth domain responded HTTP ${probe.statusCode}`;
+        } else {
+          authStatus = 'WARNING';
+          authDetail = `JWKS ready · Auth domain probe: ${probe.error || 'failed'}`;
+        }
+      }
+    } catch (err: any) {
       authStatus = 'ERROR';
-      authDetail = 'No Google SecureToken signing keys available';
+      authDetail = redactTelemetryText(err?.message || 'Unable to verify Firebase Auth JWKS', 140);
     }
-  } catch (err: any) {
-    authStatus = 'ERROR';
-    authDetail = redactTelemetryText(err?.message || 'Unable to verify Firebase Auth JWKS', 140);
   }
 
   // 2. Cloud Firestore REST availability
   let firestoreStatus: TruthfulStatus = 'NOT CONNECTED';
   let firestoreDetail = 'Project unconfigured';
   let firestoreLatencyMs: number | null = null;
-  if (fb.projectId && fb.projectId !== 'remixed-project-id') {
+  const effProj = runtimeServiceIntegrations.firestore.customProjectId || fb.projectId;
+  const effDb = runtimeServiceIntegrations.firestore.customDatabaseId || fb.databaseId || '(default)';
+  const firestoreMaskedLink =
+    runtimeServiceIntegrations.firestore.maskedUrl ||
+    (effProj ? `projects/${effProj}/databases/${effDb}` : null);
+  if (runtimeServiceIntegrations.firestore.disabled) {
+    firestoreStatus = 'DISABLED';
+    firestoreDetail = 'Disconnected by Admin — click to reconnect';
+  } else if (effProj && effProj !== 'remixed-project-id') {
     const probeUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-      fb.projectId
-    )}/databases/${encodeURIComponent(fb.databaseId || '(default)')}/documents/test/connection`;
+      effProj
+    )}/databases/${encodeURIComponent(effDb)}/documents/test/connection`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4000);
     const start = performance.now();
@@ -423,7 +554,7 @@ async function runRealHealthCheck() {
       const classified = classifyFirestoreProbeResponse(resp.status, bodyText);
       if (classified.firestoreAvailable) {
         firestoreStatus = 'CONNECTED';
-        firestoreDetail = `Database '${fb.databaseId}' reachable (HTTP ${resp.status})`;
+        firestoreDetail = `Database '${effDb}' reachable (HTTP ${resp.status})`;
       } else if (classified.status === 'database_not_found') {
         firestoreStatus = 'NOT CONNECTED';
         firestoreDetail = classified.message || 'Firestore database not found or unprovisioned';
@@ -441,11 +572,18 @@ async function runRealHealthCheck() {
 
   // 3. Firebase Storage reachability
   let storageStatus: TruthfulStatus = 'NOT CONNECTED';
-  let storageDetail = 'Storage bucket not configured';
+  let storageDetail = 'Storage bucket not configured — paste gs:// bucket link to connect';
   let storageLatencyMs: number | null = null;
-  if (fb.storageBucket) {
+  const effBucket = runtimeServiceIntegrations.firebase_storage.customBucket || fb.storageBucket;
+  const storageMaskedLink =
+    runtimeServiceIntegrations.firebase_storage.maskedUrl ||
+    (effBucket ? `gs://${effBucket}` : null);
+  if (runtimeServiceIntegrations.firebase_storage.disabled) {
+    storageStatus = 'DISABLED';
+    storageDetail = 'Disconnected by Admin — click to reconnect';
+  } else if (effBucket) {
     const bucketUrl = `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(
-      fb.storageBucket
+      effBucket
     )}/o?maxResults=1`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4000);
@@ -455,10 +593,10 @@ async function runRealHealthCheck() {
       storageLatencyMs = Math.round(performance.now() - start);
       if (resp.status === 200 || resp.status === 401 || resp.status === 403) {
         storageStatus = 'CONNECTED';
-        storageDetail = `Bucket '${fb.storageBucket}' online (HTTP ${resp.status})`;
+        storageDetail = `Bucket '${effBucket}' online (HTTP ${resp.status})`;
       } else if (resp.status === 404) {
         storageStatus = 'NOT CONNECTED';
-        storageDetail = `Bucket '${fb.storageBucket}' not provisioned (HTTP 404)`;
+        storageDetail = `Bucket '${effBucket}' not provisioned in Firebase Console (HTTP 404)`;
       } else {
         storageStatus = 'WARNING';
         storageDetail = `Bucket responded HTTP ${resp.status}`;
@@ -472,24 +610,28 @@ async function runRealHealthCheck() {
   }
 
   // 4. Cloud Functions probe (ONLY if explicitly configured)
-  const functionsBaseUrl = String(process.env.CLOUD_FUNCTIONS_BASE_URL || '').trim();
+  const functionsBaseUrl = runtimeServiceIntegrations.cloud_functions.disabled
+    ? ''
+    : runtimeServiceIntegrations.cloud_functions.customBaseUrl ||
+      String(process.env.CLOUD_FUNCTIONS_BASE_URL || '').trim();
+  const functionsMaskedLink = runtimeServiceIntegrations.cloud_functions.disabled
+    ? null
+    : runtimeServiceIntegrations.cloud_functions.maskedUrl ||
+      (functionsBaseUrl ? maskConnectionUrl(functionsBaseUrl) : null);
   let functionsStatus: TruthfulStatus = 'DISABLED';
-  let functionsDetail = 'Cloud Functions not configured (using Express + client Firebase SDK)';
+  let functionsDetail = runtimeServiceIntegrations.cloud_functions.disabled
+    ? 'Disconnected by Admin — click to paste Cloud Functions URL'
+    : 'Cloud Functions not configured — click to paste HTTPS URL';
   let functionsLatencyMs: number | null = null;
   if (functionsBaseUrl) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4000);
-    const start = performance.now();
-    try {
-      const resp = await fetch(functionsBaseUrl, { method: 'GET', signal: controller.signal });
-      functionsLatencyMs = Math.round(performance.now() - start);
-      functionsStatus = resp.status < 500 ? 'CONNECTED' : 'ERROR';
-      functionsDetail = `Endpoint responded HTTP ${resp.status}`;
-    } catch (err: any) {
+    const probe = await probeHttpEndpoint(functionsBaseUrl);
+    functionsLatencyMs = probe.latencyMs;
+    if (probe.ok) {
+      functionsStatus = 'CONNECTED';
+      functionsDetail = `Endpoint responded HTTP ${probe.statusCode}`;
+    } else {
       functionsStatus = 'ERROR';
-      functionsDetail = redactTelemetryText(err?.message || 'Cloud Functions probe failed', 140);
-    } finally {
-      clearTimeout(timer);
+      functionsDetail = probe.error || 'Cloud Functions probe failed';
     }
   }
 
@@ -501,17 +643,57 @@ async function runRealHealthCheck() {
   const openCriticalErrors = errorReports.filter(
     (e) => e.status !== 'resolved' && e.severity === 'critical'
   ).length;
-  const apiStatus: TruthfulStatus = openCriticalErrors > 0 ? 'WARNING' : 'HEALTHY';
-  const syncStatus: TruthfulStatus = !latestPerf
+  let apiStatus: TruthfulStatus = openCriticalErrors > 0 ? 'WARNING' : 'HEALTHY';
+  let apiDetail = `Node ${process.version} • ${totalApiRequestsObserved} requests observed (${totalApiErrorsObserved} 5xx)`;
+  let apiLatencyMs: number | null = 0;
+  let apiMaskedLink = runtimeServiceIntegrations.website_api.maskedUrl;
+
+  if (runtimeServiceIntegrations.website_api.disabled) {
+    apiStatus = 'DISABLED';
+    apiDetail = 'Disconnected by Admin — click to reconnect';
+    apiLatencyMs = null;
+  } else if (runtimeServiceIntegrations.website_api.customProbeUrl) {
+    const probe = await probeHttpEndpoint(runtimeServiceIntegrations.website_api.customProbeUrl);
+    apiLatencyMs = probe.latencyMs;
+    if (probe.ok) {
+      apiStatus = 'CONNECTED';
+      apiDetail = `External probe responded HTTP ${probe.statusCode} · Node ${process.version}`;
+    } else {
+      apiStatus = 'ERROR';
+      apiDetail = probe.error || 'Custom Website API probe failed';
+    }
+  }
+
+  let syncStatus: TruthfulStatus = !latestPerf
     ? 'PENDING'
     : latestPerf.syncQueueFailed > 0
     ? 'WARNING'
     : 'HEALTHY';
+  let syncDetail = latestPerf
+    ? `Latest session queue: ${latestPerf.syncQueuePending} pending, ${latestPerf.syncQueueFailed} failed`
+    : 'Awaiting client session telemetry report';
+  let syncLatencyMs: number | null = null;
+  const syncMaskedLink = runtimeServiceIntegrations.background_sync.maskedUrl;
+
+  if (runtimeServiceIntegrations.background_sync.disabled) {
+    syncStatus = 'DISABLED';
+    syncDetail = 'Disconnected by Admin — click to reconnect';
+  } else if (runtimeServiceIntegrations.background_sync.customSyncUrl) {
+    const probe = await probeHttpEndpoint(runtimeServiceIntegrations.background_sync.customSyncUrl);
+    syncLatencyMs = probe.latencyMs;
+    if (probe.ok) {
+      syncStatus = 'CONNECTED';
+      syncDetail = `Sync endpoint responded HTTP ${probe.statusCode}`;
+    } else {
+      syncStatus = 'ERROR';
+      syncDetail = probe.error || 'Sync endpoint probe failed';
+    }
+  }
 
   const coreHealthy =
-    authStatus === 'HEALTHY' &&
+    (authStatus === 'HEALTHY' || authStatus === 'CONNECTED') &&
     firestoreStatus === 'CONNECTED' &&
-    apiStatus === 'HEALTHY';
+    (apiStatus === 'HEALTHY' || apiStatus === 'CONNECTED');
   if (coreHealthy) {
     lastSuccessfulHealthCheckAt = checkedAt;
   }
@@ -519,15 +701,21 @@ async function runRealHealthCheck() {
   return {
     checkedAt,
     lastSuccessfulHealthCheckAt,
-    overallStatus: coreHealthy ? 'HEALTHY' : firestoreStatus === 'ERROR' || authStatus === 'ERROR' ? 'ERROR' : 'WARNING',
+    overallStatus: coreHealthy
+      ? 'HEALTHY'
+      : firestoreStatus === 'ERROR' || authStatus === 'ERROR'
+      ? 'ERROR'
+      : 'WARNING',
     uptimeSeconds: Math.round(process.uptime()),
     services: [
       {
         key: 'website_api',
         name: 'Website & Express API',
         status: apiStatus,
-        latencyMs: 0,
-        detail: `Node ${process.version} • ${totalApiRequestsObserved} requests observed (${totalApiErrorsObserved} 5xx)`,
+        latencyMs: apiLatencyMs,
+        detail: apiDetail,
+        maskedLink: apiMaskedLink,
+        customConfigured: Boolean(runtimeServiceIntegrations.website_api.customProbeUrl),
       },
       {
         key: 'firebase_auth',
@@ -535,6 +723,8 @@ async function runRealHealthCheck() {
         status: authStatus,
         latencyMs: authLatencyMs,
         detail: authDetail,
+        maskedLink: authMaskedLink,
+        customConfigured: Boolean(runtimeServiceIntegrations.firebase_auth.customAuthDomainUrl),
       },
       {
         key: 'firestore',
@@ -542,6 +732,8 @@ async function runRealHealthCheck() {
         status: firestoreStatus,
         latencyMs: firestoreLatencyMs,
         detail: firestoreDetail,
+        maskedLink: firestoreMaskedLink,
+        customConfigured: Boolean(runtimeServiceIntegrations.firestore.customDatabaseId),
       },
       {
         key: 'firebase_storage',
@@ -549,6 +741,8 @@ async function runRealHealthCheck() {
         status: storageStatus,
         latencyMs: storageLatencyMs,
         detail: storageDetail,
+        maskedLink: storageMaskedLink,
+        customConfigured: Boolean(runtimeServiceIntegrations.firebase_storage.customBucket),
       },
       {
         key: 'cloud_functions',
@@ -556,15 +750,17 @@ async function runRealHealthCheck() {
         status: functionsStatus,
         latencyMs: functionsLatencyMs,
         detail: functionsDetail,
+        maskedLink: functionsMaskedLink,
+        customConfigured: Boolean(runtimeServiceIntegrations.cloud_functions.customBaseUrl),
       },
       {
         key: 'background_sync',
         name: 'Offline-First Background Sync',
         status: syncStatus,
-        latencyMs: null,
-        detail: latestPerf
-          ? `Latest session queue: ${latestPerf.syncQueuePending} pending, ${latestPerf.syncQueueFailed} failed`
-          : 'Awaiting client session telemetry report',
+        latencyMs: syncLatencyMs,
+        detail: syncDetail,
+        maskedLink: syncMaskedLink,
+        customConfigured: Boolean(runtimeServiceIntegrations.background_sync.customSyncUrl),
       },
       {
         key: 'redis_cache',
@@ -573,14 +769,57 @@ async function runRealHealthCheck() {
         latencyMs: redisReport.pingLatencyMs,
         detail: redisReport.configured
           ? redisReport.lastError || `Configured at ${redisReport.hostLabel}`
-          : 'Not configured (REDIS_URL unset)',
+          : 'Not configured — click to paste REDIS_URL',
+        maskedLink: redisReport.maskedUrl,
+        customConfigured: redisReport.connectionSource === 'runtime_link',
       },
     ],
   };
 }
 
 async function inspectCdnAndSsl(req: Request) {
-  const domain = String(process.env.CLOUDFLARE_ZONE_DOMAIN || 'gaulecalculator.com').trim();
+  const domain =
+    runtimeServiceIntegrations.cdn_cloudflare.customDomain ||
+    String(process.env.CLOUDFLARE_ZONE_DOMAIN || 'gaulecalculator.com').trim();
+  const targetUrl =
+    runtimeServiceIntegrations.cdn_cloudflare.customUrl || `https://${domain}/`;
+
+  if (runtimeServiceIntegrations.cdn_cloudflare.disabled) {
+    return {
+      domain,
+      maskedLink: null,
+      customConfigured: false,
+      integrationStatus: 'DISABLED' as TruthfulStatus,
+      detail: 'Disconnected by Admin — click to paste CDN domain/URL and reconnect',
+      edgeHeadersDetected: {
+        cfRayPresent: false,
+        cfCacheStatus: 'none',
+        cfConnectingIpPresent: false,
+        forwardedProto: req.header('x-forwarded-proto') || req.protocol,
+      },
+      dns: {
+        status: 'DISABLED' as TruthfulStatus,
+        aRecords: [] as string[],
+        nameservers: [] as string[],
+        cloudflareNameserversDetected: false,
+      },
+      ssl: {
+        status: 'DISABLED' as TruthfulStatus,
+        issuer: null,
+        protocol: null,
+        validTo: null,
+        daysRemaining: null,
+      },
+      cacheRules: [
+        { path: '/assets/* (*.js, *.css, *.webp)', policy: 'public, max-age=31536000, immutable' },
+        { path: '/sitemap.xml, /robots.txt, /llms.txt', policy: 'public, max-age=3600' },
+        { path: '/sw.js, /manifest.webmanifest', policy: 'no-cache, no-store, must-revalidate' },
+        { path: '/api/* (private & admin)', policy: 'private, no-store, no-cache, must-revalidate' },
+      ],
+      credentialsExposed: false,
+    };
+  }
+
   const cfRay = req.header('cf-ray') || null;
   const cfCacheStatus = req.header('cf-cache-status') || null;
   const cfConnectingIp = Boolean(req.header('cf-connecting-ip'));
@@ -643,18 +882,37 @@ async function inspectCdnAndSsl(req: Request) {
     });
   });
 
-  const edgeConnected = Boolean(cfRay || cfConnectingIp);
+  // Also probe target domain directly to inspect edge Cloudflare headers
+  const remoteProbe = await probeHttpEndpoint(targetUrl, 3500);
+  const remoteCfRay = Boolean(
+    remoteProbe.cfRay ||
+      (remoteProbe.serverHeader && remoteProbe.serverHeader.toLowerCase().includes('cloudflare'))
+  );
+
+  const edgeConnected = Boolean(cfRay || cfConnectingIp || remoteCfRay);
   const integrationStatus: TruthfulStatus = edgeConnected
     ? 'CONNECTED'
     : isCloudflareDns
     ? 'WARNING'
     : 'NOT CONNECTED';
 
+  const detail = edgeConnected
+    ? `Cloudflare edge verified for ${domain}${remoteProbe.statusCode ? ` (HTTP ${remoteProbe.statusCode})` : ''}`
+    : isCloudflareDns
+    ? `Cloudflare DNS detected for ${domain}, awaiting Orange Cloud proxy headers`
+    : dnsARecords.length > 0
+    ? `DNS resolves for ${domain}, but Cloudflare proxy headers not detected`
+    : `No Cloudflare DNS or edge response detected for ${domain}`;
+
   return {
     domain,
+    maskedLink: runtimeServiceIntegrations.cdn_cloudflare.maskedUrl || targetUrl,
+    customConfigured: Boolean(runtimeServiceIntegrations.cdn_cloudflare.customDomain),
     integrationStatus,
+    detail,
+    latencyMs: remoteProbe.latencyMs,
     edgeHeadersDetected: {
-      cfRayPresent: Boolean(cfRay),
+      cfRayPresent: Boolean(cfRay || remoteProbe.cfRay),
       cfCacheStatus: cfCacheStatus || 'none',
       cfConnectingIpPresent: cfConnectingIp,
       forwardedProto,
@@ -867,18 +1125,53 @@ systemManagementAdminRouter.get('/overview', async (req: Request, res: Response)
   ]);
   const indexes = inspectDatabaseIndexes();
   const openErrors = errorReports.filter((e) => e.status !== 'resolved').length;
+  const resolvedErrors = errorReports.filter((e) => e.status === 'resolved').length;
   const criticalErrors = errorReports.filter(
     (e) => e.status !== 'resolved' && e.severity === 'critical'
   ).length;
   const secLogs = getServerSecurityLogs();
   const unauthorizedAttempts = secLogs.filter((l) => l.eventType === 'UNAUTHORIZED_ACCESS').length;
 
+  const durations = apiLatencySamples.map((s) => s.durationMs).sort((a, b) => a - b);
+  const avgApiMs =
+    durations.length > 0
+      ? Math.round((durations.reduce((a, b) => a + b, 0) / durations.length) * 100) / 100
+      : null;
+  const p95Ms =
+    durations.length > 0
+      ? Math.round(durations[Math.min(durations.length - 1, Math.floor(0.95 * durations.length))] * 100) / 100
+      : null;
+  const mem = process.memoryUsage();
+  const latestClient = clientPerfSnapshots[0] || null;
+  const totalReads = clientPerfSnapshots.reduce((s, c) => s + c.firestoreReadsSession, 0);
+  const totalWrites = clientPerfSnapshots.reduce((s, c) => s + c.firestoreWritesSession, 0);
+
+  const recentActivities = [
+    ...serviceConnectionEvents.slice(0, 6),
+    ...secLogs.slice(0, 8).map((l) => ({
+      id: `sec_${l.id}`,
+      type: l.eventType === 'UNAUTHORIZED_ACCESS' ? 'warning' : 'success',
+      title: l.summary || l.eventType,
+      timestamp: l.timestamp,
+      source: 'security',
+    })),
+    ...cachedServerFlags.auditHistory.slice(0, 6).map((a) => ({
+      id: `ff_${a.id}`,
+      type: 'info',
+      title: a.summary,
+      timestamp: a.changedAt,
+      source: 'feature_flags',
+    })),
+  ]
+    .sort((a, b) => b.timestamp - a.timestamp)
+    .slice(0, 10);
+
   res.json({
     success: true,
     checkedAt: Date.now(),
     rolePolicy: {
       singleRoleOnly: true,
-      allowedRole: 'SUPER_ADMIN',
+      allowedRole: 'ADMIN',
       authorizedEmail: getFirebaseRuntimeInfo().superAdminEmail,
     },
     statuses: {
@@ -892,6 +1185,40 @@ systemManagementAdminRouter.get('/overview', async (req: Request, res: Response)
       redis: redis.status,
       rbac: (unauthorizedAttempts > 0 ? 'WARNING' : 'HEALTHY') as TruthfulStatus,
     },
+    cdnSummary: {
+      key: 'cdn_cloudflare',
+      name: 'CDN (Cloudflare)',
+      status: cdn.integrationStatus,
+      detail: cdn.detail,
+      latencyMs: (cdn as any).latencyMs ?? null,
+      maskedLink: cdn.maskedLink,
+      customConfigured: cdn.customConfigured,
+    },
+    healthSummary: {
+      overallStatus: health.overallStatus,
+      checkedAt: health.checkedAt,
+      services: health.services,
+    },
+    errorSummary: {
+      totalUnique: errorReports.length,
+      open: openErrors,
+      resolved: resolvedErrors,
+      critical: criticalErrors,
+    },
+    performanceSummary: {
+      uptimeSeconds: Math.round(process.uptime()),
+      heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
+      heapTotalMb: Math.round((mem.heapTotal / (1024 * 1024)) * 10) / 10,
+      totalRequests: totalApiRequestsObserved,
+      total5xx: totalApiErrorsObserved,
+      avgMs: avgApiMs,
+      p95Ms,
+      firebaseReads: totalReads,
+      firebaseWrites: totalWrites,
+      latestStoragePercent: latestClient?.storageUsagePercent ?? null,
+      recentLatencySeries: apiLatencySamples.slice(-16),
+    },
+    recentActivities,
   });
 });
 
@@ -1013,7 +1340,7 @@ systemManagementAdminRouter.patch('/errors/:id/resolve', (req: Request, res: Res
   target.status = status;
   target.resolvedAt = status === 'resolved' ? Date.now() : null;
   target.resolvedBy =
-    status === 'resolved' ? String((req as any).superAdmin?.email || 'SUPER_ADMIN') : null;
+    status === 'resolved' ? String((req as any).superAdmin?.email || 'ADMIN') : null;
   res.json({ success: true, report: target });
 });
 
@@ -1136,16 +1463,16 @@ systemManagementAdminRouter.get('/rbac', (req: Request, res: Response) => {
   res.json({
     success: true,
     rbac: {
-      policyEnforced: 'SUPER_ADMIN_ONLY',
+      policyEnforced: 'ADMIN_OWNER_ONLY',
       secondaryRolesAllowed: false,
-      disallowedRoles: ['Admin', 'Manager', 'Moderator'],
+      disallowedRoles: ['Super Admin', 'Manager', 'Moderator', 'Staff'],
       authorizedEmail: fb.superAdminEmail,
       requiredCustomClaim: { role: 'admin' },
       verifiedVia: 'Firebase Auth RS256 ID Token + Custom Claims',
       currentSession: {
         uid: currentActor.uid || null,
         email: currentActor.email || fb.superAdminEmail,
-        role: 'SUPER_ADMIN',
+        role: 'admin',
         verified: true,
       },
       metrics: {
@@ -1157,3 +1484,418 @@ systemManagementAdminRouter.get('/rbac', (req: Request, res: Response) => {
     },
   });
 });
+
+// ---------------------------------------------------------------------------
+// 10. SERVICE CONNECT / DISCONNECT & LINK PASTE VERIFICATION
+// ---------------------------------------------------------------------------
+const VALID_SERVICE_KEYS = new Set<ServiceConnectionKey>([
+  'website_api',
+  'firebase_auth',
+  'firestore',
+  'firebase_storage',
+  'cloud_functions',
+  'background_sync',
+  'redis_cache',
+  'cdn_cloudflare',
+]);
+
+function isValidServiceKey(raw: string): raw is ServiceConnectionKey {
+  return VALID_SERVICE_KEYS.has(raw as ServiceConnectionKey);
+}
+
+systemManagementAdminRouter.get('/services/connections', async (req: Request, res: Response) => {
+  const [health, cdn, redis] = await Promise.all([
+    runRealHealthCheck(),
+    inspectCdnAndSsl(req),
+    optionalRedisCache.getStatusReport(false),
+  ]);
+
+  const services = [
+    ...health.services.map((s) => ({
+      ...s,
+      setup: getServiceSetupMetadata(s.key as ServiceConnectionKey),
+    })),
+    {
+      key: 'cdn_cloudflare',
+      name: 'CDN (Cloudflare)',
+      status: cdn.integrationStatus,
+      latencyMs: (cdn as any).latencyMs ?? null,
+      detail: cdn.detail,
+      maskedLink: cdn.maskedLink,
+      customConfigured: cdn.customConfigured,
+      setup: getServiceSetupMetadata('cdn_cloudflare'),
+    },
+  ];
+
+  res.json({
+    success: true,
+    services,
+    redis,
+    cdn,
+    health,
+  });
+});
+
+systemManagementAdminRouter.post('/services/:key/connect', async (req: Request, res: Response) => {
+  const rawKey = String(req.params.key || '').trim();
+  if (!isValidServiceKey(rawKey)) {
+    return res.status(400).json({ success: false, error: `Unknown service key: ${rawKey}` });
+  }
+  const linkUrl = typeof req.body?.linkUrl === 'string' ? req.body.linkUrl.trim() : '';
+
+  if (rawKey === 'redis_cache') {
+    const parsed = parseRedisConnectionUrl(linkUrl);
+    if (!parsed.ok || !parsed.normalizedUrl) {
+      return res.status(400).json({ success: false, error: parsed.error || 'Invalid Redis URL' });
+    }
+    const probe = await optionalRedisCache.connectWithUrl(parsed.normalizedUrl);
+    if (probe.connected) {
+      recordServiceConnectionEvent('success', `Redis Cache connected (${probe.hostLabel})`);
+    } else {
+      recordServiceConnectionEvent('warning', `Redis connect attempt failed: ${probe.error || 'error'}`);
+    }
+    const [health, redis] = await Promise.all([
+      runRealHealthCheck(),
+      optionalRedisCache.getStatusReport(false),
+    ]);
+    return res.json({
+      success: true,
+      serviceKey: rawKey,
+      connected: probe.connected,
+      status: probe.status,
+      detail: probe.connected
+        ? `Connected to ${probe.hostLabel} (${probe.latencyMs ?? 0} ms PING)`
+        : probe.error || 'Redis connection failed',
+      maskedLink: probe.maskedUrl,
+      error: probe.error,
+      health,
+      redis,
+    });
+  }
+
+  if (rawKey === 'cdn_cloudflare') {
+    const parsed = parseCloudflareCdnInput(linkUrl || 'https://gaulecalculator.com');
+    if (!parsed.ok || !parsed.domain || !parsed.normalizedUrl) {
+      return res.status(400).json({ success: false, error: parsed.error || 'Invalid CDN URL' });
+    }
+    const prev = { ...runtimeServiceIntegrations.cdn_cloudflare };
+    runtimeServiceIntegrations.cdn_cloudflare = {
+      disabled: false,
+      customDomain: parsed.domain,
+      customUrl: parsed.normalizedUrl,
+      maskedUrl: parsed.normalizedUrl,
+    };
+    const cdn = await inspectCdnAndSsl(req);
+    const connected = cdn.integrationStatus === 'CONNECTED';
+    if (cdn.dns.status === 'WARNING' && cdn.dns.aRecords.length === 0 && cdn.ssl.status !== 'HEALTHY') {
+      runtimeServiceIntegrations.cdn_cloudflare = prev;
+    }
+    recordServiceConnectionEvent(
+      connected ? 'success' : 'info',
+      `CDN check for ${parsed.domain}: ${cdn.integrationStatus}`
+    );
+    const health = await runRealHealthCheck();
+    return res.json({
+      success: true,
+      serviceKey: rawKey,
+      connected,
+      status: cdn.integrationStatus,
+      detail: cdn.detail,
+      maskedLink: cdn.maskedLink,
+      error: connected ? null : cdn.detail,
+      cdn,
+      health,
+    });
+  }
+
+  if (rawKey === 'firebase_storage') {
+    const fb = getFirebaseRuntimeInfo();
+    const targetInput = linkUrl || (fb.storageBucket ? `gs://${fb.storageBucket}` : '');
+    const parsed = parseStorageBucketFromLink(targetInput);
+    if (!parsed.ok || !parsed.bucket) {
+      return res.status(400).json({ success: false, error: parsed.error || 'Invalid Storage link' });
+    }
+    const prev = { ...runtimeServiceIntegrations.firebase_storage };
+    runtimeServiceIntegrations.firebase_storage = {
+      disabled: false,
+      customBucket: parsed.bucket,
+      maskedUrl: parsed.maskedLink || `gs://${parsed.bucket}`,
+    };
+    const health = await runRealHealthCheck();
+    const svc = health.services.find((s) => s.key === 'firebase_storage')!;
+    const connected = svc.status === 'CONNECTED' || svc.status === 'HEALTHY';
+    if (!connected && linkUrl && prev.customBucket !== parsed.bucket) {
+      // Keep error truthful; revert custom bucket override if 404/error and admin pasted non-working bucket
+      runtimeServiceIntegrations.firebase_storage = prev;
+    }
+    recordServiceConnectionEvent(
+      connected ? 'success' : 'warning',
+      `Firebase Storage check (${parsed.bucket}): ${svc.status}`
+    );
+    return res.json({
+      success: true,
+      serviceKey: rawKey,
+      connected,
+      status: svc.status,
+      detail: svc.detail,
+      maskedLink: svc.maskedLink,
+      error: connected ? null : svc.detail,
+      health,
+    });
+  }
+
+  if (rawKey === 'cloud_functions') {
+    const parsed = parseHttpsProbeUrl(linkUrl, 'Cloud Functions');
+    if (!parsed.ok || !parsed.normalizedUrl) {
+      return res.status(400).json({ success: false, error: parsed.error || 'Invalid Cloud Functions URL' });
+    }
+    const prev = { ...runtimeServiceIntegrations.cloud_functions };
+    runtimeServiceIntegrations.cloud_functions = {
+      disabled: false,
+      customBaseUrl: parsed.normalizedUrl,
+      maskedUrl: parsed.maskedUrl || maskConnectionUrl(parsed.normalizedUrl),
+    };
+    const health = await runRealHealthCheck();
+    const svc = health.services.find((s) => s.key === 'cloud_functions')!;
+    const connected = svc.status === 'CONNECTED' || svc.status === 'HEALTHY';
+    if (!connected) {
+      runtimeServiceIntegrations.cloud_functions = prev;
+    }
+    recordServiceConnectionEvent(
+      connected ? 'success' : 'warning',
+      `Cloud Functions check: ${svc.status}`
+    );
+    return res.json({
+      success: true,
+      serviceKey: rawKey,
+      connected,
+      status: svc.status,
+      detail: svc.detail,
+      maskedLink: connected ? svc.maskedLink : prev.maskedUrl,
+      error: connected ? null : svc.detail,
+      health: connected ? health : await runRealHealthCheck(),
+    });
+  }
+
+  if (rawKey === 'firestore') {
+    if (linkUrl) {
+      const parsed = parseFirestoreConnectionInput(linkUrl);
+      if (!parsed.ok || !parsed.databaseId) {
+        return res.status(400).json({ success: false, error: parsed.error || 'Invalid Firestore link' });
+      }
+      runtimeServiceIntegrations.firestore = {
+        disabled: false,
+        customProjectId: parsed.projectId || null,
+        customDatabaseId: parsed.databaseId,
+        maskedUrl: parsed.maskedLink || parsed.databaseId,
+      };
+    } else {
+      runtimeServiceIntegrations.firestore.disabled = false;
+    }
+    const health = await runRealHealthCheck();
+    const svc = health.services.find((s) => s.key === 'firestore')!;
+    const connected = svc.status === 'CONNECTED' || svc.status === 'HEALTHY';
+    recordServiceConnectionEvent(
+      connected ? 'success' : 'warning',
+      `Cloud Firestore status: ${svc.status}`
+    );
+    return res.json({
+      success: true,
+      serviceKey: rawKey,
+      connected,
+      status: svc.status,
+      detail: svc.detail,
+      maskedLink: svc.maskedLink,
+      error: connected ? null : svc.detail,
+      health,
+    });
+  }
+
+  if (rawKey === 'firebase_auth') {
+    if (linkUrl) {
+      const parsed = parseHttpsProbeUrl(linkUrl, 'Firebase Auth Domain');
+      if (!parsed.ok || !parsed.normalizedUrl) {
+        return res.status(400).json({ success: false, error: parsed.error || 'Invalid Auth domain URL' });
+      }
+      runtimeServiceIntegrations.firebase_auth = {
+        disabled: false,
+        customAuthDomainUrl: parsed.normalizedUrl,
+        maskedUrl: parsed.maskedUrl || maskConnectionUrl(parsed.normalizedUrl),
+      };
+    } else {
+      runtimeServiceIntegrations.firebase_auth.disabled = false;
+    }
+    const health = await runRealHealthCheck();
+    const svc = health.services.find((s) => s.key === 'firebase_auth')!;
+    const connected = svc.status === 'CONNECTED' || svc.status === 'HEALTHY';
+    recordServiceConnectionEvent(
+      connected ? 'success' : 'warning',
+      `Firebase Auth status: ${svc.status}`
+    );
+    return res.json({
+      success: true,
+      serviceKey: rawKey,
+      connected,
+      status: svc.status,
+      detail: svc.detail,
+      maskedLink: svc.maskedLink,
+      error: connected ? null : svc.detail,
+      health,
+    });
+  }
+
+  if (rawKey === 'website_api') {
+    if (linkUrl) {
+      const parsed = parseHttpsProbeUrl(linkUrl, 'Website API Health');
+      if (!parsed.ok || !parsed.normalizedUrl) {
+        return res.status(400).json({ success: false, error: parsed.error || 'Invalid Website API URL' });
+      }
+      runtimeServiceIntegrations.website_api = {
+        disabled: false,
+        customProbeUrl: parsed.normalizedUrl,
+        maskedUrl: parsed.maskedUrl || maskConnectionUrl(parsed.normalizedUrl),
+      };
+    } else {
+      runtimeServiceIntegrations.website_api = {
+        disabled: false,
+        customProbeUrl: null,
+        maskedUrl: null,
+      };
+    }
+    const health = await runRealHealthCheck();
+    const svc = health.services.find((s) => s.key === 'website_api')!;
+    const connected = svc.status === 'CONNECTED' || svc.status === 'HEALTHY';
+    recordServiceConnectionEvent(
+      connected ? 'success' : 'warning',
+      `Website & Express API status: ${svc.status}`
+    );
+    return res.json({
+      success: true,
+      serviceKey: rawKey,
+      connected,
+      status: svc.status,
+      detail: svc.detail,
+      maskedLink: svc.maskedLink,
+      error: connected ? null : svc.detail,
+      health,
+    });
+  }
+
+  // background_sync
+  if (linkUrl) {
+    const parsed = parseHttpsProbeUrl(linkUrl, 'Background Sync');
+    if (!parsed.ok || !parsed.normalizedUrl) {
+      return res.status(400).json({ success: false, error: parsed.error || 'Invalid Sync URL' });
+    }
+    runtimeServiceIntegrations.background_sync = {
+      disabled: false,
+      customSyncUrl: parsed.normalizedUrl,
+      maskedUrl: parsed.maskedUrl || maskConnectionUrl(parsed.normalizedUrl),
+    };
+  } else {
+    runtimeServiceIntegrations.background_sync = {
+      disabled: false,
+      customSyncUrl: null,
+      maskedUrl: null,
+    };
+  }
+  const health = await runRealHealthCheck();
+  const svc = health.services.find((s) => s.key === 'background_sync')!;
+  const connected = svc.status === 'CONNECTED' || svc.status === 'HEALTHY';
+  recordServiceConnectionEvent(
+    connected ? 'success' : 'info',
+    `Background Sync status: ${svc.status}`
+  );
+  return res.json({
+    success: true,
+    serviceKey: rawKey,
+    connected,
+    status: svc.status,
+    detail: svc.detail,
+    maskedLink: svc.maskedLink,
+    error: connected || svc.status === 'PENDING' ? null : svc.detail,
+    health,
+  });
+});
+
+systemManagementAdminRouter.post('/services/:key/disconnect', async (req: Request, res: Response) => {
+  const rawKey = String(req.params.key || '').trim();
+  if (!isValidServiceKey(rawKey)) {
+    return res.status(400).json({ success: false, error: `Unknown service key: ${rawKey}` });
+  }
+
+  if (rawKey === 'redis_cache') {
+    optionalRedisCache.disconnect();
+  } else if (rawKey === 'cdn_cloudflare') {
+    runtimeServiceIntegrations.cdn_cloudflare = {
+      disabled: true,
+      customDomain: null,
+      customUrl: null,
+      maskedUrl: null,
+    };
+  } else if (rawKey === 'cloud_functions') {
+    runtimeServiceIntegrations.cloud_functions = {
+      disabled: true,
+      customBaseUrl: null,
+      maskedUrl: null,
+    };
+  } else if (rawKey === 'firebase_storage') {
+    runtimeServiceIntegrations.firebase_storage = {
+      disabled: true,
+      customBucket: null,
+      maskedUrl: null,
+    };
+  } else if (rawKey === 'firestore') {
+    runtimeServiceIntegrations.firestore = {
+      disabled: true,
+      customProjectId: null,
+      customDatabaseId: null,
+      maskedUrl: null,
+    };
+  } else if (rawKey === 'firebase_auth') {
+    runtimeServiceIntegrations.firebase_auth = {
+      disabled: true,
+      customAuthDomainUrl: null,
+      maskedUrl: null,
+    };
+  } else if (rawKey === 'website_api') {
+    runtimeServiceIntegrations.website_api = {
+      disabled: true,
+      customProbeUrl: null,
+      maskedUrl: null,
+    };
+  } else if (rawKey === 'background_sync') {
+    runtimeServiceIntegrations.background_sync = {
+      disabled: true,
+      customSyncUrl: null,
+      maskedUrl: null,
+    };
+  }
+
+  const meta = getServiceSetupMetadata(rawKey);
+  recordServiceConnectionEvent('warning', `${meta.title} disconnected by Admin`);
+
+  const [health, cdn, redis] = await Promise.all([
+    runRealHealthCheck(),
+    inspectCdnAndSsl(req),
+    optionalRedisCache.getStatusReport(false),
+  ]);
+
+  const status =
+    rawKey === 'cdn_cloudflare'
+      ? cdn.integrationStatus
+      : rawKey === 'redis_cache'
+      ? redis.status
+      : health.services.find((s) => s.key === rawKey)?.status || 'DISABLED';
+
+  return res.json({
+    success: true,
+    disconnected: true,
+    serviceKey: rawKey,
+    status,
+    health,
+    cdn,
+    redis,
+  });
+});
+
