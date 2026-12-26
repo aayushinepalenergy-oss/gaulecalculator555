@@ -158,14 +158,68 @@ const MAX_ERROR_REPORTS = 200;
 const MAX_API_LATENCY_SAMPLES = 400;
 const MAX_PERF_SNAPSHOTS = 100;
 
+export interface RepairTelemetryIngestInput {
+  category: string;
+  appCategory?: string;
+  severity: string;
+  code: string;
+  message: string;
+  source: string;
+  platform: 'web' | 'android' | 'server';
+  appVersion: string;
+  httpStatus?: number | null;
+  endpointPath?: string;
+  method?: string;
+  moduleHint?: string;
+  toolHint?: string;
+  stackSnippet?: string;
+  syncPendingCount?: number | null;
+  syncFailedCount?: number | null;
+}
+
+type RepairErrorSink = (input: RepairTelemetryIngestInput) => void;
+let repairErrorSink: RepairErrorSink | null = null;
+
+export function registerRepairErrorSink(sink: RepairErrorSink | null): void {
+  repairErrorSink = sink;
+}
+
 const errorReports: SystemErrorReport[] = [];
 const apiLatencySamples: ApiLatencySample[] = [];
 const clientPerfSnapshots: ClientPerformanceSnapshot[] = [];
+const httpStatusCounts: Record<string, number> = {
+  '400': 0,
+  '401': 0,
+  '403': 0,
+  '404': 0,
+  '408': 0,
+  '429': 0,
+  '500': 0,
+  '502': 0,
+  '503': 0,
+  '504': 0,
+  '5xx_other': 0,
+};
 let totalApiRequestsObserved = 0;
 let totalApiErrorsObserved = 0;
 let lastSuccessfulHealthCheckAt: number | null = null;
 let missingIndexErrorCount = 0;
 const missingIndexDetails: Array<{ timestamp: number; message: string; source: string }> = [];
+
+export function getSystemTelemetrySnapshot() {
+  return {
+    totalApiRequestsObserved,
+    totalApiErrorsObserved,
+    httpStatusCounts: { ...httpStatusCounts },
+    apiLatencySamples: [...apiLatencySamples],
+    clientPerfSnapshots: [...clientPerfSnapshots],
+    errorReports: [...errorReports],
+    missingIndexErrorCount,
+    missingIndexDetails: [...missingIndexDetails],
+    lastSuccessfulHealthCheckAt,
+    cachedPackageAudit: cachedPackageAudit ? { ...cachedPackageAudit } : null,
+  };
+}
 
 let cachedServerFlags: ServerFeatureFlagState = {
   disabledToolIds: [],
@@ -204,8 +258,10 @@ function telemetryRateLimit(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
+const TRACKED_CLIENT_HTTP_ERRORS = new Set([400, 401, 403, 404, 408, 429]);
+
 /**
- * Middleware mounted on Express app to record real API response times and 5xx errors.
+ * Middleware mounted on Express app to record real API response times and HTTP 400/401/403/404/408/429 & 5xx errors.
  */
 export function apiTelemetryMiddleware(req: Request, res: Response, next: NextFunction) {
   if (!req.path.startsWith('/api/')) {
@@ -214,23 +270,51 @@ export function apiTelemetryMiddleware(req: Request, res: Response, next: NextFu
   const start = performance.now();
   res.on('finish', () => {
     const durationMs = Math.round((performance.now() - start) * 100) / 100;
+    const cleanPath = req.path.split('?')[0].slice(0, 100);
+    const status = res.statusCode;
     totalApiRequestsObserved += 1;
-    if (res.statusCode >= 500) {
-      totalApiErrorsObserved += 1;
+
+    if ((TRACKED_CLIENT_HTTP_ERRORS.has(status) || status >= 500) && !res.locals.skipBackendFaultTelemetry) {
+      const bucketKey =
+        status >= 500
+          ? status === 500 || status === 502 || status === 503 || status === 504
+            ? String(status)
+            : '5xx_other'
+          : String(status);
+      httpStatusCounts[bucketKey] = (httpStatusCounts[bucketKey] || 0) + 1;
+
+      if (status >= 500) {
+        totalApiErrorsObserved += 1;
+      }
+
+      const category = status === 401 || status === 403 ? 'auth' : 'api';
+      const severity =
+        status >= 500
+          ? status === 503
+            ? 'critical'
+            : 'high'
+          : status === 401 || status === 403 || status === 429
+          ? 'medium'
+          : 'low';
+
       recordSystemErrorInternal({
-        category: 'api',
-        severity: 'high',
-        code: `HTTP_${res.statusCode}`,
-        message: `Server API error on ${req.method} ${req.path} (HTTP ${res.statusCode})`,
-        source: 'express_api',
+        category,
+        severity,
+        code: `HTTP_${status}`,
+        message: `Express API ${req.method} ${cleanPath} returned HTTP ${status}`,
+        source: `express_api:${req.method}:${cleanPath}`,
         platform: 'server',
         appVersion: '2.5.0',
+        httpStatus: status,
+        endpointPath: cleanPath,
+        method: req.method,
       });
     }
+
     apiLatencySamples.push({
-      path: req.path.split('?')[0].slice(0, 100),
+      path: cleanPath,
       method: req.method,
-      statusCode: res.statusCode,
+      statusCode: status,
       durationMs,
       timestamp: Date.now(),
     });
@@ -243,12 +327,21 @@ export function apiTelemetryMiddleware(req: Request, res: Response, next: NextFu
 
 export function recordSystemErrorInternal(input: {
   category?: string;
+  appCategory?: string;
   severity?: string;
   code?: string;
   message?: string;
   source?: string;
   platform?: string;
   appVersion?: string;
+  httpStatus?: number | null;
+  endpointPath?: string;
+  method?: string;
+  moduleHint?: string;
+  toolHint?: string;
+  stackSnippet?: string;
+  syncPendingCount?: number | null;
+  syncFailedCount?: number | null;
 }): SystemErrorReport {
   const validCategories: SystemErrorCategory[] = [
     'app',
@@ -269,7 +362,7 @@ export function recordSystemErrorInternal(input: {
 
   const code = redactTelemetryText(input.code || 'UNKNOWN', 48);
   const message = redactTelemetryText(input.message || 'Diagnostic event recorded', 280);
-  const source = redactTelemetryText(input.source || 'client', 64);
+  const source = redactTelemetryText(input.source || 'client', 80);
   const platform: 'web' | 'android' | 'server' =
     input.platform === 'android' ? 'android' : input.platform === 'server' ? 'server' : 'web';
   const appVersion = redactTelemetryText(input.appVersion || '2.5.0', 24);
@@ -280,6 +373,31 @@ export function recordSystemErrorInternal(input: {
     missingIndexErrorCount += 1;
     missingIndexDetails.unshift({ timestamp: now, message, source });
     if (missingIndexDetails.length > 25) missingIndexDetails.length = 25;
+  }
+
+  if (repairErrorSink) {
+    try {
+      repairErrorSink({
+        category,
+        appCategory: input.appCategory,
+        severity,
+        code,
+        message,
+        source,
+        platform,
+        appVersion,
+        httpStatus: input.httpStatus ?? null,
+        endpointPath: input.endpointPath,
+        method: input.method,
+        moduleHint: input.moduleHint,
+        toolHint: input.toolHint,
+        stackSnippet: input.stackSnippet ? redactTelemetryText(input.stackSnippet, 280) : undefined,
+        syncPendingCount: input.syncPendingCount ?? null,
+        syncFailedCount: input.syncFailedCount ?? null,
+      });
+    } catch {
+      // Never let repair sink interfere with telemetry response
+    }
   }
 
   const fingerprint = `${category}::${code}::${source}::${message.slice(0, 90)}`;
@@ -327,12 +445,19 @@ telemetryApiRouter.post('/errors', (req: Request, res: Response) => {
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const report = recordSystemErrorInternal({
     category: body.category,
+    appCategory: typeof body.appCategory === 'string' ? body.appCategory : undefined,
     severity: body.severity,
     code: body.code,
     message: body.message,
     source: body.source,
     platform: body.platform === 'android' ? 'android' : 'web',
     appVersion: body.appVersion,
+    httpStatus: typeof body.httpStatus === 'number' ? body.httpStatus : null,
+    moduleHint: typeof body.moduleHint === 'string' ? body.moduleHint : undefined,
+    toolHint: typeof body.toolHint === 'string' ? body.toolHint : undefined,
+    stackSnippet: typeof body.stackSnippet === 'string' ? body.stackSnippet : undefined,
+    syncPendingCount: typeof body.syncPendingCount === 'number' ? body.syncPendingCount : null,
+    syncFailedCount: typeof body.syncFailedCount === 'number' ? body.syncFailedCount : null,
   });
   res.status(201).json({
     success: true,
@@ -487,7 +612,7 @@ async function probeHttpEndpoint(
   }
 }
 
-async function runRealHealthCheck() {
+export async function runRealHealthCheck() {
   const checkedAt = Date.now();
   const fb = getFirebaseRuntimeInfo();
 
@@ -947,7 +1072,7 @@ let cachedPackageAudit: {
   auditError: string | null;
 } | null = null;
 
-async function inspectPackages(runLiveNpmCheck = false) {
+export async function inspectPackages(runLiveNpmCheck = false) {
   const pkgPath = path.resolve(process.cwd(), 'package.json');
   const lockPath = path.resolve(process.cwd(), 'package-lock.json');
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
@@ -1046,7 +1171,7 @@ async function inspectPackages(runLiveNpmCheck = false) {
   };
 }
 
-function inspectDatabaseIndexes() {
+export function inspectDatabaseIndexes() {
   const idxPath = path.resolve(process.cwd(), 'firestore.indexes.json');
   let indexes: any[] = [];
   let validJson = false;
@@ -1204,7 +1329,9 @@ systemManagementAdminRouter.get('/overview', async (req: Request, res: Response)
       open: openErrors,
       resolved: resolvedErrors,
       critical: criticalErrors,
+      latestOpenError: errorReports.find((e) => e.status !== 'resolved') || null,
     },
+    httpStatusCounts: { ...httpStatusCounts },
     performanceSummary: {
       uptimeSeconds: Math.round(process.uptime()),
       heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,

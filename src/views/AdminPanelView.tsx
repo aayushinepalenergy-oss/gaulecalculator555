@@ -46,6 +46,7 @@ import {
   X,
   ArrowLeft,
   Calendar,
+  Bot,
 } from 'lucide-react';
 import { collection } from 'firebase/firestore';
 import { db } from '../firebase/config';
@@ -75,6 +76,7 @@ import { AdMobAdsManagerTab } from '../components/admin/AdMobAdsManagerTab';
 import { DirectAdsManagerTab } from '../components/admin/DirectAdsManagerTab';
 import { SystemManagementTab, SystemModuleId } from '../components/admin/SystemManagementTab';
 import { FeedbackManagementTab } from '../components/admin/FeedbackManagementTab';
+import { AiRepairAssistantTab } from '../components/admin/AiRepairAssistantTab';
 
 // Preserved non-private governance collection accessor
 export const getAccountGovernanceCollection = () => collection(db, 'account_governance');
@@ -91,6 +93,7 @@ interface AdminPanelViewProps {
 
 type AdminTab =
   | 'system'
+  | 'ai_repair'
   | 'feedback'
   | 'branding'
   | 'admob'
@@ -130,6 +133,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     activeToday: number | null;
   }>({ totalUsers: null, activeToday: null });
   const [openErrorBadge, setOpenErrorBadge] = useState<number>(0);
+  const [repairUnreadBadge, setRepairUnreadBadge] = useState<number>(0);
   const [firebaseConnected, setFirebaseConnected] = useState<boolean>(true);
 
   // Calendar Backup & Audit State
@@ -629,6 +633,31 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               </button>
             );
           })}
+        </div>
+
+        <div className="space-y-1 pt-2 border-t border-slate-800/80">
+          <p className="px-3 pb-1 text-[10px] font-extrabold uppercase tracking-wider text-indigo-400">
+            AI Maintenance
+          </p>
+          <button
+            type="button"
+            onClick={() => handleSelectAdminTab('ai_repair')}
+            className={`w-full px-3 py-2.5 rounded-xl text-xs font-extrabold flex items-center justify-between gap-2 transition cursor-pointer ${
+              activeTab === 'ai_repair'
+                ? 'bg-gradient-to-r from-indigo-600 to-blue-600 text-white shadow-md shadow-indigo-950/50'
+                : 'bg-indigo-500/10 border border-indigo-500/25 text-indigo-200 hover:bg-indigo-500/20 hover:text-white'
+            }`}
+          >
+            <span className="flex items-center gap-2.5 min-w-0">
+              <Bot className="w-4 h-4 shrink-0 text-amber-300" />
+              <span className="truncate">AI REPAIR ASSISTANT</span>
+            </span>
+            {repairUnreadBadge > 0 && (
+              <span className="px-1.5 py-0.5 rounded-md bg-rose-600 text-white text-[10px] font-extrabold tabular-nums shrink-0">
+                {repairUnreadBadge}
+              </span>
+            )}
+          </button>
         </div>
 
         <div className="space-y-1 pt-2 border-t border-slate-800/80">
@@ -1290,6 +1319,15 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
           {activeTab === 'feedback' && (
             <FeedbackManagementTab language={language} showToast={showToast} />
+          )}
+
+          {activeTab === 'ai_repair' && (
+            <AiRepairAssistantTab
+              language={language}
+              adminUid={adminActor.uid}
+              showToast={showToast}
+              onUnreadCountSync={setRepairUnreadBadge}
+            />
           )}
         </div>
 

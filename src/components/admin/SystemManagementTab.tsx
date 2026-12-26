@@ -48,6 +48,7 @@ import {
   Zap,
   Plug,
   Link2,
+  Bot,
 } from 'lucide-react';
 import { Language, ProtectedAppConfig, SecurityLogEntry, ToolCategory } from '../../types';
 import { adminRoleManager } from '../../utils/adminRoleManager';
@@ -99,7 +100,16 @@ interface SystemManagementTabProps {
   activeSubTab?: SystemModuleId;
   onSelectSubTab?: (id: SystemModuleId) => void;
   onNavigateAdminTab?: (
-    tab: 'branding' | 'accounts' | 'feedback' | 'admob' | 'direct_ads' | 'backups' | 'security' | 'audit'
+    tab:
+      | 'ai_repair'
+      | 'branding'
+      | 'accounts'
+      | 'feedback'
+      | 'admob'
+      | 'direct_ads'
+      | 'backups'
+      | 'security'
+      | 'audit'
   ) => void;
   userSummary?: { totalUsers: number | null; activeToday: number | null };
   securityLogs?: SecurityLogEntry[];
@@ -162,11 +172,20 @@ async function fetchAdminSystemJson<T = any>(
     parsed = null;
   }
   if (!resp.ok) {
+    const rawErr = parsed?.error;
+    const errText =
+      typeof rawErr === 'string'
+        ? rawErr
+        : typeof rawErr?.message === 'string'
+        ? rawErr.message
+        : typeof parsed?.message === 'string'
+        ? parsed.message
+        : `HTTP ${resp.status}`;
     return {
       ok: false,
       status: resp.status,
       data: parsed,
-      error: parsed?.error || `HTTP ${resp.status}`,
+      error: errText,
     };
   }
   return { ok: true, status: resp.status, data: parsed };
@@ -217,6 +236,9 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
   const [toolSearchQuery, setToolSearchQuery] = useState('');
   const [toolCategoryFilter, setToolCategoryFilter] = useState<ToolCategory>('all');
 
+  const onOverviewSyncRef = React.useRef(onOverviewSync);
+  onOverviewSyncRef.current = onOverviewSync;
+
   useEffect(() => {
     return appConfigManager.subscribe(setAppConfig);
   }, []);
@@ -228,7 +250,7 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
       try {
         if (target === 'overview') {
           const res = await fetchAdminSystemJson('/overview');
-          if (!res.ok) setAuthError(res.error || 'Failed to load overview');
+          if (!res.ok) setAuthError(typeof res.error === 'string' ? res.error : 'Failed to load overview');
           else {
             setOverview(res.data);
             const openErrors = Number(res.data?.errorSummary?.open ?? 0);
@@ -241,7 +263,7 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
                 (s.key === 'firebase_auth' || s.key === 'firestore' || s.key === 'firestore_db') &&
                 (s.status === 'HEALTHY' || s.status === 'CONNECTED')
             );
-            onOverviewSync?.({
+            onOverviewSyncRef.current?.({
               openErrors,
               overallHealth,
               firebaseConnected: fbConnected,
@@ -296,7 +318,7 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
         setLoading(false);
       }
     },
-    [errorCatFilter, errorStatusFilter, onOverviewSync]
+    [errorCatFilter, errorStatusFilter]
   );
 
   useEffect(() => {
@@ -1004,7 +1026,7 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
             </button>
           </div>
 
-          {/* Row 2: Usage/Latency Telemetry Chart + Real System Status Panel */}
+          {/* Row 2: Real-Time System Performance (Circular Gauge + Latency Chart) & Server/Service Status */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
             {/* App Usage & API Telemetry Overview */}
             <div className="xl:col-span-7 admin-glass-card rounded-2xl p-4 flex flex-col justify-between gap-3">
@@ -1015,7 +1037,7 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
                   </div>
                   <div>
                     <h3 className="text-sm font-extrabold text-white">
-                      App Telemetry &amp; API Overview
+                      Real-Time System Performance
                     </h3>
                     <p className="text-[11px] text-slate-400 tabular-nums">
                       {overview?.performanceSummary?.totalRequests ?? 0} API requests observed · Avg{' '}
@@ -1050,78 +1072,142 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
               </div>
 
               {chartWindow === 'live' && (
-                <div className="rounded-xl bg-[#070E1D] border border-slate-800/80 p-3">
-                  {latencyChart.points.length > 0 ? (
-                    <>
-                      <div className="flex items-center justify-between text-[11px] text-slate-400 mb-2 tabular-nums">
-                        <span>Recent API Response Latency (ms)</span>
-                        <span className="text-sky-300 font-bold">
-                          Peak {latencyChart.maxMs} ms · Avg {latencyChart.avgMs ?? '—'} ms
-                        </span>
-                      </div>
-                      <svg
-                        viewBox="0 0 560 170"
-                        className="w-full h-40 overflow-visible"
-                        role="img"
-                        aria-label="Real API response latency chart"
-                      >
-                        <defs>
-                          <linearGradient id="latFill" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="0%" stopColor="#38BDF8" stopOpacity="0.35" />
-                            <stop offset="100%" stopColor="#38BDF8" stopOpacity="0" />
-                          </linearGradient>
-                        </defs>
-                        {[0.25, 0.5, 0.75, 1].map((frac) => {
-                          const y = 18 + frac * (170 - 36);
-                          return (
-                            <line
-                              key={frac}
-                              x1="18"
-                              y1={y}
-                              x2="542"
-                              y2={y}
-                              stroke="rgba(148,163,184,0.14)"
-                              strokeDasharray="3 3"
-                            />
-                          );
-                        })}
-                        <path d={latencyChart.areaPath} fill="url(#latFill)" />
-                        <polyline
+                <div className="rounded-xl bg-[#070E1D] border border-slate-800/80 p-3.5 grid grid-cols-1 sm:grid-cols-12 gap-4 items-center">
+                  {/* Circular Radial Performance / Health Ring */}
+                  <div className="sm:col-span-4 flex flex-col items-center justify-center py-1 border-b sm:border-b-0 sm:border-r border-slate-800/80">
+                    <div className="relative w-28 h-28 flex items-center justify-center">
+                      <svg viewBox="0 0 100 100" className="w-full h-full -rotate-90">
+                        <circle
+                          cx="50"
+                          cy="50"
+                          r="40"
                           fill="none"
-                          stroke="#38BDF8"
-                          strokeWidth="2.5"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          points={latencyChart.polyline}
+                          stroke="rgba(148,163,184,0.16)"
+                          strokeWidth="8"
                         />
-                        {latencyChart.points.map((pt, idx) => (
-                          <g key={idx}>
-                            <circle
-                              cx={pt.x}
-                              cy={pt.y}
-                              r="4"
-                              fill="#0B1426"
-                              stroke={pt.statusCode >= 500 ? '#F43F5E' : '#38BDF8'}
-                              strokeWidth="2.2"
-                            />
-                          </g>
-                        ))}
+                        <circle
+                          cx="50"
+                          cy="50"
+                          r="40"
+                          fill="none"
+                          stroke={
+                            (healthPercent ?? 0) >= 80
+                              ? '#22C55E'
+                              : (healthPercent ?? 0) >= 50
+                              ? '#F59E0B'
+                              : '#F43F5E'
+                          }
+                          strokeWidth="8"
+                          strokeLinecap="round"
+                          strokeDasharray={`${2 * Math.PI * 40}`}
+                          strokeDashoffset={`${
+                            2 * Math.PI * 40 * (1 - Math.max(0, Math.min(100, healthPercent ?? 0)) / 100)
+                          }`}
+                        />
                       </svg>
-                    </>
-                  ) : (
-                    <div className="h-40 flex flex-col items-center justify-center text-center gap-2">
-                      <p className="text-xs font-semibold text-slate-400">
-                        No API latency samples recorded in this session yet.
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => void loadModuleData('overview')}
-                        className="px-3 py-1.5 rounded-xl bg-blue-600/25 border border-blue-400/35 text-sky-200 text-[11px] font-bold cursor-pointer"
-                      >
-                        Capture Live Probe
-                      </button>
+                      <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
+                        <span className="text-xl font-extrabold text-white tabular-nums">
+                          {healthPercent !== null ? `${healthPercent}%` : '—'}
+                        </span>
+                        <span className="text-[10px] font-semibold text-slate-400">Performance</span>
+                      </div>
                     </div>
-                  )}
+                    <span
+                      className={`mt-1 text-[11px] font-bold flex items-center gap-1 ${
+                        (healthPercent ?? 0) >= 80
+                          ? 'text-emerald-400'
+                          : (healthPercent ?? 0) >= 50
+                          ? 'text-amber-300'
+                          : 'text-rose-400'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-3 h-3" />
+                      <span>
+                        {healthPercent === null
+                          ? 'Checking…'
+                          : healthPercent >= 80
+                          ? 'Excellent'
+                          : healthPercent >= 50
+                          ? 'Fair'
+                          : 'Attention'}
+                      </span>
+                    </span>
+                  </div>
+
+                  {/* Live Latency Line Chart */}
+                  <div className="sm:col-span-8">
+                    {latencyChart.points.length > 0 ? (
+                      <>
+                        <div className="flex items-center justify-between text-[11px] text-slate-400 mb-2 tabular-nums">
+                          <span>Recent API Latency (ms)</span>
+                          <span className="text-sky-300 font-bold">
+                            Peak {latencyChart.maxMs} ms · Avg {latencyChart.avgMs ?? '—'} ms
+                          </span>
+                        </div>
+                        <svg
+                          viewBox="0 0 560 170"
+                          className="w-full h-36 overflow-visible"
+                          role="img"
+                          aria-label="Real API response latency chart"
+                        >
+                          <defs>
+                            <linearGradient id="latFill" x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="0%" stopColor="#38BDF8" stopOpacity="0.35" />
+                              <stop offset="100%" stopColor="#38BDF8" stopOpacity="0" />
+                            </linearGradient>
+                          </defs>
+                          {[0.25, 0.5, 0.75, 1].map((frac) => {
+                            const y = 18 + frac * (170 - 36);
+                            return (
+                              <line
+                                key={frac}
+                                x1="18"
+                                y1={y}
+                                x2="542"
+                                y2={y}
+                                stroke="rgba(148,163,184,0.14)"
+                                strokeDasharray="3 3"
+                              />
+                            );
+                          })}
+                          <path d={latencyChart.areaPath} fill="url(#latFill)" />
+                          <polyline
+                            fill="none"
+                            stroke="#38BDF8"
+                            strokeWidth="2.5"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            points={latencyChart.polyline}
+                          />
+                          {latencyChart.points.map((pt, idx) => (
+                            <g key={idx}>
+                              <circle
+                                cx={pt.x}
+                                cy={pt.y}
+                                r="4"
+                                fill="#0B1426"
+                                stroke={pt.statusCode >= 500 ? '#F43F5E' : '#38BDF8'}
+                                strokeWidth="2.2"
+                              />
+                            </g>
+                          ))}
+                        </svg>
+                      </>
+                    ) : (
+                      <div className="h-36 flex flex-col items-center justify-center text-center gap-2">
+                        <p className="text-xs font-semibold text-slate-400">
+                          No API latency samples recorded in this session yet.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => void loadModuleData('overview')}
+                          className="px-3 py-1.5 rounded-xl bg-blue-600/25 border border-blue-400/35 text-sky-200 text-[11px] font-bold cursor-pointer"
+                        >
+                          Capture Live Probe
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -1172,24 +1258,68 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
               )}
             </div>
 
-            {/* Real System Status Panel */}
+            {/* Live Server Status & Clickable Service Links Panel */}
             <div className="xl:col-span-5 admin-glass-card rounded-2xl p-4 flex flex-col justify-between gap-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <div className="w-8 h-8 rounded-xl bg-emerald-500/15 border border-emerald-400/25 flex items-center justify-center text-emerald-400">
-                    <HeartPulse className="w-4 h-4" />
+                    <Server className="w-4 h-4" />
                   </div>
                   <div>
-                    <h3 className="text-sm font-extrabold text-white">System Status</h3>
+                    <h3 className="text-sm font-extrabold text-white">Server Status</h3>
                     <p className="text-[10px] text-slate-400">
-                      Click any service to connect, paste link, or disconnect
+                      Live Express API &amp; connected infrastructure probes
                     </p>
                   </div>
                 </div>
-                <StatusBadge status={overview?.statuses?.health || 'PENDING'} />
+                <StatusBadge
+                  status={
+                    (overview?.performanceSummary?.total5xx ?? 0) > 0 ||
+                    (overview?.errorSummary?.critical ?? 0) > 0
+                      ? 'ERROR'
+                      : overview?.statuses?.health || 'PENDING'
+                  }
+                />
               </div>
 
-              <div className="divide-y divide-slate-800/80 text-xs">
+              {/* Express Server Runtime Summary Rows (Matches Reference Screenshot Table) */}
+              <div className="rounded-xl bg-[#070E1D] border border-slate-800/80 px-3 divide-y divide-slate-800/70 text-[11px]">
+                <div className="py-2 flex items-center justify-between gap-2">
+                  <span className="text-slate-300 font-semibold">Express API Server</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-md font-extrabold ${
+                      (overview?.performanceSummary?.total5xx ?? 0) > 0
+                        ? 'bg-rose-500/20 text-rose-300'
+                        : 'bg-emerald-500/20 text-emerald-300'
+                    }`}
+                  >
+                    {(overview?.performanceSummary?.total5xx ?? 0) > 0 ? 'Degraded' : 'Healthy'}
+                  </span>
+                </div>
+                <div className="py-2 flex items-center justify-between gap-2">
+                  <span className="text-slate-300 font-semibold">HTTP 503 / 5xx Count</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-md font-mono font-bold tabular-nums ${
+                      (overview?.httpStatusCounts?.['503'] ?? 0) > 0 ||
+                      (overview?.performanceSummary?.total5xx ?? 0) > 0
+                        ? 'bg-rose-500/20 text-rose-300'
+                        : 'bg-slate-800 text-slate-300'
+                    }`}
+                  >
+                    503: {overview?.httpStatusCounts?.['503'] ?? 0} · 5xx:{' '}
+                    {overview?.performanceSummary?.total5xx ?? 0}
+                  </span>
+                </div>
+                <div className="py-2 flex items-center justify-between gap-2">
+                  <span className="text-slate-300 font-semibold">Latest Open Error</span>
+                  <span className="font-mono text-sky-300 truncate max-w-[180px]">
+                    {overview?.errorSummary?.latestOpenError?.code || 'None'}
+                  </span>
+                </div>
+              </div>
+
+              {/* Real Interactive Connected Services Rows */}
+              <div className="divide-y divide-slate-800/80 text-xs max-h-44 overflow-y-auto pr-1">
                 {overview ? (
                   systemStatusRows.map((row) => {
                     const stUpper = String(row.status || '').toUpperCase();
@@ -1207,7 +1337,7 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
                             playTapSound();
                             setSelectedServiceKey(row.key);
                           }}
-                          className="w-full py-2 px-2 -mx-1 rounded-xl hover:bg-slate-800/65 flex items-center justify-between gap-2 text-left transition cursor-pointer group"
+                          className="w-full py-1.5 px-2 -mx-1 rounded-xl hover:bg-slate-800/65 flex items-center justify-between gap-2 text-left transition cursor-pointer group"
                         >
                           <div className="min-w-0">
                             <p className="font-bold text-slate-200 group-hover:text-white truncate">
@@ -1236,37 +1366,178 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
                     );
                   })
                 ) : (
-                  <p className="py-6 text-center text-slate-400">Probing live services…</p>
+                  <p className="py-4 text-center text-slate-400">Probing live services…</p>
                 )}
               </div>
 
-              <div className="rounded-xl bg-[#070E1D] border border-slate-800/80 p-3 space-y-1.5">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-bold text-slate-300 flex items-center gap-1.5">
-                    <Zap className="w-3.5 h-3.5 text-amber-400" />
-                    <span>Live Health Score</span>
-                  </span>
-                  <span className="font-extrabold text-emerald-300 tabular-nums">
-                    {healthPercent !== null ? `${healthPercent}%` : 'Pending'}
-                  </span>
-                </div>
-                <div className="h-2 rounded-full bg-slate-800 overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-lime-400 transition-all"
-                    style={{ width: `${healthPercent ?? 0}%` }}
-                  />
-                </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    playTapSound();
+                    setSubTab('errors');
+                  }}
+                  className="py-2 px-3 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Bug className="w-3.5 h-3.5" />
+                  <span>View Logs</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => {
+                    playTapSound();
+                    void loadModuleData('overview');
+                  }}
+                  className="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                  <span>Check Again</span>
+                </button>
               </div>
             </div>
           </div>
 
-          {/* Row 3: Quick Actions Grid + Recent Activities Feed */}
+          {/* Row 2.5: Live API Error Details / Endpoint Alert Box + Quick Actions */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+            {/* Live API Error Details Card (Truthfully renders live fault if present, else healthy nominal card) */}
+            <div className="xl:col-span-5">
+              {overview?.errorSummary?.latestOpenError ||
+              (overview?.httpStatusCounts?.['503'] ?? 0) > 0 ||
+              (overview?.performanceSummary?.total5xx ?? 0) > 0 ? (
+                <div className="h-full rounded-2xl p-4 sm:p-5 border border-rose-500/50 bg-gradient-to-br from-rose-950/60 via-[#150B16] to-[#080E1E] space-y-3 flex flex-col justify-between">
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-sm font-extrabold text-white flex items-center gap-2">
+                        <AlertTriangle className="w-4 h-4 text-rose-400" />
+                        <span>API Error Details</span>
+                      </h3>
+                      <span className="px-2.5 py-0.5 rounded-lg bg-rose-600 text-white text-[10px] font-extrabold uppercase">
+                        {overview?.errorSummary?.latestOpenError?.severity || 'Critical'}
+                      </span>
+                    </div>
+
+                    <div className="rounded-xl p-3 bg-black/35 border border-rose-500/30 space-y-1.5">
+                      <p className="text-base font-extrabold font-mono text-white">
+                        {overview?.errorSummary?.latestOpenError?.code || 'HTTP_503'}
+                      </p>
+                      <p className="text-xs text-rose-200 leading-relaxed">
+                        {overview?.errorSummary?.latestOpenError?.message ||
+                          'HTTP 503 observed on backend route requiring Firebase Admin IAM credentials.'}
+                      </p>
+                      <div className="grid grid-cols-2 gap-1.5 pt-1 text-[11px] text-slate-300">
+                        <p className="truncate">
+                          <span className="text-slate-400">Source:</span>{' '}
+                          <span className="font-mono text-sky-300">
+                            {overview?.errorSummary?.latestOpenError?.source || 'express_api'}
+                          </span>
+                        </p>
+                        <p className="truncate">
+                          <span className="text-slate-400">Time:</span>{' '}
+                          <span className="tabular-nums">
+                            {overview?.errorSummary?.latestOpenError?.lastSeenAt
+                              ? formatRelativeActivityTime(
+                                  overview.errorSummary.latestOpenError.lastSeenAt
+                                )
+                              : 'Just now'}
+                          </span>
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="text-[11px] text-slate-300 space-y-1">
+                      <p className="font-bold text-amber-300">Checked Causes &amp; Boundaries:</p>
+                      <ul className="list-disc pl-4 space-y-0.5 text-slate-300">
+                        <li>Missing Admin SDK IAM credentials in preview runtime (`ADMIN_IAM_UNAVAILABLE`).</li>
+                        <li>Optional service not provisioned (e.g., Cloud Storage pending Spark upgrade).</li>
+                        <li>Temporary network timeout or upstream rate limit.</li>
+                      </ul>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setSubTab('errors')}
+                      className="px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold cursor-pointer"
+                    >
+                      View Full Logs
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void loadModuleData('overview')}
+                      className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
+                    >
+                      Check Again
+                    </button>
+                    {onNavigateAdminTab && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigateAdminTab('ai_repair')}
+                        className="px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold flex items-center gap-1 cursor-pointer"
+                      >
+                        <Bot className="w-3.5 h-3.5" />
+                        <span>AI Repair &amp; Fix</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="h-full rounded-2xl p-4 sm:p-5 border border-emerald-500/35 bg-gradient-to-br from-emerald-950/35 via-[#091823] to-[#080E1E] space-y-3 flex flex-col justify-between">
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-sm font-extrabold text-white flex items-center gap-2">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                        <span>API Error Monitor</span>
+                      </h3>
+                      <span className="px-2.5 py-0.5 rounded-lg bg-emerald-600 text-white text-[10px] font-extrabold uppercase">
+                        Nominal
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-300 leading-relaxed">
+                      Zero unresolved API 5xx or critical errors observed in this server session. Express endpoints and health checks are operating cleanly.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSubTab('errors')}
+                      className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold cursor-pointer"
+                    >
+                      View Error Logs
+                    </button>
+                    {onNavigateAdminTab && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigateAdminTab('ai_repair')}
+                        className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Bot className="w-3.5 h-3.5" />
+                        <span>Open AI Repair Assistant</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
             {/* Quick Actions (3x3 vivid tiles) */}
             <div className="xl:col-span-7 admin-glass-card rounded-2xl p-4 space-y-3">
-              <div className="flex items-center gap-2">
-                <Rocket className="w-4 h-4 text-sky-400" />
-                <h3 className="text-sm font-extrabold text-white">Quick Actions</h3>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Rocket className="w-4 h-4 text-sky-400" />
+                  <h3 className="text-sm font-extrabold text-white">Quick Actions</h3>
+                </div>
+                {onNavigateAdminTab && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateAdminTab('ai_repair')}
+                    className="px-2.5 py-1 rounded-lg bg-indigo-600/30 border border-indigo-400/35 text-[11px] font-bold text-indigo-200 hover:text-white flex items-center gap-1 cursor-pointer"
+                  >
+                    <Bot className="w-3.5 h-3.5 text-amber-300" />
+                    <span>AI Repair Assistant</span>
+                  </button>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -1281,14 +1552,14 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
                     },
                     {
                       id: 'errors',
-                      title: 'View Errors',
+                      title: 'View Error Logs',
                       desc: `${overview?.errorSummary?.open ?? 0} open reports`,
                       icon: <Bug className="w-4 h-4" />,
                       tone: 'from-purple-600/35 to-indigo-900/50 border-purple-400/30 text-purple-300',
                     },
                     {
                       id: 'health',
-                      title: 'Health Check',
+                      title: 'Check API Health',
                       desc: 'Run live diagnostics',
                       icon: <HeartPulse className="w-4 h-4" />,
                       tone: 'from-emerald-600/30 to-emerald-950/50 border-emerald-400/30 text-emerald-300',
@@ -1363,9 +1634,10 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
                 ))}
               </div>
             </div>
+          </div>
 
-            {/* Recent Activities */}
-            <div className="xl:col-span-5 admin-glass-card rounded-2xl p-4 space-y-3">
+          {/* Row 3: Recent Activities Feed */}
+          <div className="admin-glass-card rounded-2xl p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Clock className="w-4 h-4 text-sky-400" />
@@ -1419,7 +1691,6 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
                 </div>
               )}
             </div>
-          </div>
         </div>
       )}
 

@@ -598,7 +598,33 @@ function mapCategoryToSystemTelemetry(
   return 'other';
 }
 
-function forwardAnonymizedErrorTelemetry(entry: DiagnosticLogEntry, classified: ClassifiedAppError): void {
+function inferModuleAndToolFromContext(context: string, summary: string): { moduleHint: string; toolHint: string } {
+  const hay = `${context} ${summary}`.toLowerCase();
+  if (/pasal|invoice|bill/.test(hay)) return { moduleHint: 'invoice_maker', toolHint: 'Invoice Maker / Hamro Pasal' };
+  if (/jspdf|autotable|pdf/.test(hay)) return { moduleHint: 'pdf_generation', toolHint: 'PDF Export Engine' };
+  if (/bluetooth|printer|rfcomm|esc\/pos|thermal/.test(hay)) return { moduleHint: 'printing_bluetooth', toolHint: 'Thermal Bluetooth Printer' };
+  if (/doodh|milk/.test(hay)) return { moduleHint: 'doodh', toolHint: 'Doodh Calculator & Dairy' };
+  if (/byaj|interest/.test(hay)) return { moduleHint: 'byaj', toolHint: 'Byaj Calculator' };
+  if (/khata|udhar/.test(hay)) return { moduleHint: 'smart-khata', toolHint: 'Smart Khata' };
+  if (/khet|tractor/.test(hay)) return { moduleHint: 'khet-jotai', toolHint: 'Khet Jotai' };
+  if (/car.?booking/.test(hay)) return { moduleHint: 'car-booking', toolHint: 'Car Booking Manager' };
+  if (/gold|silver/.test(hay)) return { moduleHint: 'gold-silver', toolHint: 'Gold & Silver' };
+  if (/patro|panchang|hora/.test(hay)) return { moduleHint: 'nepali-patro', toolHint: 'Nepali Patro' };
+  if (/jaap|ram|radhe/.test(hay)) return { moduleHint: 'ram-naam-jaap', toolHint: 'Ram Naam Jaap' };
+  if (/qr/.test(hay)) return { moduleHint: 'qr-tools', toolHint: 'QR Generator / Scanner' };
+  if (/recycle|tombstone|delete/.test(hay)) return { moduleHint: 'recycle_bin', toolHint: 'Recycle Bin & Deletion System' };
+  if (/room|indexeddb|local_storage/.test(hay)) return { moduleHint: 'local_db', toolHint: 'IndexedDB / Room Mirror' };
+  if (/sync/.test(hay)) return { moduleHint: 'offline_sync', toolHint: 'Offline/Online Sync Engine' };
+  if (/react_error_boundary|react_render/.test(hay)) return { moduleHint: 'react_ui', toolHint: 'React UI Component Tree' };
+  if (/service_worker|sw/.test(hay)) return { moduleHint: 'service_worker', toolHint: 'PWA Service Worker' };
+  return { moduleHint: 'core_app', toolHint: 'GAULE Calculator Core' };
+}
+
+function forwardAnonymizedErrorTelemetry(
+  entry: DiagnosticLogEntry,
+  classified: ClassifiedAppError,
+  rawStack?: string
+): void {
   if (typeof window === 'undefined') return;
   if ((globalThis as any).__GHAULE_OFFLINE_TEST__) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
@@ -629,7 +655,11 @@ function forwardAnonymizedErrorTelemetry(entry: DiagnosticLogEntry, classified: 
   const severity =
     classified.category === 'network_offline'
       ? 'low'
-      : entry.context.includes('window') || entry.context.includes('promise')
+      : entry.context.includes('window') ||
+        entry.context.includes('promise') ||
+        entry.context.includes('react_error_boundary') ||
+        classified.category === 'database_unavailable' ||
+        classified.category === 'room_storage_error'
       ? 'high'
       : classified.severity === 'warning'
       ? 'medium'
@@ -641,6 +671,11 @@ function forwardAnonymizedErrorTelemetry(entry: DiagnosticLogEntry, classified: 
       ? 'android'
       : 'web';
 
+  const { moduleHint, toolHint } = inferModuleAndToolFromContext(entry.context, entry.redactedSummary);
+  const redactedStack = rawStack
+    ? redactSensitiveText(rawStack.split('\n').slice(0, 4).join(' | '))
+    : '';
+
   try {
     void fetch('/api/v1/telemetry/errors', {
       method: 'POST',
@@ -648,10 +683,14 @@ function forwardAnonymizedErrorTelemetry(entry: DiagnosticLogEntry, classified: 
       keepalive: true,
       body: JSON.stringify({
         category: mapCategoryToSystemTelemetry(entry.category, entry.context),
+        appCategory: entry.category,
         severity,
         code: entry.errorName || entry.category,
         message: redactSensitiveText(entry.redactedSummary || entry.category),
         source: redactSensitiveText(entry.context || 'app').slice(0, 48),
+        moduleHint,
+        toolHint,
+        stackSnippet: redactedStack,
         platform,
         appVersion: '2.5.0',
       }),
@@ -736,7 +775,8 @@ class PrivateDiagnosticLogger {
     const next = [...existing, entry].slice(-MAX_DIAG_LOG_ENTRIES);
     const encrypted = encryptDiagnosticPayload(JSON.stringify(next), getDeviceLogSalt());
     this.writeEncryptedRaw(encrypted);
-    forwardAnonymizedErrorTelemetry(entry, classified);
+    const rawStack = rawError instanceof Error && typeof rawError.stack === 'string' ? rawError.stack : undefined;
+    forwardAnonymizedErrorTelemetry(entry, classified, rawStack);
     return entry;
   }
 
@@ -952,4 +992,17 @@ export function installGlobalErrorHandlers(): void {
       appErrorBus.notify(reason, { context: 'unhandled_promise' });
     }
   });
+
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && navigator.serviceWorker) {
+    try {
+      navigator.serviceWorker.addEventListener('messageerror', () => {
+        reportAppError(new Error('Service worker message serialization failed'), {
+          context: 'service_worker',
+          silent: true,
+        });
+      });
+    } catch {
+      // ignore unsupported SW listener environments
+    }
+  }
 }

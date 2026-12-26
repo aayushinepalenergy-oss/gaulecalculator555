@@ -75,6 +75,35 @@ function rateLimiter(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
+const adminRequestCounts = new Map<string, { count: number; resetTime: number }>();
+const MAX_ADMIN_REQUESTS_PER_MINUTE = 240;
+
+function adminRateLimiter(req: Request, res: Response, next: NextFunction) {
+  const ip = req.ip || req.socket.remoteAddress || '127.0.0.1';
+  const now = Date.now();
+  let clientRecord = adminRequestCounts.get(ip);
+
+  if (!clientRecord || now > clientRecord.resetTime) {
+    clientRecord = { count: 1, resetTime: now + RATE_LIMIT_WINDOW_MS };
+    adminRequestCounts.set(ip, clientRecord);
+  } else {
+    clientRecord.count++;
+  }
+
+  res.setHeader('X-RateLimit-Limit', MAX_ADMIN_REQUESTS_PER_MINUTE);
+  res.setHeader('X-RateLimit-Remaining', Math.max(0, MAX_ADMIN_REQUESTS_PER_MINUTE - clientRecord.count));
+  res.setHeader('X-RateLimit-Reset', Math.ceil(clientRecord.resetTime / 1000));
+
+  if (clientRecord.count > MAX_ADMIN_REQUESTS_PER_MINUTE) {
+    res.status(429).json({
+      success: false,
+      error: 'Too many admin requests. Please pause briefly and try again.',
+    });
+    return;
+  }
+  next();
+}
+
 calendarApiRouter.use(rateLimiter);
 
 // -------------------------------------------------------------
@@ -411,7 +440,7 @@ calendarApiRouter.get('/hora', (req: Request, res: Response) => {
 // SINGLE SUPER ADMIN ZERO-TRUST AUTHENTICATION (/api/v1/admin)
 // -------------------------------------------------------------
 export const adminApiRouter = Router();
-adminApiRouter.use(rateLimiter);
+adminApiRouter.use(adminRateLimiter);
 
 function readAppletFirebaseConfig(): { projectId?: string; firestoreDatabaseId?: string } {
   try {

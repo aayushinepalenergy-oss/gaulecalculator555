@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef, Suspense } from 'react';
+import React, { useState, useEffect, useRef, useCallback, Suspense } from 'react';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { Lock, Fingerprint, ShieldCheck, Wrench, Sparkles, RefreshCw } from 'lucide-react';
 import { Language, Currency, UserProfile, ToolCategory, ProtectedAppConfig } from './types';
@@ -896,13 +896,26 @@ export default function App() {
     navigateTo(`tool_${toolId}`);
   };
 
-  const showToast = (msg: string) => {
-    const safeMsg = sanitizeUserFacingMessage(msg, 'toast', language);
+  const languageRef = useRef<Language>(language);
+  languageRef.current = language;
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    const rawText =
+      typeof msg === 'string'
+        ? msg
+        : typeof (msg as any)?.message === 'string'
+        ? (msg as any).message
+        : String(msg ?? '');
+    const safeMsg = sanitizeUserFacingMessage(rawText, 'toast', languageRef.current);
     setToastMessage(safeMsg);
-    setTimeout(() => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = setTimeout(() => {
       setToastMessage(null);
     }, 3000);
-  };
+  }, []);
 
   // 100% Pure Offline Interface — Zero Login / Zero Cloud / Zero Admin Blocking
   const isInsideTool = currentView.startsWith('tool_');

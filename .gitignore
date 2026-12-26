@@ -17,4 +17,4 @@ android/release/
 *.jks
 *.keystore
 android/app/google-services.json
-
+.gaule-admin-state/
