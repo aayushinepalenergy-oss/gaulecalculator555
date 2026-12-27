@@ -108,6 +108,11 @@ export interface FeedbackPersistenceAdapter {
     reason?: string;
     timestamp: number;
   }) => Promise<void>;
+  notifyAdminOfSupportMessage?: (
+    ticket: FeedbackTicket,
+    messagePreview: string,
+    nowMs: number
+  ) => Promise<void>;
 }
 
 let customFeedbackAdapter: FeedbackPersistenceAdapter | null = null;
@@ -212,24 +217,111 @@ const defaultFeedbackAdapter: FeedbackPersistenceAdapter = {
 
       try {
         const tokenSnap = await db.collection('users').doc(notif.targetUid).collection('fcmTokens').get();
-        const tokens = tokenSnap.docs.map((d) => String(d.data()?.token || d.id || '').trim()).filter(Boolean);
+        const tokenRefs = new Map<string, FirebaseFirestore.DocumentReference>();
+        tokenSnap.docs.forEach((d) => {
+          const tok = String(d.data()?.token || d.id || '').trim();
+          if (tok) tokenRefs.set(tok, d.ref);
+        });
+        const tokens = Array.from(tokenRefs.keys());
         if (tokens.length > 0) {
-          await getMessaging(getAdminApp()).sendEachForMulticast({
+          const resp = await getMessaging(getAdminApp()).sendEachForMulticast({
             tokens,
             notification: {
               title: notif.title,
               body: notif.message.slice(0, 180),
             },
             data: {
+              type: String(notif.type || 'admin_support_reply'),
               notificationId: notif.id,
               relatedModule: String(notif.relatedModule || 'support_chat'),
               conversationId: String(notif.conversationId || ''),
             },
           });
+          resp.responses.forEach((r, idx) => {
+            const code = r.error?.code;
+            if (
+              !r.success &&
+              (code === 'messaging/registration-token-not-registered' ||
+                code === 'messaging/invalid-registration-token')
+            ) {
+              const ref = tokenRefs.get(tokens[idx]);
+              if (ref) void ref.delete().catch(() => {});
+            }
+          });
         }
       } catch {
         // Non-fatal if FCM IAM is unavailable or tokens expired
       }
+    }
+  },
+  async notifyAdminOfSupportMessage(ticket, messagePreview, nowMs) {
+    try {
+      const db = getAdminFirestore();
+      const adminsSnap = await db.collection('admins').where('email', '==', SUPER_ADMIN_EMAIL).limit(5).get();
+      if (adminsSnap.empty) return;
+      const notifId = `fb_chat_${ticket.ticketId}_${nowMs}`;
+      const title = `Support Chat (${ticket.ticketId})`;
+      const body = `${ticket.userName || 'User'}: ${messagePreview.slice(0, 180)}`;
+      for (const adminDoc of adminsSnap.docs) {
+        const adminUid = adminDoc.id;
+        await db
+          .collection('users')
+          .doc(adminUid)
+          .collection('notifications')
+          .doc(notifId)
+          .set(
+            {
+              notificationId: notifId,
+              ownerUid: adminUid,
+              title,
+              message: body,
+              type: 'support_chat_message',
+              createdAt: nowMs,
+              readAt: null,
+              isRead: false,
+              relatedModule: 'support_chat',
+              relatedRecordId: ticket.ticketId,
+              conversationId: ticket.ticketId,
+              deliveryStatus: 'sent',
+              expiryAt: null,
+            },
+            { merge: true }
+          )
+          .catch(() => {});
+
+        const tokenSnap = await db.collection('users').doc(adminUid).collection('fcmTokens').get();
+        const tokenRefs = new Map<string, FirebaseFirestore.DocumentReference>();
+        tokenSnap.docs.forEach((d) => {
+          const tok = String(d.data()?.token || d.id || '').trim();
+          if (tok) tokenRefs.set(tok, d.ref);
+        });
+        const tokens = Array.from(tokenRefs.keys());
+        if (tokens.length > 0) {
+          const resp = await getMessaging(getAdminApp()).sendEachForMulticast({
+            tokens,
+            notification: { title, body },
+            data: {
+              type: 'support_chat_message',
+              notificationId: notifId,
+              relatedModule: 'support_chat',
+              conversationId: ticket.ticketId,
+            },
+          });
+          resp.responses.forEach((r, idx) => {
+            const code = r.error?.code;
+            if (
+              !r.success &&
+              (code === 'messaging/registration-token-not-registered' ||
+                code === 'messaging/invalid-registration-token')
+            ) {
+              const ref = tokenRefs.get(tokens[idx]);
+              if (ref) void ref.delete().catch(() => {});
+            }
+          });
+        }
+      }
+    } catch {
+      // Non-fatal
     }
   },
   async appendAdminAuditLog(entry) {
@@ -418,6 +510,11 @@ feedbackUserRouter.post('/submit', async (req: Request, res: Response) => {
     };
 
     await getAdapter().saveTicket(ticket);
+    await (getAdapter() as FeedbackPersistenceAdapter & {
+      notifyAdminOfSupportMessage?: (t: FeedbackTicket, msg: string, ts: number) => Promise<void>;
+    })
+      .notifyAdminOfSupportMessage?.(ticket, `${title} — ${description}`, nowMs)
+      .catch(() => {});
     res.status(201).json({ success: true, data: { ticket } });
   } catch (err: any) {
     if (isFirestoreIamPermissionError(err)) {
@@ -502,6 +599,11 @@ feedbackUserRouter.post('/:ticketId/follow-up', async (req: Request, res: Respon
     };
 
     await getAdapter().saveTicket(updated);
+    await (getAdapter() as FeedbackPersistenceAdapter & {
+      notifyAdminOfSupportMessage?: (t: FeedbackTicket, msg: string, ts: number) => Promise<void>;
+    })
+      .notifyAdminOfSupportMessage?.(updated, message, nowMs)
+      .catch(() => {});
     res.json({ success: true, data: { ticket: updated } });
   } catch (err: any) {
     if (isFirestoreIamPermissionError(err)) {
@@ -654,7 +756,7 @@ feedbackAdminRouter.post('/:ticketId/reply', async (req: Request, res: Response)
             ? `Support Resolved (${ticketId})`
             : `Support Reply (${ticketId})`,
         message: replyMessage.slice(0, 1800),
-        type: 'service_info',
+        type: 'admin_support_reply',
         targetType: 'single',
         targetUid: existing.ownerUid,
         targetEmail: existing.userEmail || undefined,
@@ -727,7 +829,7 @@ feedbackAdminRouter.patch('/:ticketId/status', async (req: Request, res: Respons
           id: `fb_res_${ticketId}_${nowMs}`,
           title: `Support Resolved (${ticketId})`,
           message: 'Your support request has been marked as resolved by GAULE Support.',
-          type: 'service_info',
+          type: 'admin_support_reply',
           targetType: 'single',
           targetUid: existing.ownerUid,
           targetEmail: existing.userEmail || undefined,

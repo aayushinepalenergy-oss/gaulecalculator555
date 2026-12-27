@@ -938,7 +938,10 @@ async function sendFcmPushToUids(db, uids, payload) {
                 data: payload.data,
             });
             resp.responses.forEach((r, idx) => {
-                if (!r.success && r.error?.code === 'messaging/registration-token-not-registered') {
+                const code = r.error?.code;
+                if (!r.success &&
+                    (code === 'messaging/registration-token-not-registered' ||
+                        code === 'messaging/invalid-registration-token')) {
                     const staleToken = batchTokens[idx];
                     const ref = tokenRefs.get(staleToken);
                     if (ref) {
@@ -960,7 +963,27 @@ exports.sendUserNotification = (0, https_1.onCall)({ enforceAppCheck: true, regi
     const body = (request.data || {});
     const title = String(body.title || '').trim().slice(0, 160);
     const message = String(body.message || '').trim().slice(0, 2000);
-    const type = String(body.type || 'announcement').trim();
+    const type = String(body.type || 'official_announcement').trim();
+    const allowedNotificationTypes = new Set([
+        'official_announcement',
+        'new_app_update',
+        'new_features',
+        'admin_important_message',
+        'admin_support_reply',
+        'support_chat_message',
+        'announcement',
+        'maintenance',
+        'app_update',
+        'service_info',
+        'account_notice',
+        'new_version',
+        'new_feature',
+        'new_calculator',
+        'important_notice',
+    ]);
+    if (!allowedNotificationTypes.has(type)) {
+        throw new https_1.HttpsError('invalid-argument', 'Invalid notification type.');
+    }
     const targetType = body.targetType === 'single'
         ? 'single'
         : body.targetType === 'selected'
@@ -1018,17 +1041,35 @@ exports.sendUserNotification = (0, https_1.onCall)({ enforceAppCheck: true, regi
         createdAt: now,
     });
     if (!scheduledAt || scheduledAt <= now) {
-        const pushUids = targetType === 'single' ? [targetUid] : targetType === 'selected' ? rawTargetUids : [];
-        if (pushUids.length > 0) {
-            await sendFcmPushToUids(db, pushUids, {
-                title,
-                body: message,
+        if (targetType === 'all') {
+            await (0, messaging_1.getMessaging)()
+                .send({
+                topic: 'gaule_announcements',
+                notification: {
+                    title,
+                    body: message.slice(0, 220),
+                },
                 data: {
                     notificationId: notifId,
                     type,
                     relatedModule: 'home',
                 },
-            });
+            })
+                .catch(() => { });
+        }
+        else {
+            const pushUids = targetType === 'single' ? [targetUid] : rawTargetUids;
+            if (pushUids.length > 0) {
+                await sendFcmPushToUids(db, pushUids, {
+                    title,
+                    body: message,
+                    data: {
+                        notificationId: notifId,
+                        type,
+                        relatedModule: 'home',
+                    },
+                });
+            }
         }
     }
     const audId = `aud_fn_${now}_${Math.random().toString(36).slice(2, 8)}`;
@@ -1807,6 +1848,68 @@ exports.onFeedbackTicketWritten = (0, firestore_2.onDocumentWritten)({
     const after = event.data?.after?.data();
     if (!after || !after.ownerUid)
         return;
+    const db = getProjectFirestore();
+    const ticketId = String(after.ticketId || event.params.ticketId);
+    const ownerUid = String(after.ownerUid);
+    const prevHistory = Array.isArray(before?.conversationHistory) ? before.conversationHistory : [];
+    const nextHistory = Array.isArray(after.conversationHistory) ? after.conversationHistory : [];
+    const latestMsg = nextHistory.length > prevHistory.length ? nextHistory[nextHistory.length - 1] : null;
+    const isNewUserTicket = !before;
+    const isNewUserChatMessage = isNewUserTicket || (latestMsg && String(latestMsg.senderRole || '') === 'user');
+    if (isNewUserChatMessage) {
+        const chatText = String(latestMsg?.message || after.description || after.title || 'New support message').trim();
+        if (chatText) {
+            const chatAt = Number(after.updatedAt || 0) || firestore_1.Timestamp.now().toMillis();
+            const chatNotifId = `fb_chat_${ticketId}_${chatAt}`;
+            const chatTitle = `Support Chat (${ticketId})`;
+            const chatBody = `${String(after.userName || 'User')}: ${chatText.slice(0, 180)}`;
+            try {
+                const adminsSnap = await db
+                    .collection('admins')
+                    .where('email', '==', 'gaulecalculator@gmail.com')
+                    .limit(5)
+                    .get();
+                const adminUids = adminsSnap.docs.map((d) => d.id).filter(Boolean);
+                await Promise.all(adminUids.map((adminUid) => db
+                    .collection('users')
+                    .doc(adminUid)
+                    .collection('notifications')
+                    .doc(chatNotifId)
+                    .set({
+                    notificationId: chatNotifId,
+                    ownerUid: adminUid,
+                    title: chatTitle,
+                    message: chatBody,
+                    type: 'support_chat_message',
+                    createdAt: chatAt,
+                    readAt: null,
+                    isRead: false,
+                    relatedModule: 'support_chat',
+                    relatedRecordId: ticketId,
+                    conversationId: ticketId,
+                    deliveryStatus: 'sent',
+                    expiryAt: null,
+                }, { merge: true })
+                    .catch(() => { })));
+                if (adminUids.length > 0) {
+                    await sendFcmPushToUids(db, adminUids, {
+                        title: chatTitle,
+                        body: chatBody,
+                        data: {
+                            type: 'support_chat_message',
+                            notificationId: chatNotifId,
+                            ticketId,
+                            conversationId: ticketId,
+                            relatedModule: 'support_chat',
+                        },
+                    });
+                }
+            }
+            catch {
+                // Non-fatal if admins lookup fails
+            }
+        }
+    }
     const prevReplyAt = Number(before?.adminRepliedAt || 0);
     const nextReplyAt = Number(after.adminRepliedAt || 0);
     const statusChangedToReply = after.status === 'admin_replied' && before?.status !== 'admin_replied';
@@ -1814,9 +1917,6 @@ exports.onFeedbackTicketWritten = (0, firestore_2.onDocumentWritten)({
     if (!(nextReplyAt > prevReplyAt || statusChangedToReply || statusChangedToResolved)) {
         return;
     }
-    const db = getProjectFirestore();
-    const ticketId = String(after.ticketId || event.params.ticketId);
-    const ownerUid = String(after.ownerUid);
     const replyText = String(after.adminReply || '').trim();
     const isResolvedOnly = statusChangedToResolved && !(nextReplyAt > prevReplyAt || statusChangedToReply);
     if (!isResolvedOnly && !replyText)
@@ -1837,7 +1937,7 @@ exports.onFeedbackTicketWritten = (0, firestore_2.onDocumentWritten)({
             id: notifId,
             title,
             message: bodyText,
-            type: 'service_info',
+            type: 'admin_support_reply',
             targetType: 'single',
             targetUid: ownerUid,
             targetUids: [ownerUid],
@@ -1862,7 +1962,7 @@ exports.onFeedbackTicketWritten = (0, firestore_2.onDocumentWritten)({
             ownerUid,
             title,
             message: bodyText,
-            type: isResolvedOnly ? 'support_resolved' : 'support_reply',
+            type: 'admin_support_reply',
             createdAt: eventAt,
             readAt: null,
             isRead: false,
@@ -1878,7 +1978,7 @@ exports.onFeedbackTicketWritten = (0, firestore_2.onDocumentWritten)({
         title,
         body: bodyText,
         data: {
-            type: isResolvedOnly ? 'support_resolved' : 'support_reply',
+            type: 'admin_support_reply',
             notificationId: notifId,
             ticketId,
             conversationId: ticketId,

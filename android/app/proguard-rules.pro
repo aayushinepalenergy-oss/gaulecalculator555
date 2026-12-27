@@ -15,6 +15,8 @@
 -keep class com.ghaule.calculator.scanner.** { *; }
 -keep class com.ghaule.calculator.jaap.** { *; }
 -keep class com.ghaule.calculator.error.** { *; }
+-keep class com.ghaule.calculator.permissions.** { *; }
+-keep class com.ghaule.calculator.notifications.** { *; }
 -keep class com.ghaule.calculator.ads.** { *; }
 -keep class com.google.android.gms.ads.** { *; }
 -keep class com.google.android.ump.** { *; }
@@ -39,6 +41,8 @@
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
 -keep class com.ghaule.calculator.sync.OfflineCloudSyncWorker { *; }
+-keep class com.ghaule.calculator.notifications.ReminderFallbackWorker { *; }
+-keep class com.ghaule.calculator.notifications.DailySummaryWorker { *; }
 
 # Keep CameraX & Guava ListenableFuture under R8 fullMode
 -keep class androidx.camera.** { *; }

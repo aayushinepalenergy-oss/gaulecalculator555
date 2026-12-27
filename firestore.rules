@@ -1006,7 +1006,23 @@ service cloud.firestore {
       data.message is string &&
       data.message.size() > 0 &&
       data.message.size() <= 2000 &&
-      data.type in ['announcement', 'maintenance', 'app_update', 'service_info', 'account_notice', 'new_version', 'new_feature', 'new_calculator', 'important_notice'] &&
+      data.type in [
+        'official_announcement',
+        'new_app_update',
+        'new_features',
+        'admin_important_message',
+        'admin_support_reply',
+        'support_chat_message',
+        'announcement',
+        'maintenance',
+        'app_update',
+        'service_info',
+        'account_notice',
+        'new_version',
+        'new_feature',
+        'new_calculator',
+        'important_notice'
+      ] &&
       data.targetType in ['single', 'selected', 'all'] &&
       data.targetUid is string &&
       data.targetUid.size() > 0 &&
@@ -1307,6 +1323,225 @@ service cloud.firestore {
         );
     }
 
+    function isValidAppInstallationPayload(data, installationId) {
+      return data.keys().hasOnly([
+        'installationId',
+        'registeredAt',
+        'lastSeenAt',
+        'userType',
+        'uid',
+        'appVersion',
+        'platform',
+        'status',
+        'fcmToken',
+        'hasFcmToken',
+        'notificationPermissionStatus',
+        'updatedAt'
+      ]) &&
+      data.keys().hasAll([
+        'installationId',
+        'registeredAt',
+        'lastSeenAt',
+        'userType',
+        'appVersion',
+        'platform',
+        'status',
+        'updatedAt'
+      ]) &&
+      data.installationId is string &&
+      data.installationId == installationId &&
+      data.installationId.size() >= 8 &&
+      data.installationId.size() <= 160 &&
+      data.registeredAt is number &&
+      data.registeredAt > 0 &&
+      data.lastSeenAt is number &&
+      data.lastSeenAt >= data.registeredAt &&
+      data.userType in ['guest', 'google'] &&
+      (!('uid' in data) || data.uid == null || (data.uid is string && data.uid.size() > 0 && data.uid.size() <= 160)) &&
+      data.appVersion is string &&
+      data.appVersion.size() > 0 &&
+      data.appVersion.size() <= 40 &&
+      data.platform in ['android', 'web'] &&
+      data.status in ['active', 'inactive', 'revoked'] &&
+      (!('fcmToken' in data) || data.fcmToken == null || (data.fcmToken is string && data.fcmToken.size() <= 512)) &&
+      (!('hasFcmToken' in data) || data.hasFcmToken is bool) &&
+      (!('notificationPermissionStatus' in data) || (data.notificationPermissionStatus is string && data.notificationPermissionStatus.size() <= 64)) &&
+      data.updatedAt is number &&
+      data.updatedAt >= 0;
+    }
+
+    function isValidSmartAnnouncementPayload(data, announcementId) {
+      return data.keys().hasOnly([
+        'announcementId',
+        'title',
+        'message',
+        'type',
+        'status',
+        'audienceType',
+        'targetUids',
+        'language',
+        'priority',
+        'publishedAt',
+        'scheduledAt',
+        'expiresAt',
+        'eligibleInstallationCutoff',
+        'createdByUid',
+        'createdByEmail',
+        'eligibleUsersCount',
+        'eligibleGuestInstallationsCount',
+        'excludedNewInstallationsCount',
+        'acceptedByFcmCount',
+        'deliveredCount',
+        'readCount',
+        'pendingCount',
+        'failedCount',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasAll([
+        'announcementId',
+        'title',
+        'message',
+        'type',
+        'status',
+        'audienceType',
+        'createdByUid',
+        'createdByEmail',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.announcementId is string &&
+      data.announcementId == announcementId &&
+      data.title is string &&
+      data.title.size() >= 2 &&
+      data.title.size() <= 160 &&
+      data.message is string &&
+      data.message.size() >= 2 &&
+      data.message.size() <= 2000 &&
+      data.type in [
+        'official_announcement',
+        'new_app_update',
+        'new_features',
+        'admin_important_message',
+        'announcement',
+        'maintenance',
+        'app_update',
+        'service_info',
+        'account_notice',
+        'new_version',
+        'new_feature',
+        'new_calculator',
+        'important_notice'
+      ] &&
+      data.status in ['draft', 'scheduled', 'published', 'expired'] &&
+      data.audienceType in ['all_eligible', 'google_only', 'guest_only', 'selected_users'] &&
+      (!('targetUids' in data) || (data.targetUids is list && data.targetUids.size() <= 500)) &&
+      (!('language' in data) || (data.language is string && data.language.size() <= 16)) &&
+      (!('priority' in data) || data.priority in ['normal', 'high', 'urgent']) &&
+      (!('publishedAt' in data) || data.publishedAt == null || (data.publishedAt is number && data.publishedAt >= 0)) &&
+      (!('scheduledAt' in data) || data.scheduledAt == null || (data.scheduledAt is number && data.scheduledAt >= 0)) &&
+      (!('expiresAt' in data) || data.expiresAt == null || (data.expiresAt is number && data.expiresAt >= 0)) &&
+      (!('eligibleInstallationCutoff' in data) || data.eligibleInstallationCutoff == null || (data.eligibleInstallationCutoff is number && data.eligibleInstallationCutoff >= 0)) &&
+      data.createdByUid is string &&
+      data.createdByEmail == 'gaulecalculator@gmail.com' &&
+      (!('eligibleUsersCount' in data) || (data.eligibleUsersCount is number && data.eligibleUsersCount >= 0)) &&
+      (!('eligibleGuestInstallationsCount' in data) || (data.eligibleGuestInstallationsCount is number && data.eligibleGuestInstallationsCount >= 0)) &&
+      (!('excludedNewInstallationsCount' in data) || (data.excludedNewInstallationsCount is number && data.excludedNewInstallationsCount >= 0)) &&
+      (!('acceptedByFcmCount' in data) || (data.acceptedByFcmCount is number && data.acceptedByFcmCount >= 0)) &&
+      (!('deliveredCount' in data) || (data.deliveredCount is number && data.deliveredCount >= 0)) &&
+      (!('readCount' in data) || (data.readCount is number && data.readCount >= 0)) &&
+      (!('pendingCount' in data) || (data.pendingCount is number && data.pendingCount >= 0)) &&
+      (!('failedCount' in data) || (data.failedCount is number && data.failedCount >= 0)) &&
+      data.createdAt is number &&
+      data.createdAt >= 0 &&
+      data.updatedAt is number &&
+      data.updatedAt >= data.createdAt;
+    }
+
+    function isValidInstallationNoticeSnapshotPayload(data, installationId, announcementId) {
+      return data.keys().hasOnly([
+        'announcementId',
+        'installationId',
+        'uid',
+        'title',
+        'message',
+        'type',
+        'priority',
+        'publishedAt',
+        'expiresAt',
+        'deliveryStatus',
+        'deliveredAt',
+        'readAt',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasAll([
+        'announcementId',
+        'installationId',
+        'title',
+        'message',
+        'type',
+        'publishedAt',
+        'deliveryStatus',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.announcementId is string &&
+      data.announcementId == announcementId &&
+      data.installationId is string &&
+      data.installationId == installationId &&
+      (!('uid' in data) || data.uid == null || (data.uid is string && data.uid.size() <= 160)) &&
+      data.title is string && data.title.size() > 0 && data.title.size() <= 160 &&
+      data.message is string && data.message.size() > 0 && data.message.size() <= 2000 &&
+      data.type is string && data.type.size() <= 64 &&
+      (!('priority' in data) || data.priority in ['normal', 'high', 'urgent']) &&
+      data.publishedAt is number && data.publishedAt > 0 &&
+      (!('expiresAt' in data) || data.expiresAt == null || (data.expiresAt is number && data.expiresAt >= 0)) &&
+      data.deliveryStatus in ['pending', 'fcm_accepted', 'delivered', 'read', 'failed'] &&
+      (!('deliveredAt' in data) || data.deliveredAt == null || (data.deliveredAt is number && data.deliveredAt >= 0)) &&
+      (!('readAt' in data) || data.readAt == null || (data.readAt is number && data.readAt >= 0)) &&
+      data.createdAt is number && data.createdAt >= 0 &&
+      data.updatedAt is number && data.updatedAt >= 0;
+    }
+
+    function isValidAnnouncementDeliveryPayload(data, deliveryId) {
+      return data.keys().hasOnly([
+        'deliveryId',
+        'announcementId',
+        'installationId',
+        'uid',
+        'recipientType',
+        'deliveryStatus',
+        'eligibleAtCutoff',
+        'deliveredAt',
+        'readAt',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasAll([
+        'deliveryId',
+        'announcementId',
+        'installationId',
+        'recipientType',
+        'deliveryStatus',
+        'eligibleAtCutoff',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.deliveryId is string &&
+      data.deliveryId == deliveryId &&
+      isValidId(data.announcementId) &&
+      isValidId(data.installationId) &&
+      (!('uid' in data) || data.uid == null || (data.uid is string && data.uid.size() <= 160)) &&
+      data.recipientType in ['google', 'guest'] &&
+      data.deliveryStatus in ['pending', 'fcm_accepted', 'delivered', 'read', 'failed'] &&
+      data.eligibleAtCutoff is bool &&
+      (!('deliveredAt' in data) || data.deliveredAt == null || (data.deliveredAt is number && data.deliveredAt >= 0)) &&
+      (!('readAt' in data) || data.readAt == null || (data.readAt is number && data.readAt >= 0)) &&
+      data.createdAt is number && data.createdAt >= 0 &&
+      data.updatedAt is number && data.updatedAt >= 0;
+    }
+
     // -------------------------------------------------------------
     // DEFAULT DENY CATCH-ALL
     // -------------------------------------------------------------
@@ -1589,7 +1824,18 @@ service cloud.firestore {
             ) ||
             (
               isAdmin() &&
-              incoming().type in ['support_reply', 'support_resolved', 'support_status', 'account_suspended', 'account_reactivated', 'announcement']
+              incoming().type in [
+                'admin_support_reply',
+                'support_chat_message',
+                'official_announcement',
+                'new_app_update',
+                'new_features',
+                'admin_important_message',
+                'support_reply',
+                'support_resolved',
+                'support_status',
+                'announcement'
+              ]
             )
           );
         allow update: if isSignedIn() &&
@@ -2027,6 +2273,98 @@ service cloud.firestore {
         isValidFeedbackOwnerUpdate(ticketId)
       );
       allow delete: if isValidFeedbackTicketId(ticketId) && isAdmin();
+    }
+
+    // -------------------------------------------------------------
+    // SECURE APP INSTALLATIONS (/app_installations/{installationId})
+    // - Created/updated by trusted server / Cloud Function so `registeredAt` cannot be forged by clients.
+    // - Admin can inspect non-private installation records; signed-in owner can read only their own UID-bound doc.
+    // -------------------------------------------------------------
+    match /app_installations/{installationId} {
+      allow get: if isValidId(installationId) && (
+        isAdmin() ||
+        (isSignedIn() && resource != null && resource.data.uid == request.auth.uid)
+      );
+      allow list: if isAdmin();
+      allow create: if isValidId(installationId) &&
+        isAdmin() &&
+        isValidAppInstallationPayload(incoming(), installationId);
+      allow update: if isValidId(installationId) &&
+        isAdmin() &&
+        incoming().installationId == existing().installationId &&
+        incoming().registeredAt == existing().registeredAt &&
+        isValidAppInstallationPayload(incoming(), installationId);
+      allow delete: if isValidId(installationId) && isAdmin();
+
+      match /notices/{announcementId} {
+        allow get: if isValidId(installationId) &&
+          isValidId(announcementId) && (
+            isAdmin() ||
+            (isSignedIn() && resource != null && resource.data.uid == request.auth.uid)
+          );
+        allow list: if isAdmin();
+        allow create: if isValidId(installationId) &&
+          isValidId(announcementId) &&
+          isAdmin() &&
+          isValidInstallationNoticeSnapshotPayload(incoming(), installationId, announcementId);
+        allow update: if isValidId(installationId) &&
+          isValidId(announcementId) &&
+          isValidInstallationNoticeSnapshotPayload(incoming(), installationId, announcementId) && (
+            isAdmin() ||
+            (
+              isSignedIn() &&
+              existing().uid == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['deliveryStatus', 'deliveredAt', 'readAt', 'updatedAt']) &&
+              incoming().deliveryStatus in ['delivered', 'read']
+            )
+          );
+        allow delete: if isValidId(installationId) && isValidId(announcementId) && isAdmin();
+      }
+    }
+
+    // -------------------------------------------------------------
+    // SMART ANNOUNCEMENTS WITH INSTALLATION-TIME ELIGIBILITY CUTOFF (/announcements/{announcementId})
+    // - Strictly Admin-only read/write so post-publish new installations can NEVER query historical announcements.
+    // - Eligible recipients receive materialized deliveries via Cloud Function / Express API & per-UID/per-install docs.
+    // -------------------------------------------------------------
+    match /announcements/{announcementId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(announcementId) &&
+        isAdmin() &&
+        incoming().createdByUid == request.auth.uid &&
+        isValidSmartAnnouncementPayload(incoming(), announcementId);
+      allow update: if isValidId(announcementId) &&
+        isAdmin() &&
+        incoming().announcementId == existing().announcementId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdByUid == existing().createdByUid &&
+        isValidSmartAnnouncementPayload(incoming(), announcementId);
+      allow delete: if isValidId(announcementId) && isAdmin();
+    }
+
+    // -------------------------------------------------------------
+    // ANNOUNCEMENT DELIVERY TRACKING (/announcement_deliveries/{deliveryId})
+    // -------------------------------------------------------------
+    match /announcement_deliveries/{deliveryId} {
+      allow get: if isValidId(deliveryId) && (
+        isAdmin() ||
+        (isSignedIn() && resource != null && resource.data.uid == request.auth.uid)
+      );
+      allow list: if isAdmin();
+      allow create: if isValidId(deliveryId) &&
+        isAdmin() &&
+        isValidAnnouncementDeliveryPayload(incoming(), deliveryId);
+      allow update: if isValidId(deliveryId) &&
+        isValidAnnouncementDeliveryPayload(incoming(), deliveryId) && (
+          isAdmin() ||
+          (
+            isSignedIn() &&
+            existing().uid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['deliveryStatus', 'deliveredAt', 'readAt', 'updatedAt']) &&
+            incoming().deliveryStatus in ['delivered', 'read']
+          )
+        );
+      allow delete: if isValidId(deliveryId) && isAdmin();
     }
   }
 }

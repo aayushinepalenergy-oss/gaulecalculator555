@@ -21,6 +21,10 @@ import {
 import { sharedHisabApiRouter } from './src/server/sharedHisabApi';
 import { feedbackUserRouter, feedbackAdminRouter } from './src/server/feedbackApi';
 import {
+  installationsUserRouter,
+  announcementsAdminRouter,
+} from './src/server/announcementsAndInstallationsApi';
+import {
   apiTelemetryMiddleware,
   telemetryApiRouter,
   systemManagementAdminRouter,
@@ -166,6 +170,7 @@ app.use('/api/v1/calendar', calendarApiRouter);
 // Mount Admin & RBAC Security REST API v1
 app.use('/api/v1/admin', adminApiRouter);
 app.use('/api/v1/admin', userAccountsAdminRouter);
+app.use('/api/v1/admin', announcementsAdminRouter);
 app.use('/api/v1/admin/system', systemManagementAdminRouter);
 
 // Mount Client Redacted Error & Performance Telemetry API v1
@@ -173,6 +178,9 @@ app.use('/api/v1/telemetry', telemetryApiRouter);
 
 // Mount Authenticated User Operational Heartbeat & Status API v1
 app.use('/api/v1/account', accountGovernanceUserRouter);
+
+// Mount Secure Installation Registration & Smart Notice Delivery API v1
+app.use('/api/v1/installations', installationsUserRouter);
 
 // Mount Trusted Read-Only Shared Hisab API v1 (Firebase RS256 ID Token verified)
 app.use('/api/v1/shared-hisab', sharedHisabApiRouter);

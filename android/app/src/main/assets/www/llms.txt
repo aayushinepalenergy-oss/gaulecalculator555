@@ -1,0 +1,70 @@
+# GAULE Calculator
+
+> GAULE Calculator (https://gaulecalculator.com) is a free, offline-first Nepal calculator hub and rural utility web application supporting English, Nepali, Hindi, Bhojpuri, and Maithili. It provides 30+ practical calculators for dairy farming, village interest (Byaj), gold and silver jewelry (Tola/Aana/Laal/Gram), retail shop billing, construction materials, Nepali Bikram Sambat calendar (Patro), and QR utilities.
+
+## Core Public Pages
+
+- [Home](https://gaulecalculator.com/): Main dashboard with quick access to popular Nepal calculators and multilingual search.
+- [All Calculators & Tools](https://gaulecalculator.com/tools): Complete directory of 30+ offline calculators organized by category.
+- [Hamro Pasal POS & Khata](https://gaulecalculator.com/hamro-pasal): Shop counter billing, restaurant order management, inventory, and Udharo Khata tools.
+- [Privacy Policy](https://gaulecalculator.com/privacy): Offline-first local storage policy, user control, and data privacy commitments.
+
+## Key Capabilities & Supported Languages
+
+- **Languages**: English (en), Nepali (ne), Hindi (hi), Bhojpuri (bho), Maithili (mai)
+- **Currencies**: NPR (Nepalese Rupee), INR (Indian Rupee)
+- **Offline Architecture**: Works offline in browsers, PWAs, and Android WebView with local storage and optional user-initiated cloud backup.
+- **Zero Public Exposure of Private Records**: Personal ledgers, calculation histories, shared hisab tokens, and admin pages are strictly private and excluded from crawling/indexing.
+
+## Public Calculators by Category
+
+### Shop & Jewelry
+- [Gold & Silver](https://gaulecalculator.com/tools/gold-silver): Nepal Gold & Silver Calculator: Tola, Aana, Gram, Karat, Buy & Sell
+
+### Milk Ledger
+- [Doodh Calc](https://gaulecalculator.com/tools/doodh): Milk Ledger: Liter, pav & monthly calculation with Nepali dates
+
+### Finance & Village
+- [Byaj Calc](https://gaulecalculator.com/tools/byaj): Village Interest: Local monthly interest (1%, 2%, 3%, 5%)
+- [EMI Calculator](https://gaulecalculator.com/tools/emi): Home & Loan EMI calculator with principal, tenure & interest breakdown
+- [SIP Calculator](https://gaulecalculator.com/tools/sip-calc): Calculate Annually, Monthly or Quarterly SIP maturity & returns
+- [FD Calculator](https://gaulecalculator.com/tools/fd-calc): Fixed Deposit maturity amount & interest calculator
+- [13% VAT](https://gaulecalculator.com/tools/vat): Nepal 13% VAT addition or reverse extraction from gross
+- [NPR ⇄ INR](https://gaulecalculator.com/tools/npr-inr): NPR to INR and INR to NPR conversion with custom battā/rate
+- [NEA Bill](https://gaulecalculator.com/tools/nea-bill): Nepal Electricity Authority domestic slab electricity bill calculator
+- [Income Tax](https://gaulecalculator.com/tools/income-tax): Nepal individual & married salary tax slab deduction calculator
+- [🚜 Khet Jotai – Tractor Rent](https://gaulecalculator.com/tools/khet-jotai): Khet Jotai – Tractor Time & Rent Calculator with exact NPR billing, history & PDF receipt
+- [Car Booking Manager](https://gaulecalculator.com/tools/car-booking): Complete car booking ledger: customer details, route, advance, due balance, WhatsApp & PDF receipt
+
+### Shop & Dukaan
+- [Price ↔ Weight](https://gaulecalculator.com/tools/price-weight): Calculate grams from money & price from weight
+- [Calculator](https://gaulecalculator.com/tools/calculator): Clean standard & pocket mathematical calculator
+- [Percentage](https://gaulecalculator.com/tools/percentage): Percentage calculator, discount & markup calculations
+- [Shop Billing](https://gaulecalculator.com/tools/shop-billing): Quick counter retail billing slip with print & WhatsApp share
+- [Profit & Loss](https://gaulecalculator.com/tools/profit-loss): Calculate net profit margin, loss and markup percentage
+- [Discount](https://gaulecalculator.com/tools/discount): Find final discounted price and total money saved
+- [Smart Khata](https://gaulecalculator.com/tools/smart-khata): Digital Udharo / Jama khata ledger with customer tracking
+
+### Dates & Patro
+- [Date Conv](https://gaulecalculator.com/tools/date-conv): Instant Vikram Samvat (BS) ⇄ Gregorian (AD) converter
+- [Age Calc](https://gaulecalculator.com/tools/age-calc): Calculate exact age in years, months, days and next birthday
+- [Nepali Patro](https://gaulecalculator.com/tools/nepali-patro): Nepali Bikram Sambat calendar, festivals, public holidays & tithi
+- [Date Diff](https://gaulecalculator.com/tools/date-diff): Exact days, weeks, months and workdays between two dates
+- [राम नाम जाप काउंटर](https://gaulecalculator.com/tools/ram-naam-jaap): Offline Hindi voice ॥ सीताराम ॥ Jaap counter with background support & history
+- [राधे जाप काउंटर](https://gaulecalculator.com/tools/radhe-radhe-jaap): Offline Hindi voice ॥ राधे ॥ Jaap counter with 108 auto-stop & devotional bhajan
+
+### Construction & Ghar
+- [Brick Calc](https://gaulecalculator.com/tools/brick-calc): Calculate number of bricks needed for 4" & 9" walls in Nepal
+- [Sand & Gravel](https://gaulecalculator.com/tools/sand-gravel): Estimate sand, aggregate & gravel in CFT and tipper loads
+- [Steel Rebar](https://gaulecalculator.com/tools/steel-rebar): Calculate weight of rebar by diameter (8mm, 10mm, 12mm, 16mm)
+- [Tiles Calc](https://gaulecalculator.com/tools/tiles-calc): Calculate tile boxes, wastage & pieces for room dimensions
+- [CFT & CBM](https://gaulecalculator.com/tools/cft-cbm): Calculate cubic feet (CFT) & cubic meters (CBM) for timber & freight
+
+### Scanner & QR
+- [QR Generator](https://gaulecalculator.com/tools/qr-generator): Offline QR generator for Text, URL, Wi-Fi, Phone, Email, vCard & SMS with PNG/JPG export
+- [QR Scanner](https://gaulecalculator.com/tools/qr-scanner): Offline camera & gallery QR scanner with URL safety warning & Wi-Fi privacy guard
+
+## Crawler & Sitemap References
+
+- Sitemap: https://gaulecalculator.com/sitemap.xml
+- Robots Policy: https://gaulecalculator.com/robots.txt

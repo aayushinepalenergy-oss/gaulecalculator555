@@ -35,6 +35,13 @@ import {
   validateBackupMetadataPayload,
   evaluateSyncWriteGuard,
   evaluateBackupValidationGuard,
+  isValidInstallationIdServer,
+  validateInstallationRegistrationPayload,
+  validateSmartAnnouncementPayload,
+  isInstallationEligibleForAnnouncement,
+  evaluateAnnouncementAudience,
+  ServerAppInstallationRecord,
+  ServerSmartAnnouncementRecord,
 } from './validation.js';
 import {
   computeTrustedRetentionWindow,
@@ -1227,7 +1234,12 @@ async function sendFcmPushToUids(
         data: payload.data,
       });
       resp.responses.forEach((r, idx) => {
-        if (!r.success && r.error?.code === 'messaging/registration-token-not-registered') {
+        const code = r.error?.code;
+        if (
+          !r.success &&
+          (code === 'messaging/registration-token-not-registered' ||
+            code === 'messaging/invalid-registration-token')
+        ) {
           const staleToken = batchTokens[idx];
           const ref = tokenRefs.get(staleToken);
           if (ref) {
@@ -1251,7 +1263,27 @@ export const sendUserNotification = onCall(
     const body = (request.data || {}) as Record<string, unknown>;
     const title = String(body.title || '').trim().slice(0, 160);
     const message = String(body.message || '').trim().slice(0, 2000);
-    const type = String(body.type || 'announcement').trim();
+    const type = String(body.type || 'official_announcement').trim();
+    const allowedNotificationTypes = new Set([
+      'official_announcement',
+      'new_app_update',
+      'new_features',
+      'admin_important_message',
+      'admin_support_reply',
+      'support_chat_message',
+      'announcement',
+      'maintenance',
+      'app_update',
+      'service_info',
+      'account_notice',
+      'new_version',
+      'new_feature',
+      'new_calculator',
+      'important_notice',
+    ]);
+    if (!allowedNotificationTypes.has(type)) {
+      throw new HttpsError('invalid-argument', 'Invalid notification type.');
+    }
     const targetType =
       body.targetType === 'single'
         ? 'single'
@@ -1321,18 +1353,34 @@ export const sendUserNotification = onCall(
       });
 
     if (!scheduledAt || scheduledAt <= now) {
-      const pushUids =
-        targetType === 'single' ? [targetUid] : targetType === 'selected' ? rawTargetUids : [];
-      if (pushUids.length > 0) {
-        await sendFcmPushToUids(db, pushUids, {
-          title,
-          body: message,
-          data: {
-            notificationId: notifId,
-            type,
-            relatedModule: 'home',
-          },
-        });
+      if (targetType === 'all') {
+        await getMessaging()
+          .send({
+            topic: 'gaule_announcements',
+            notification: {
+              title,
+              body: message.slice(0, 220),
+            },
+            data: {
+              notificationId: notifId,
+              type,
+              relatedModule: 'home',
+            },
+          })
+          .catch(() => {});
+      } else {
+        const pushUids = targetType === 'single' ? [targetUid] : rawTargetUids;
+        if (pushUids.length > 0) {
+          await sendFcmPushToUids(db, pushUids, {
+            title,
+            body: message,
+            data: {
+              notificationId: notifId,
+              type,
+              relatedModule: 'home',
+            },
+          });
+        }
       }
     }
 
@@ -2210,6 +2258,80 @@ export const onFeedbackTicketWritten = onDocumentWritten(
     const after = event.data?.after?.data() as Record<string, any> | undefined;
     if (!after || !after.ownerUid) return;
 
+    const db = getProjectFirestore();
+    const ticketId = String(after.ticketId || event.params.ticketId);
+    const ownerUid = String(after.ownerUid);
+
+    const prevHistory = Array.isArray(before?.conversationHistory) ? before.conversationHistory : [];
+    const nextHistory = Array.isArray(after.conversationHistory) ? after.conversationHistory : [];
+    const latestMsg = nextHistory.length > prevHistory.length ? nextHistory[nextHistory.length - 1] : null;
+    const isNewUserTicket = !before;
+    const isNewUserChatMessage =
+      isNewUserTicket || (latestMsg && String(latestMsg.senderRole || '') === 'user');
+
+    if (isNewUserChatMessage) {
+      const chatText = String(
+        latestMsg?.message || after.description || after.title || 'New support message'
+      ).trim();
+      if (chatText) {
+        const chatAt = Number(after.updatedAt || 0) || Timestamp.now().toMillis();
+        const chatNotifId = `fb_chat_${ticketId}_${chatAt}`;
+        const chatTitle = `Support Chat (${ticketId})`;
+        const chatBody = `${String(after.userName || 'User')}: ${chatText.slice(0, 180)}`;
+        try {
+          const adminsSnap = await db
+            .collection('admins')
+            .where('email', '==', 'gaulecalculator@gmail.com')
+            .limit(5)
+            .get();
+          const adminUids = adminsSnap.docs.map((d) => d.id).filter(Boolean);
+          await Promise.all(
+            adminUids.map((adminUid) =>
+              db
+                .collection('users')
+                .doc(adminUid)
+                .collection('notifications')
+                .doc(chatNotifId)
+                .set(
+                  {
+                    notificationId: chatNotifId,
+                    ownerUid: adminUid,
+                    title: chatTitle,
+                    message: chatBody,
+                    type: 'support_chat_message',
+                    createdAt: chatAt,
+                    readAt: null,
+                    isRead: false,
+                    relatedModule: 'support_chat',
+                    relatedRecordId: ticketId,
+                    conversationId: ticketId,
+                    deliveryStatus: 'sent',
+                    expiryAt: null,
+                  },
+                  { merge: true }
+                )
+                .catch(() => {})
+            )
+          );
+          if (adminUids.length > 0) {
+            await sendFcmPushToUids(db, adminUids, {
+              title: chatTitle,
+              body: chatBody,
+              data: {
+                type: 'support_chat_message',
+                notificationId: chatNotifId,
+                ticketId,
+                conversationId: ticketId,
+                relatedModule: 'support_chat',
+              },
+            });
+          }
+        } catch {
+          // Non-fatal if admins lookup fails
+        }
+      }
+    }
+
     const prevReplyAt = Number(before?.adminRepliedAt || 0);
     const nextReplyAt = Number(after.adminRepliedAt || 0);
     const statusChangedToReply =
@@ -2221,9 +2343,6 @@ export const onFeedbackTicketWritten = onDocumentWritten(
       return;
     }
 
-    const db = getProjectFirestore();
-    const ticketId = String(after.ticketId || event.params.ticketId);
-    const ownerUid = String(after.ownerUid);
     const replyText = String(after.adminReply || '').trim();
     const isResolvedOnly = statusChangedToResolved && !(nextReplyAt > prevReplyAt || statusChangedToReply);
     if (!isResolvedOnly && !replyText) return;
@@ -2246,7 +2365,7 @@ export const onFeedbackTicketWritten = onDocumentWritten(
             id: notifId,
             title,
             message: bodyText,
-            type: 'service_info',
+            type: 'admin_support_reply',
             targetType: 'single',
             targetUid: ownerUid,
             targetUids: [ownerUid],
@@ -2274,7 +2393,7 @@ export const onFeedbackTicketWritten = onDocumentWritten(
             ownerUid,
             title,
             message: bodyText,
-            type: isResolvedOnly ? 'support_resolved' : 'support_reply',
+            type: 'admin_support_reply',
             createdAt: eventAt,
             readAt: null,
             isRead: false,
@@ -2293,7 +2412,7 @@ export const onFeedbackTicketWritten = onDocumentWritten(
       title,
       body: bodyText,
       data: {
-        type: isResolvedOnly ? 'support_resolved' : 'support_reply',
+        type: 'admin_support_reply',
         notificationId: notifId,
         ticketId,
         conversationId: ticketId,
@@ -2344,3 +2463,673 @@ export const deleteFeedbackTicketAdmin = onCall(
     return { ok: true, deletedTicketId: ticketId };
   }
 );
+
+// ---------------------------------------------------------------------------
+// SECURE INSTALLATION REGISTRATION & SMART NOTICE ELIGIBILITY SYSTEM
+// ---------------------------------------------------------------------------
+
+async function publishAnnouncementServerCore(
+  db: FirebaseFirestore.Firestore,
+  announcementId: string,
+  nowMs: number
+): Promise<ServerSmartAnnouncementRecord> {
+  const annRef = db.collection('announcements').doc(announcementId);
+  const annSnap = await annRef.get();
+  if (!annSnap.exists) {
+    throw new HttpsError('not-found', 'Announcement not found.');
+  }
+
+  const rawAnn = annSnap.data() as ServerSmartAnnouncementRecord;
+  if (rawAnn.status === 'published' && rawAnn.publishedAt && rawAnn.eligibleInstallationCutoff) {
+    return rawAnn;
+  }
+
+  const publishedAt = nowMs;
+  const eligibleInstallationCutoff = nowMs;
+
+  const instSnap = await db.collection('app_installations').where('status', '==', 'active').get();
+  const installations: ServerAppInstallationRecord[] = instSnap.docs.map((d) => ({
+    ...(d.data() as ServerAppInstallationRecord),
+    installationId: d.id,
+  }));
+
+  const evalResult = evaluateAnnouncementAudience(
+    installations,
+    {
+      ...rawAnn,
+      status: 'published',
+      publishedAt,
+      eligibleInstallationCutoff,
+    },
+    nowMs
+  );
+
+  // Write installation notice snapshots & delivery logs in batches (<= 400 writes per batch)
+  const eligible = evalResult.eligibleInstallations;
+  const tokenToInstallations = new Map<string, string[]>();
+  for (const inst of eligible) {
+    if (inst.fcmToken && inst.fcmToken.trim()) {
+      const tok = inst.fcmToken.trim();
+      const arr = tokenToInstallations.get(tok) || [];
+      arr.push(inst.installationId);
+      tokenToInstallations.set(tok, arr);
+    }
+  }
+
+  for (let i = 0; i < eligible.length; i += 150) {
+    const chunk = eligible.slice(i, i + 150);
+    const batch = db.batch();
+    for (const inst of chunk) {
+      const noticeRef = db
+        .collection('app_installations')
+        .doc(inst.installationId)
+        .collection('notices')
+        .doc(announcementId);
+      batch.set(
+        noticeRef,
+        {
+          announcementId,
+          installationId: inst.installationId,
+          title: rawAnn.title,
+          message: rawAnn.message,
+          type: rawAnn.type,
+          priority: rawAnn.priority,
+          language: rawAnn.language,
+          audienceType: rawAnn.audienceType,
+          boundUid: inst.userType === 'google' ? inst.uid || null : null,
+          userType: inst.userType,
+          publishedAt,
+          eligibleInstallationCutoff,
+          expiresAt: rawAnn.expiresAt || null,
+          relatedModule: rawAnn.relatedModule || 'notifications',
+          deliveryStatus: 'pending',
+          deliveredAt: null,
+          readAt: null,
+          createdAt: nowMs,
+        },
+        { merge: true }
+      );
+
+      const deliveryId = `${announcementId}__${inst.installationId}`;
+      const delRef = db.collection('announcement_deliveries').doc(deliveryId);
+      batch.set(
+        delRef,
+        {
+          deliveryId,
+          announcementId,
+          installationId: inst.installationId,
+          uid: inst.userType === 'google' ? inst.uid || null : null,
+          userType: inst.userType,
+          deliveryStatus: 'pending',
+          fcmAcceptedAt: null,
+          deliveredAt: null,
+          readAt: null,
+          failedAt: null,
+          failureReason: null,
+          updatedAt: nowMs,
+        },
+        { merge: true }
+      );
+    }
+    await batch.commit();
+  }
+
+  // Also materialize for eligible authenticated Google users under /users/{uid}/notifications/{announcementId}
+  const eligibleUids = Array.from(
+    new Set(
+      eligible
+        .filter((e) => e.userType === 'google' && e.uid)
+        .map((e) => String(e.uid))
+    )
+  );
+  for (let i = 0; i < eligibleUids.length; i += 200) {
+    const uidChunk = eligibleUids.slice(i, i + 200);
+    const batch = db.batch();
+    for (const uid of uidChunk) {
+      const userNotifRef = db
+        .collection('users')
+        .doc(uid)
+        .collection('notifications')
+        .doc(`ann_${announcementId}`);
+      batch.set(
+        userNotifRef,
+        {
+          notificationId: `ann_${announcementId}`,
+          announcementId,
+          ownerUid: uid,
+          title: rawAnn.title,
+          message: rawAnn.message,
+          type: rawAnn.type,
+          priority: rawAnn.priority,
+          language: rawAnn.language,
+          createdAt: publishedAt,
+          eligibleInstallationCutoff,
+          readAt: null,
+          isRead: false,
+          relatedModule: rawAnn.relatedModule || 'notifications',
+          deliveryStatus: 'pending',
+          expiryAt: rawAnn.expiresAt || null,
+        },
+        { merge: true }
+      );
+    }
+    await batch.commit();
+  }
+
+  // Dispatch targeted FCM multicast ONLY to eligible installation tokens (never topic broadcast)
+  // NOTE: FCM send acceptance increments ONLY acceptedByFcmCount (NOT deliveredCount).
+  let acceptedByFcmCount = 0;
+  let failedCount = 0;
+  const allTokens = Array.from(tokenToInstallations.keys());
+
+  for (let i = 0; i < allTokens.length; i += 200) {
+    const batchTokens = allTokens.slice(i, i + 200);
+    try {
+      const resp = await getMessaging().sendEachForMulticast({
+        tokens: batchTokens,
+        notification: {
+          title: rawAnn.title,
+          body: rawAnn.message.slice(0, 220),
+        },
+        data: {
+          type: rawAnn.type,
+          notificationId: `ann_${announcementId}`,
+          announcementId,
+          eligibleInstallationCutoff: String(eligibleInstallationCutoff),
+          relatedModule: rawAnn.relatedModule || 'notifications',
+        },
+      });
+      const statusBatch = db.batch();
+      let hasStatusWrites = false;
+
+      resp.responses.forEach((r, idx) => {
+        const tok = batchTokens[idx];
+        const instIds = tokenToInstallations.get(tok) || [];
+        if (r.success) {
+          acceptedByFcmCount += instIds.length;
+          for (const instId of instIds) {
+            const delRef = db.collection('announcement_deliveries').doc(`${announcementId}__${instId}`);
+            statusBatch.set(
+              delRef,
+              {
+                deliveryStatus: 'fcm_accepted',
+                fcmAcceptedAt: nowMs,
+                updatedAt: nowMs,
+              },
+              { merge: true }
+            );
+            hasStatusWrites = true;
+          }
+        } else {
+          const code = r.error?.code || 'fcm_error';
+          const isStale =
+            code === 'messaging/registration-token-not-registered' ||
+            code === 'messaging/invalid-registration-token';
+          failedCount += instIds.length;
+          for (const instId of instIds) {
+            const delRef = db.collection('announcement_deliveries').doc(`${announcementId}__${instId}`);
+            statusBatch.set(
+              delRef,
+              {
+                deliveryStatus: 'failed',
+                failedAt: nowMs,
+                failureReason: String(r.error?.message || code).slice(0, 240),
+                updatedAt: nowMs,
+              },
+              { merge: true }
+            );
+            if (isStale) {
+              statusBatch.set(
+                db.collection('app_installations').doc(instId),
+                { fcmToken: null, hasFcmToken: false, updatedAt: nowMs },
+                { merge: true }
+              );
+            }
+            hasStatusWrites = true;
+          }
+        }
+      });
+
+      if (hasStatusWrites) {
+        await statusBatch.commit().catch(() => {});
+      }
+    } catch {
+      // If FCM transport throws for a chunk, records remain 'pending' so client pulls them on launch/sync
+    }
+  }
+
+  const finalRecord: ServerSmartAnnouncementRecord = {
+    ...rawAnn,
+    announcementId,
+    status: 'published',
+    publishedAt,
+    eligibleInstallationCutoff,
+    updatedAt: nowMs,
+    eligibleUsersCount: evalResult.eligibleUsersCount,
+    eligibleGuestInstallationsCount: evalResult.eligibleGuestInstallationsCount,
+    excludedNewInstallationsCount: evalResult.excludedNewInstallationsCount,
+    acceptedByFcmCount,
+    deliveredCount: 0,
+    readCount: 0,
+    pendingCount: Math.max(0, eligible.length - failedCount),
+    failedCount,
+  };
+
+  await annRef.set(finalRecord, { merge: true });
+  return finalRecord;
+}
+
+export const registerInstallation = onCall(
+  { region: 'asia-south1' },
+  async (request) => {
+    const callerUid = request.auth?.uid || null;
+    const validation = validateInstallationRegistrationPayload(request.data, callerUid);
+    if (!validation.ok || !validation.sanitized) {
+      throw new HttpsError('invalid-argument', validation.error || 'Invalid installation payload.');
+    }
+
+    const db = getProjectFirestore();
+    const s = validation.sanitized;
+    const nowMs = Date.now();
+    const ref = db.collection('app_installations').doc(s.installationId);
+
+    const result = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const existing = snap.exists ? (snap.data() as Partial<ServerAppInstallationRecord>) : null;
+      // Server-authoritative registeredAt: immutable once created! Never overwritten on login/logout/switch.
+      const registeredAt =
+        existing && typeof existing.registeredAt === 'number' && existing.registeredAt > 0
+          ? existing.registeredAt
+          : nowMs;
+
+      const record: ServerAppInstallationRecord = {
+        installationId: s.installationId,
+        registeredAt,
+        lastSeenAt: nowMs,
+        userType: s.userType,
+        uid: s.uid,
+        appVersion: s.appVersion,
+        platform: s.platform,
+        status: existing?.status === 'revoked' ? 'revoked' : s.status,
+        fcmToken: s.fcmToken ?? existing?.fcmToken ?? null,
+        hasFcmToken: Boolean(s.fcmToken ?? existing?.fcmToken),
+        notificationPermissionStatus: s.notificationPermissionStatus,
+        updatedAt: nowMs,
+      };
+      tx.set(ref, record, { merge: true });
+      return record;
+    });
+
+    if (result.uid && result.fcmToken) {
+      await db
+        .collection('users')
+        .doc(result.uid)
+        .collection('fcmTokens')
+        .doc(result.installationId)
+        .set(
+          {
+            token: result.fcmToken,
+            installationId: result.installationId,
+            platform: result.platform,
+            updatedAt: nowMs,
+          },
+          { merge: true }
+        )
+        .catch(() => {});
+    }
+
+    return { ok: true, installation: result };
+  }
+);
+
+export const saveAnnouncementDraft = onCall(
+  { enforceAppCheck: true, region: 'asia-south1' },
+  async (request) => {
+    const authInspection = inspectSuperAdminAuthCaller(request.auth as any);
+    if (!authInspection.authorized) {
+      throw new HttpsError('permission-denied', authInspection.reason);
+    }
+    const validation = validateSmartAnnouncementPayload(request.data);
+    if (!validation.ok || !validation.sanitized) {
+      throw new HttpsError('invalid-argument', validation.error || 'Invalid announcement payload.');
+    }
+
+    const db = getProjectFirestore();
+    const s = validation.sanitized;
+    const nowMs = Date.now();
+    const announcementId =
+      s.announcementId || `ann_${nowMs}_${Math.random().toString(36).slice(2, 8)}`;
+
+    const nextStatus =
+      s.scheduledFor && s.scheduledFor > nowMs ? 'scheduled' : 'draft';
+
+    const docData: ServerSmartAnnouncementRecord = {
+      announcementId,
+      title: s.title,
+      message: s.message,
+      type: s.type,
+      priority: s.priority,
+      language: s.language,
+      audienceType: s.audienceType,
+      targetUids: s.targetUids,
+      status: nextStatus,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+      scheduledFor: s.scheduledFor,
+      publishedAt: null,
+      eligibleInstallationCutoff: null,
+      expiresAt: s.expiresAt,
+      relatedModule: s.relatedModule,
+      createdByUid: authInspection.uid,
+      createdByEmail: authInspection.email,
+      eligibleUsersCount: 0,
+      eligibleGuestInstallationsCount: 0,
+      excludedNewInstallationsCount: 0,
+      acceptedByFcmCount: 0,
+      deliveredCount: 0,
+      readCount: 0,
+      pendingCount: 0,
+      failedCount: 0,
+    };
+
+    const ref = db.collection('announcements').doc(announcementId);
+    const existing = await ref.get();
+    if (existing.exists && existing.data()?.status === 'published') {
+      throw new HttpsError('failed-precondition', 'Published announcements cannot be reverted to draft.');
+    }
+
+    await ref.set(docData, { merge: true });
+    return { ok: true, announcement: docData };
+  }
+);
+
+export const publishSmartAnnouncement = onCall(
+  { enforceAppCheck: true, region: 'asia-south1' },
+  async (request) => {
+    const authInspection = inspectSuperAdminAuthCaller(request.auth as any);
+    if (!authInspection.authorized) {
+      throw new HttpsError('permission-denied', authInspection.reason);
+    }
+
+    const body = (request.data || {}) as Record<string, unknown>;
+    const db = getProjectFirestore();
+    const nowMs = Date.now();
+    let announcementId =
+      typeof body.announcementId === 'string' && body.announcementId.trim()
+        ? body.announcementId.trim()
+        : '';
+
+    if (!announcementId || body.title || body.message) {
+      const validation = validateSmartAnnouncementPayload(body);
+      if (!validation.ok || !validation.sanitized) {
+        throw new HttpsError('invalid-argument', validation.error || 'Invalid announcement payload.');
+      }
+      const s = validation.sanitized;
+      announcementId = s.announcementId || announcementId || `ann_${nowMs}_${Math.random().toString(36).slice(2, 8)}`;
+      const draft: ServerSmartAnnouncementRecord = {
+        announcementId,
+        title: s.title,
+        message: s.message,
+        type: s.type,
+        priority: s.priority,
+        language: s.language,
+        audienceType: s.audienceType,
+        targetUids: s.targetUids,
+        status: 'draft',
+        createdAt: nowMs,
+        updatedAt: nowMs,
+        scheduledFor: s.scheduledFor,
+        publishedAt: null,
+        eligibleInstallationCutoff: null,
+        expiresAt: s.expiresAt,
+        relatedModule: s.relatedModule,
+        createdByUid: authInspection.uid,
+        createdByEmail: authInspection.email,
+        eligibleUsersCount: 0,
+        eligibleGuestInstallationsCount: 0,
+        excludedNewInstallationsCount: 0,
+        acceptedByFcmCount: 0,
+        deliveredCount: 0,
+        readCount: 0,
+        pendingCount: 0,
+        failedCount: 0,
+      };
+      await db.collection('announcements').doc(announcementId).set(draft, { merge: true });
+    }
+
+    const published = await publishAnnouncementServerCore(db, announcementId, nowMs);
+    return { ok: true, announcement: published };
+  }
+);
+
+export const getEligibleInstallationNotices = onCall(
+  { region: 'asia-south1' },
+  async (request) => {
+    const body = (request.data || {}) as { installationId?: string };
+    const installationId = String(body.installationId || '').trim();
+    if (!isValidInstallationIdServer(installationId)) {
+      throw new HttpsError('invalid-argument', 'Valid installationId is required.');
+    }
+
+    const db = getProjectFirestore();
+    const instSnap = await db.collection('app_installations').doc(installationId).get();
+    if (!instSnap.exists) {
+      return { ok: true, notices: [] };
+    }
+    const installation = instSnap.data() as ServerAppInstallationRecord;
+    const callerUid = request.auth?.uid && !request.auth.uid.startsWith('guest_') ? request.auth.uid : null;
+    const nowMs = Date.now();
+
+    const noticesSnap = await db
+      .collection('app_installations')
+      .doc(installationId)
+      .collection('notices')
+      .orderBy('publishedAt', 'desc')
+      .limit(100)
+      .get();
+
+    const notices = noticesSnap.docs
+      .map((d) => d.data())
+      .filter((n) => {
+        if (!n) return false;
+        const pubAt = Number(n.publishedAt || 0);
+        const cutoff = Number(n.eligibleInstallationCutoff || pubAt);
+        if (!(installation.registeredAt > 0 && cutoff > 0 && installation.registeredAt < cutoff)) {
+          return false;
+        }
+        if (n.expiresAt && Number(n.expiresAt) > 0 && nowMs >= Number(n.expiresAt)) {
+          return false;
+        }
+        // Account isolation: Google-bound notices require the matching signed-in Google UID; Guest notices only show if not bound to another UID
+        if (n.userType === 'google' || n.boundUid) {
+          return Boolean(callerUid && n.boundUid === callerUid);
+        }
+        return true;
+      });
+
+    return { ok: true, notices };
+  }
+);
+
+export const ackNoticeDelivery = onCall(
+  { region: 'asia-south1' },
+  async (request) => {
+    const body = (request.data || {}) as {
+      installationId?: string;
+      announcementId?: string;
+      action?: 'delivered' | 'read';
+    };
+    const installationId = String(body.installationId || '').trim();
+    const announcementId = String(body.announcementId || '').trim();
+    const action = body.action === 'read' ? 'read' : 'delivered';
+
+    if (!isValidInstallationIdServer(installationId) || !announcementId) {
+      throw new HttpsError('invalid-argument', 'Valid installationId and announcementId are required.');
+    }
+
+    const db = getProjectFirestore();
+    const nowMs = Date.now();
+    const noticeRef = db
+      .collection('app_installations')
+      .doc(installationId)
+      .collection('notices')
+      .doc(announcementId);
+    const delRef = db.collection('announcement_deliveries').doc(`${announcementId}__${installationId}`);
+    const annRef = db.collection('announcements').doc(announcementId);
+
+    const outcome = await db.runTransaction(async (tx) => {
+      const [noticeSnap, delSnap, annSnap] = await Promise.all([
+        tx.get(noticeRef),
+        tx.get(delRef),
+        tx.get(annRef),
+      ]);
+      if (!noticeSnap.exists && !delSnap.exists) {
+        return { ok: false, updated: false };
+      }
+
+      const prevDel = (delSnap.data() || noticeSnap.data() || {}) as Record<string, unknown>;
+      const prevStatus = String(prevDel.deliveryStatus || 'pending');
+      const alreadyDelivered = Boolean(prevDel.deliveredAt) || prevStatus === 'delivered' || prevStatus === 'read';
+      const alreadyRead = Boolean(prevDel.readAt) || prevStatus === 'read';
+
+      const markDeliveredNow = !alreadyDelivered;
+      const markReadNow = action === 'read' && !alreadyRead;
+
+      if (!markDeliveredNow && !markReadNow) {
+        return { ok: true, updated: false, deliveryStatus: prevStatus };
+      }
+
+      const nextStatus = action === 'read' || alreadyRead ? 'read' : 'delivered';
+      const deliveredAt = prevDel.deliveredAt || nowMs;
+      const readAt = action === 'read' ? prevDel.readAt || nowMs : prevDel.readAt || null;
+
+      if (noticeSnap.exists) {
+        tx.set(
+          noticeRef,
+          { deliveryStatus: nextStatus, deliveredAt, readAt, updatedAt: nowMs },
+          { merge: true }
+        );
+      }
+      if (delSnap.exists) {
+        tx.set(
+          delRef,
+          { deliveryStatus: nextStatus, deliveredAt, readAt, updatedAt: nowMs },
+          { merge: true }
+        );
+      }
+      if (annSnap.exists) {
+        const annUpdate: Record<string, unknown> = { updatedAt: nowMs };
+        if (markDeliveredNow) {
+          annUpdate.deliveredCount = FieldValue.increment(1);
+          if (prevStatus === 'pending' || prevStatus === 'fcm_accepted') {
+            annUpdate.pendingCount = FieldValue.increment(-1);
+          }
+        }
+        if (markReadNow) {
+          annUpdate.readCount = FieldValue.increment(1);
+        }
+        tx.set(annRef, annUpdate, { merge: true });
+      }
+
+      return { ok: true, updated: true, deliveryStatus: nextStatus };
+    });
+
+    return outcome;
+  }
+);
+
+export const listInstallationsAdmin = onCall(
+  { enforceAppCheck: true, region: 'asia-south1' },
+  async (request) => {
+    const authInspection = inspectSuperAdminAuthCaller(request.auth as any);
+    if (!authInspection.authorized) {
+      throw new HttpsError('permission-denied', authInspection.reason);
+    }
+    const db = getProjectFirestore();
+    const snap = await db
+      .collection('app_installations')
+      .orderBy('registeredAt', 'desc')
+      .limit(500)
+      .get();
+    return {
+      ok: true,
+      installations: snap.docs.map((d) => {
+        const data = d.data() as ServerAppInstallationRecord;
+        // Return metadata only — never expose raw FCM tokens to admin list
+        return {
+          installationId: data.installationId || d.id,
+          registeredAt: data.registeredAt,
+          lastSeenAt: data.lastSeenAt,
+          userType: data.userType,
+          uid: data.uid || null,
+          appVersion: data.appVersion,
+          platform: data.platform,
+          status: data.status,
+          hasFcmToken: Boolean(data.hasFcmToken || data.fcmToken),
+          notificationPermissionStatus: data.notificationPermissionStatus,
+          updatedAt: data.updatedAt,
+        };
+      }),
+    };
+  }
+);
+
+export const listAnnouncementsAdmin = onCall(
+  { enforceAppCheck: true, region: 'asia-south1' },
+  async (request) => {
+    const authInspection = inspectSuperAdminAuthCaller(request.auth as any);
+    if (!authInspection.authorized) {
+      throw new HttpsError('permission-denied', authInspection.reason);
+    }
+    const db = getProjectFirestore();
+    const snap = await db
+      .collection('announcements')
+      .orderBy('createdAt', 'desc')
+      .limit(100)
+      .get();
+    return {
+      ok: true,
+      announcements: snap.docs.map((d) => d.data()),
+    };
+  }
+);
+
+export const processScheduledAnnouncements = onSchedule(
+  { schedule: 'every 5 minutes', region: 'asia-south1' },
+  async () => {
+    const db = getProjectFirestore();
+    const nowMs = Date.now();
+
+    const dueSnap = await db
+      .collection('announcements')
+      .where('status', '==', 'scheduled')
+      .where('scheduledFor', '<=', nowMs)
+      .limit(20)
+      .get()
+      .catch(() => null);
+
+    if (dueSnap) {
+      for (const docSnap of dueSnap.docs) {
+        await publishAnnouncementServerCore(db, docSnap.id, nowMs).catch(() => {});
+      }
+    }
+
+    const expSnap = await db
+      .collection('announcements')
+      .where('status', '==', 'published')
+      .where('expiresAt', '>', 0)
+      .where('expiresAt', '<=', nowMs)
+      .limit(50)
+      .get()
+      .catch(() => null);
+
+    if (expSnap && !expSnap.empty) {
+      const batch = db.batch();
+      for (const docSnap of expSnap.docs) {
+        batch.set(docSnap.ref, { status: 'expired', updatedAt: nowMs }, { merge: true });
+      }
+      await batch.commit().catch(() => {});
+    }
+  }
+);
+

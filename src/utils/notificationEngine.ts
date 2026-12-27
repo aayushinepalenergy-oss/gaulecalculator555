@@ -34,10 +34,11 @@ export type ReminderCategory =
   | 'birthday'
   | 'panchang'
   | 'hisab'
-  | 'payment';
+  | 'payment'
+  | 'invoice';
 
 export type ReminderDateType = 'BS' | 'AD';
-export type ReminderRepeatFrequency = 'none' | 'daily' | 'weekly' | 'monthly';
+export type ReminderRepeatFrequency = 'none' | 'daily' | 'weekly' | 'monthly' | 'yearly';
 export type ReminderRepeat = ReminderRepeatFrequency;
 
 export interface AppReminder {
@@ -53,12 +54,15 @@ export interface AppReminder {
   bsMonth?: number; // 1-12
   bsDay?: number;   // 1-32
   timeStr: string;  // HH:mm
+  leadMinutes?: number; // 0 = at time, 15 = 15m before, 60 = 1h before, 1440 = 1d before
   repeat?: ReminderRepeatFrequency;
   reminderModule?: NotificationTargetModule | 'custom';
   relatedRecordId?: string;
   customerName?: string;
   pendingAmount?: number;
   snoozedUntil?: number | null;
+  completed?: boolean;
+  completedAt?: number | null;
   enabled: boolean;
   createdAt: string;
   updatedAt?: number;
@@ -125,6 +129,7 @@ function advanceAdDateStr(adDate: string, repeat: ReminderRepeatFrequency): stri
   if (repeat === 'daily') base.setDate(base.getDate() + 1);
   else if (repeat === 'weekly') base.setDate(base.getDate() + 7);
   else if (repeat === 'monthly') base.setMonth(base.getMonth() + 1);
+  else if (repeat === 'yearly') base.setFullYear(base.getFullYear() + 1);
   return `${base.getFullYear()}-${String(base.getMonth() + 1).padStart(2, '0')}-${String(
     base.getDate()
   ).padStart(2, '0')}`;
@@ -140,6 +145,92 @@ function parseHhMmToMinutes(timeStr: string): number {
   const match = String(timeStr || '09:00').match(/^(\d{1,2}):(\d{2})$/);
   if (!match) return 9 * 60;
   return Number(match[1]) * 60 + Number(match[2]);
+}
+
+function computeNextTriggerAtMs(rem: AppReminder, now = new Date()): number | null {
+  if (!rem.enabled || rem.completed) return null;
+  if (rem.snoozedUntil && rem.snoozedUntil > now.getTime()) {
+    return rem.snoozedUntil;
+  }
+  const timeMatch = String(rem.timeStr || '09:00').match(/^(\d{1,2}):(\d{2})$/);
+  const hh = timeMatch ? Math.min(23, Math.max(0, Number(timeMatch[1]))) : 9;
+  const mm = timeMatch ? Math.min(59, Math.max(0, Number(timeMatch[2]))) : 0;
+  const leadMs = Math.max(0, Number(rem.leadMinutes || 0)) * 60_000;
+
+  if (rem.dateType === 'AD' && rem.adDate) {
+    const dt = new Date(`${rem.adDate}T${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:00`);
+    if (Number.isNaN(dt.getTime())) return null;
+    let triggerMs = dt.getTime() - leadMs;
+    if (triggerMs <= now.getTime() && rem.repeat && rem.repeat !== 'none') {
+      const nextDate = advanceAdDateStr(rem.adDate, rem.repeat);
+      const dt2 = new Date(`${nextDate}T${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:00`);
+      if (!Number.isNaN(dt2.getTime())) {
+        triggerMs = dt2.getTime() - leadMs;
+      }
+    }
+    return triggerMs;
+  }
+
+  // BS or repeat daily fallback for native scheduling
+  const todayBs = adToBs(now);
+  if (rem.repeat === 'daily') {
+    const candidate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm, 0, 0);
+    let triggerMs = candidate.getTime() - leadMs;
+    if (triggerMs <= now.getTime()) triggerMs += 24 * 60 * 60_000;
+    return triggerMs;
+  }
+  if (rem.bsMonth && rem.bsDay && rem.bsMonth === todayBs.month && rem.bsDay === todayBs.day) {
+    const candidate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm, 0, 0);
+    return candidate.getTime() - leadMs;
+  }
+  return null;
+}
+
+function getReminderChannelNotifType(category: ReminderCategory): UnifiedNotificationType {
+  if (category === 'payment') return 'payment_due_reminder';
+  if (category === 'invoice') return 'invoice_reminder';
+  return 'hisab_reminder';
+}
+
+function resolveReminderTargetModule(rem: AppReminder): NotificationTargetModule {
+  if (rem.reminderModule && rem.reminderModule !== 'custom') return rem.reminderModule;
+  if (rem.category === 'invoice') return 'invoice_maker';
+  if (rem.category === 'payment' || rem.category === 'hisab') return 'reminders';
+  return 'calendar';
+}
+
+function pushRemindersToNativeAndroid(reminders: AppReminder[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const bridge = (window as any).AndroidNotifications;
+    if (typeof bridge?.syncAllRemindersJson !== 'function') return;
+    const now = new Date();
+    const payload = reminders
+      .map((rem) => {
+        const triggerAtMs = computeNextTriggerAtMs(rem, now);
+        if (!triggerAtMs || !rem.enabled || rem.completed) return null;
+        return {
+          id: rem.id,
+          title: rem.titleEn || rem.titleNe || 'Reminder',
+          message: [
+            rem.customerName,
+            rem.notes || 'Scheduled reminder due now.',
+            rem.pendingAmount && rem.pendingAmount > 0
+              ? `Pending: Rs. ${rem.pendingAmount.toLocaleString('en-IN')}`
+              : null,
+          ]
+            .filter(Boolean)
+            .join(' • '),
+          type: getReminderChannelNotifType(rem.category),
+          relatedModule: resolveReminderTargetModule(rem),
+          relatedRecordId: rem.relatedRecordId || rem.id,
+          repeat: rem.repeat || 'none',
+          triggerAtMs,
+        };
+      })
+      .filter(Boolean);
+    bridge.syncAllRemindersJson(JSON.stringify(payload));
+  } catch {}
 }
 
 export const notificationEngine = {
@@ -204,6 +295,7 @@ export const notificationEngine = {
     reminders.push(newRem);
     try {
       setStorageItem(getScopedRemindersKey(), JSON.stringify(reminders));
+      pushRemindersToNativeAndroid(reminders);
       if (uid) {
         void syncEngine.pushItemChange(
           uid,
@@ -238,6 +330,7 @@ export const notificationEngine = {
     reminders[index] = updated;
     try {
       setStorageItem(getScopedRemindersKey(), JSON.stringify(reminders));
+      pushRemindersToNativeAndroid(reminders);
       if (uid) {
         void syncEngine.pushItemChange(
           uid,
@@ -259,7 +352,43 @@ export const notificationEngine = {
 
   snoozeReminder(id: string, minutes = 60): boolean {
     const snoozedUntil = Date.now() + Math.max(1, minutes) * 60_000;
-    return this.updateReminder(id, { snoozedUntil, enabled: true });
+    return this.updateReminder(id, { snoozedUntil, enabled: true, completed: false });
+  },
+
+  markReminderCompleted(id: string): boolean {
+    return this.updateReminder(id, {
+      completed: true,
+      completedAt: Date.now(),
+      enabled: false,
+      snoozedUntil: null,
+    });
+  },
+
+  syncNativeReminders(): void {
+    pushRemindersToNativeAndroid(this.getAllReminders());
+  },
+
+  consumePendingNativeReminderActions(): number {
+    if (typeof window === 'undefined') return 0;
+    try {
+      const raw = (window as any).AndroidNotifications?.consumePendingActionsJson?.();
+      if (!raw) return 0;
+      const actions = JSON.parse(String(raw));
+      if (!Array.isArray(actions) || actions.length === 0) return 0;
+      let applied = 0;
+      for (const act of actions) {
+        const id = String(act?.reminderId || '').trim();
+        if (!id) continue;
+        if (act?.action === 'snooze') {
+          if (this.snoozeReminder(id, Number(act?.minutes || 60))) applied += 1;
+        } else if (act?.action === 'complete') {
+          if (this.markReminderCompleted(id)) applied += 1;
+        }
+      }
+      return applied;
+    } catch {
+      return 0;
+    }
   },
 
   deleteReminder(id: string): boolean {
@@ -280,6 +409,7 @@ export const notificationEngine = {
     const filtered = reminders.filter((r) => r.id !== id);
     try {
       setStorageItem(getScopedRemindersKey(), JSON.stringify(filtered));
+      pushRemindersToNativeAndroid(filtered);
       if (uid) {
         void syncEngine.pushItemChange(
           uid,
@@ -307,11 +437,16 @@ export const notificationEngine = {
     const target = reminders.find((r) => r.id === id);
     if (!target) return false;
     target.enabled = !target.enabled;
+    if (target.enabled) {
+      target.completed = false;
+      target.completedAt = null;
+    }
     target.snoozedUntil = null;
     target.updatedAt = Date.now();
     if (uid) target.ownerUid = uid;
     try {
       setStorageItem(getScopedRemindersKey(), JSON.stringify(reminders));
+      pushRemindersToNativeAndroid(reminders);
       if (uid) {
         void syncEngine.pushItemChange(
           uid,
@@ -350,7 +485,7 @@ export const notificationEngine = {
     let triggeredCount = 0;
 
     for (const rem of reminders) {
-      if (!rem.enabled) continue;
+      if (!rem.enabled || rem.completed) continue;
       if (rem.lastNotifiedDate === todayAd && !rem.snoozedUntil) continue;
 
       let isDue = false;
@@ -362,22 +497,30 @@ export const notificationEngine = {
         }
       } else {
         const targetMin = parseHhMmToMinutes(rem.timeStr || '09:00');
-        if (nowMin < targetMin) continue;
-
+        const leadMinutes = Math.max(0, Number(rem.leadMinutes || 0));
         if (rem.repeat === 'daily') {
+          const triggerMin = Math.max(0, targetMin - leadMinutes);
+          if (nowMin < triggerMin) continue;
           isDue = !rem.adDate || todayAd >= rem.adDate;
         } else if (rem.dateType === 'AD' && rem.adDate) {
-          isDue = todayAd >= rem.adDate;
+          const baseDt = new Date(`${rem.adDate}T00:00:00`);
+          if (!Number.isNaN(baseDt.getTime())) {
+            const targetDt = new Date(baseDt.getTime() + targetMin * 60_000 - leadMinutes * 60_000);
+            isDue = nowMs >= targetDt.getTime();
+          } else {
+            isDue = todayAd >= rem.adDate && nowMin >= targetMin;
+          }
         } else if (rem.bsMonth && rem.bsDay) {
+          const triggerMin = Math.max(0, targetMin - leadMinutes);
           const yearMatch = !rem.bsYear || rem.bsYear === todayBs.year;
-          isDue = yearMatch && rem.bsMonth === todayBs.month && rem.bsDay === todayBs.day;
+          isDue = yearMatch && rem.bsMonth === todayBs.month && rem.bsDay === todayBs.day && nowMin >= triggerMin;
         }
       }
 
       if (!isDue) continue;
 
-      // Verify pending payment reminders against live records before notifying
-      if (rem.category === 'payment') {
+      // Verify pending payment / invoice reminders against live records before notifying
+      if (rem.category === 'payment' || rem.category === 'invoice') {
         const check = verifyModulePendingDueExists(
           uidHint,
           rem.reminderModule && rem.reminderModule !== 'custom' ? rem.reminderModule : undefined,
@@ -388,25 +531,16 @@ export const notificationEngine = {
           this.updateReminder(rem.id, {
             lastNotifiedDate: todayAd,
             snoozedUntil: null,
+            completed: rem.repeat && rem.repeat !== 'none' ? false : true,
+            completedAt: rem.repeat && rem.repeat !== 'none' ? null : nowMs,
             enabled: rem.repeat && rem.repeat !== 'none' ? true : false,
           });
           continue;
         }
       }
 
-      const notifType: UnifiedNotificationType =
-        rem.category === 'payment'
-          ? rem.relatedRecordId
-            ? 'pending_payment_reminder'
-            : 'payment_reminder'
-          : 'hisab_reminder';
-
-      const targetModule: NotificationTargetModule =
-        rem.reminderModule && rem.reminderModule !== 'custom'
-          ? rem.reminderModule
-          : rem.category === 'payment' || rem.category === 'hisab'
-          ? 'reminders'
-          : 'calendar';
+      const notifType: UnifiedNotificationType = getReminderChannelNotifType(rem.category);
+      const targetModule: NotificationTargetModule = resolveReminderTargetModule(rem);
 
       const title = rem.titleEn || rem.titleNe || 'Reminder';
       const msgParts = [rem.notes || 'Scheduled reminder due now.'];

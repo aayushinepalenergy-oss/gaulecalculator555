@@ -1,0 +1,82 @@
+# robots.txt for GAULE Calculator (https://gaulecalculator.com)
+
+User-agent: *
+Allow: /
+Allow: /tools
+Allow: /tools/
+Allow: /privacy
+Allow: /hamro-pasal
+
+# Private user data, account sync & confidential admin routes
+Disallow: /admin
+Disallow: /admin_panel
+Disallow: /admin-panel
+Disallow: /api/
+Disallow: /notebook
+Disallow: /notebook-dudh
+Disallow: /notebook-car
+Disallow: /history
+Disallow: /recycle-bin
+Disallow: /settings
+Disallow: /backup-restore
+Disallow: /connected-devices
+Disallow: /storage-monitor
+Disallow: /version-history
+Disallow: /data-manager
+Disallow: /data-migration
+Disallow: /shared-hisab
+Disallow: /shared/
+Disallow: /auth-relay.html
+
+# AI Search & LLM Crawlers (Public pages allowed, private routes disallowed)
+User-agent: OAI-SearchBot
+Allow: /
+Disallow: /admin
+Disallow: /api/
+Disallow: /notebook
+Disallow: /history
+Disallow: /settings
+Disallow: /shared-hisab
+Disallow: /shared/
+
+User-agent: GPTBot
+Allow: /
+Disallow: /admin
+Disallow: /api/
+Disallow: /notebook
+Disallow: /history
+Disallow: /settings
+Disallow: /shared-hisab
+Disallow: /shared/
+
+User-agent: ClaudeBot
+Allow: /
+Disallow: /admin
+Disallow: /api/
+Disallow: /notebook
+Disallow: /history
+Disallow: /settings
+Disallow: /shared-hisab
+Disallow: /shared/
+
+User-agent: PerplexityBot
+Allow: /
+Disallow: /admin
+Disallow: /api/
+Disallow: /notebook
+Disallow: /history
+Disallow: /settings
+Disallow: /shared-hisab
+Disallow: /shared/
+
+User-agent: Google-Extended
+Allow: /
+Disallow: /admin
+Disallow: /api/
+Disallow: /notebook
+Disallow: /history
+Disallow: /settings
+Disallow: /shared-hisab
+Disallow: /shared/
+
+Sitemap: https://gaulecalculator.com/sitemap.xml

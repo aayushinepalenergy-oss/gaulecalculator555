@@ -2,6 +2,7 @@ package com.ghaule.calculator
 
 import android.app.Application
 import com.ghaule.calculator.error.GauleErrorManager
+import com.ghaule.calculator.notifications.NotificationChannels
 import com.ghaule.calculator.sync.GauleFirebaseProvider
 import com.ghaule.calculator.sync.GauleOfflineDatabase
 import com.ghaule.calculator.sync.NetworkConnectivityObserver
@@ -33,6 +34,7 @@ class GauleApplication : Application() {
         super.onCreate()
 
         GauleErrorManager.installGlobalHandler(this)
+        runCatching { NotificationChannels.ensureChannelsCreated(this) }
 
         runCatching {
             connectivityObserver = NetworkConnectivityObserver(this).also {

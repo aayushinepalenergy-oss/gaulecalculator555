@@ -879,6 +879,100 @@
         "unreadByUser",
         "conversationHistory"
       ]
+    },
+    "AppInstallation": {
+      "title": "AppInstallation",
+      "description": "Server-confirmed cryptographic app installation record with immutable server-side registeredAt timestamp",
+      "type": "object",
+      "properties": {
+        "installationId": { "type": "string" },
+        "registeredAt": { "type": "number" },
+        "lastSeenAt": { "type": "number" },
+        "userType": { "type": "string", "enum": ["guest", "google"] },
+        "uid": { "type": ["string", "null"] },
+        "appVersion": { "type": "string" },
+        "platform": { "type": "string", "enum": ["android", "web"] },
+        "status": { "type": "string", "enum": ["active", "inactive", "revoked"] },
+        "fcmToken": { "type": ["string", "null"] },
+        "hasFcmToken": { "type": "boolean" },
+        "notificationPermissionStatus": { "type": "string" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["installationId", "registeredAt", "lastSeenAt", "userType", "appVersion", "platform", "status", "updatedAt"]
+    },
+    "SmartAnnouncement": {
+      "title": "SmartAnnouncement",
+      "description": "Super Admin announcement with installation-time eligibility cutoff and separate FCM vs confirmed delivery tracking",
+      "type": "object",
+      "properties": {
+        "announcementId": { "type": "string" },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "type": { "type": "string" },
+        "status": { "type": "string", "enum": ["draft", "scheduled", "published", "expired"] },
+        "audienceType": { "type": "string", "enum": ["all_eligible", "google_only", "guest_only", "selected_users"] },
+        "targetUids": { "type": "array", "items": { "type": "string" } },
+        "language": { "type": "string" },
+        "priority": { "type": "string", "enum": ["normal", "high", "urgent"] },
+        "publishedAt": { "type": ["number", "null"] },
+        "scheduledAt": { "type": ["number", "null"] },
+        "expiresAt": { "type": ["number", "null"] },
+        "eligibleInstallationCutoff": { "type": ["number", "null"] },
+        "createdByUid": { "type": "string" },
+        "createdByEmail": { "type": "string" },
+        "eligibleUsersCount": { "type": "number" },
+        "eligibleGuestInstallationsCount": { "type": "number" },
+        "excludedNewInstallationsCount": { "type": "number" },
+        "acceptedByFcmCount": { "type": "number" },
+        "deliveredCount": { "type": "number" },
+        "readCount": { "type": "number" },
+        "pendingCount": { "type": "number" },
+        "failedCount": { "type": "number" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["announcementId", "title", "message", "type", "status", "audienceType", "createdByUid", "createdByEmail", "createdAt", "updatedAt"]
+    },
+    "AnnouncementNoticeSnapshot": {
+      "title": "AnnouncementNoticeSnapshot",
+      "description": "Eligibility-verified announcement materialized strictly for an installation registered before publishedAt",
+      "type": "object",
+      "properties": {
+        "announcementId": { "type": "string" },
+        "installationId": { "type": "string" },
+        "uid": { "type": ["string", "null"] },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "type": { "type": "string" },
+        "priority": { "type": "string" },
+        "publishedAt": { "type": "number" },
+        "expiresAt": { "type": ["number", "null"] },
+        "deliveryStatus": { "type": "string", "enum": ["pending", "fcm_accepted", "delivered", "read", "failed"] },
+        "deliveredAt": { "type": ["number", "null"] },
+        "readAt": { "type": ["number", "null"] },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["announcementId", "installationId", "title", "message", "type", "publishedAt", "deliveryStatus", "createdAt", "updatedAt"]
+    },
+    "AnnouncementDelivery": {
+      "title": "AnnouncementDelivery",
+      "description": "Per-target delivery lifecycle record tracking pending, fcm_accepted, confirmed delivered, read, and failed states",
+      "type": "object",
+      "properties": {
+        "deliveryId": { "type": "string" },
+        "announcementId": { "type": "string" },
+        "installationId": { "type": "string" },
+        "uid": { "type": ["string", "null"] },
+        "recipientType": { "type": "string", "enum": ["google", "guest"] },
+        "deliveryStatus": { "type": "string", "enum": ["pending", "fcm_accepted", "delivered", "read", "failed"] },
+        "eligibleAtCutoff": { "type": "boolean" },
+        "deliveredAt": { "type": ["number", "null"] },
+        "readAt": { "type": ["number", "null"] },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["deliveryId", "announcementId", "installationId", "recipientType", "deliveryStatus", "eligibleAtCutoff", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -1157,6 +1251,22 @@
     "/feedback_tickets/{ticketId}": {
       "schema": "FeedbackTicket",
       "description": "User feedback and support tickets (owner create/read/follow-up only; Super Admin read/reply/status/delete)"
+    },
+    "/app_installations/{installationId}": {
+      "schema": "AppInstallation",
+      "description": "Persistent app installation records with server-authoritative registeredAt cutoff timestamps"
+    },
+    "/app_installations/{installationId}/notices/{announcementId}": {
+      "schema": "AnnouncementNoticeSnapshot",
+      "description": "Eligibility-verified announcement deliveries isolated per installation"
+    },
+    "/announcements/{announcementId}": {
+      "schema": "SmartAnnouncement",
+      "description": "Super Admin smart announcements with installation-time eligibility cutoff and separate FCM vs confirmed delivery metrics"
+    },
+    "/announcement_deliveries/{deliveryId}": {
+      "schema": "AnnouncementDelivery",
+      "description": "Per-target delivery and read receipt tracking for Smart Announcements"
     }
   }
 }

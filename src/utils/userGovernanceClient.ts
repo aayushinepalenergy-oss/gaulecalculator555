@@ -26,9 +26,11 @@ import {
   auth,
   checkFirestoreDatabaseAvailability,
   db,
+  functions,
   handleFirestoreError,
   OperationType,
 } from '../firebase/config';
+import { httpsCallable } from 'firebase/functions';
 import { CURRENT_APP_VERSION } from './appConfigManager';
 import { adminRoleManager } from './adminRoleManager';
 import { getKathmanduDateKey } from './kathmanduTime';
@@ -36,8 +38,11 @@ import {
   AccountActionHistoryRecord,
   AccountStatusValue,
   AdminAuditLogRecord,
+  AnnouncementAudienceType,
+  AppInstallationRecord,
   ManagedUserAccountRecord,
   OperationalAccountAnalytics,
+  SmartAnnouncementRecord,
   UserNotificationRecord,
   UserNotificationType,
   UserProfile,
@@ -987,3 +992,224 @@ export async function sendAdminUserNotification(input: {
     auditEntry: payload.auditEntry,
   };
 }
+
+export interface AdminInstallationsPayload {
+  installations: AppInstallationRecord[];
+  summary: {
+    total: number;
+    active: number;
+    guest: number;
+    google: number;
+    fcmReady: number;
+  };
+}
+
+export async function fetchAdminInstallations(): Promise<AdminInstallationsPayload> {
+  const token = await getSuperAdminAuthToken();
+  if (!token) {
+    throw new Error('Verified Admin sign-in session required.');
+  }
+
+  try {
+    const resp = await fetch('/api/v1/admin/installations', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+    });
+    const payload = await resp.json().catch(() => null);
+    if (resp.ok && payload?.success && Array.isArray(payload.installations)) {
+      return {
+        installations: payload.installations,
+        summary: payload.summary,
+      };
+    }
+  } catch {}
+
+  try {
+    const fn = httpsCallable(functions, 'listInstallationsAdmin');
+    const res = await fn({});
+    const data = res.data as any;
+    if (data?.ok && Array.isArray(data.installations)) {
+      const list = data.installations as AppInstallationRecord[];
+      return {
+        installations: list,
+        summary: {
+          total: list.length,
+          active: list.filter((i) => i.status === 'active').length,
+          guest: list.filter((i) => i.userType === 'guest').length,
+          google: list.filter((i) => i.userType === 'google').length,
+          fcmReady: list.filter((i) => Boolean(i.hasFcmToken)).length,
+        },
+      };
+    }
+  } catch {}
+
+  // Super Admin Firestore fallback (never exposes private user ledgers)
+  const snap = await getDocs(
+    query(collection(db, 'app_installations'), orderBy('registeredAt', 'desc'), limit(500))
+  );
+  const list: AppInstallationRecord[] = snap.docs.map((d) => {
+    const raw = d.data() as AppInstallationRecord;
+    return {
+      installationId: raw.installationId || d.id,
+      registeredAt: raw.registeredAt ?? null,
+      lastSeenAt: raw.lastSeenAt ?? null,
+      userType: raw.userType === 'google' ? 'google' : 'guest',
+      uid: raw.uid ?? null,
+      appVersion: raw.appVersion || 'unknown',
+      platform: raw.platform === 'android' ? 'android' : 'web',
+      status: raw.status || 'active',
+      hasFcmToken: Boolean(raw.hasFcmToken || raw.fcmToken),
+      notificationPermissionStatus: raw.notificationPermissionStatus || 'unknown',
+      updatedAt: Number(raw.updatedAt || 0),
+    };
+  });
+  return {
+    installations: list,
+    summary: {
+      total: list.length,
+      active: list.filter((i) => i.status === 'active').length,
+      guest: list.filter((i) => i.userType === 'guest').length,
+      google: list.filter((i) => i.userType === 'google').length,
+      fcmReady: list.filter((i) => Boolean(i.hasFcmToken)).length,
+    },
+  };
+}
+
+export async function fetchAdminAnnouncements(): Promise<SmartAnnouncementRecord[]> {
+  const token = await getSuperAdminAuthToken();
+  if (!token) {
+    throw new Error('Verified Admin sign-in session required.');
+  }
+
+  try {
+    const resp = await fetch('/api/v1/admin/announcements', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+    });
+    const payload = await resp.json().catch(() => null);
+    if (resp.ok && payload?.success && Array.isArray(payload.announcements)) {
+      return payload.announcements;
+    }
+  } catch {}
+
+  try {
+    const fn = httpsCallable(functions, 'listAnnouncementsAdmin');
+    const res = await fn({});
+    const data = res.data as any;
+    if (data?.ok && Array.isArray(data.announcements)) {
+      return data.announcements;
+    }
+  } catch {}
+
+  const snap = await getDocs(
+    query(collection(db, 'announcements'), orderBy('createdAt', 'desc'), limit(100))
+  );
+  return snap.docs.map((d) => d.data() as SmartAnnouncementRecord);
+}
+
+export interface SaveOrPublishAnnouncementInput {
+  announcementId?: string;
+  title: string;
+  message: string;
+  type:
+    | 'official_announcement'
+    | 'admin_important_message'
+    | 'new_app_update'
+    | 'new_features';
+  priority: 'normal' | 'high' | 'urgent';
+  language: 'en' | 'hi' | 'ne';
+  audienceType: AnnouncementAudienceType;
+  targetUids?: string[];
+  scheduledFor?: number | null;
+  expiresAt?: number | null;
+  relatedModule?: string;
+  publishNow?: boolean;
+}
+
+export async function saveAdminAnnouncementDraft(
+  input: SaveOrPublishAnnouncementInput
+): Promise<SmartAnnouncementRecord> {
+  const token = await getSuperAdminAuthToken();
+  if (!token) {
+    throw new Error('Verified Admin sign-in session required.');
+  }
+
+  try {
+    const isEdit = Boolean(input.announcementId);
+    const url = isEdit
+      ? `/api/v1/admin/announcements/${encodeURIComponent(input.announcementId!)}`
+      : '/api/v1/admin/announcements';
+    const resp = await fetch(url, {
+      method: isEdit ? 'PATCH' : 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(input),
+    });
+    const payload = await resp.json().catch(() => null);
+    if (resp.ok && payload?.success && payload?.announcement) {
+      return payload.announcement;
+    }
+    if (resp.status >= 400 && resp.status < 500 && payload?.error) {
+      throw new Error(payload.error);
+    }
+  } catch (err: any) {
+    if (err?.message && !String(err.message).includes('Failed to fetch')) {
+      // Try callable fallback if server IAM was unavailable (503)
+    }
+  }
+
+  const fn = httpsCallable(functions, 'saveAnnouncementDraft');
+  const res = await fn(input);
+  const data = res.data as any;
+  if (data?.ok && data?.announcement) {
+    return data.announcement;
+  }
+  throw new Error('Unable to save announcement draft.');
+}
+
+export async function publishAdminAnnouncement(
+  input: SaveOrPublishAnnouncementInput | { announcementId: string }
+): Promise<SmartAnnouncementRecord> {
+  const token = await getSuperAdminAuthToken();
+  if (!token) {
+    throw new Error('Verified Admin sign-in session required.');
+  }
+
+  try {
+    const isExistingOnly =
+      'announcementId' in input &&
+      input.announcementId &&
+      !('title' in input && input.title);
+    const url = isExistingOnly
+      ? `/api/v1/admin/announcements/${encodeURIComponent(input.announcementId!)}/publish`
+      : '/api/v1/admin/announcements';
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ ...input, publishNow: true }),
+    });
+    const payload = await resp.json().catch(() => null);
+    if (resp.ok && payload?.success && payload?.announcement) {
+      return payload.announcement;
+    }
+    if (resp.status >= 400 && resp.status < 500 && payload?.error) {
+      throw new Error(payload.error);
+    }
+  } catch {}
+
+  const fn = httpsCallable(functions, 'publishSmartAnnouncement');
+  const res = await fn(input);
+  const data = res.data as any;
+  if (data?.ok && data?.announcement) {
+    return data.announcement;
+  }
+  throw new Error('Unable to publish announcement.');
+}
+

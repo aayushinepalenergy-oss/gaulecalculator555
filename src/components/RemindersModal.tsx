@@ -19,6 +19,7 @@ import {
   ToggleRight,
   Edit3,
   AlarmClock,
+  CheckCircle2,
 } from 'lucide-react';
 import { Language } from '../types';
 import {
@@ -62,6 +63,7 @@ export const RemindersModal: React.FC<RemindersModalProps> = ({
   const [bsMonth, setBsMonth] = useState<number>(1);
   const [bsDay, setBsDay] = useState<number>(1);
   const [timeStr, setTimeStr] = useState<string>('09:00');
+  const [leadMinutes, setLeadMinutes] = useState<number>(0);
   const [repeat, setRepeat] = useState<ReminderRepeat>('none');
   const [customerName, setCustomerName] = useState<string>('');
   const [notes, setNotes] = useState<string>('');
@@ -81,6 +83,7 @@ export const RemindersModal: React.FC<RemindersModalProps> = ({
     setBsMonth(1);
     setBsDay(1);
     setTimeStr('09:00');
+    setLeadMinutes(0);
     setRepeat('none');
     setCustomerName('');
     setNotes('');
@@ -130,6 +133,7 @@ export const RemindersModal: React.FC<RemindersModalProps> = ({
     setBsMonth(r.bsMonth || 1);
     setBsDay(r.bsDay || 1);
     setTimeStr(r.timeStr || '09:00');
+    setLeadMinutes(Number(r.leadMinutes || 0));
     setRepeat(r.repeat || 'none');
     setCustomerName(r.customerName || '');
     setNotes(r.notes || '');
@@ -154,10 +158,17 @@ export const RemindersModal: React.FC<RemindersModalProps> = ({
       bsMonth: dateType === 'BS' ? bsMonth : 1,
       bsDay: dateType === 'BS' ? bsDay : 1,
       timeStr,
+      leadMinutes,
       repeat,
       customerName: customerName.trim() || undefined,
       reminderModule:
-        category === 'payment' || category === 'hisab' ? ('khata' as const) : ('tools' as const),
+        category === 'invoice'
+          ? ('invoice_maker' as const)
+          : category === 'payment' || category === 'hisab'
+          ? ('khata' as const)
+          : ('tools' as const),
+      completed: false,
+      completedAt: null,
       enabled: true,
     };
 
@@ -202,10 +213,18 @@ export const RemindersModal: React.FC<RemindersModalProps> = ({
     );
   };
 
+  const handleMarkCompleted = (id: string) => {
+    playSuccessSound();
+    notificationEngine.markReminderCompleted(id);
+    refreshReminders();
+    showToast(language === 'ne' ? 'रिमाइन्डर पूरा भयो' : 'Marked as completed');
+  };
+
   const formatRepeatLabel = (rep?: ReminderRepeat) => {
     if (!rep || rep === 'none') return language === 'ne' ? 'एक पटक' : 'Once';
     if (rep === 'daily') return language === 'ne' ? 'दैनिक' : 'Daily';
     if (rep === 'weekly') return language === 'ne' ? 'साप्ताहिक' : 'Weekly';
+    if (rep === 'yearly') return language === 'ne' ? 'वार्षिक' : 'Yearly';
     return language === 'ne' ? 'मासिक' : 'Monthly';
   };
 
@@ -357,7 +376,8 @@ export const RemindersModal: React.FC<RemindersModalProps> = ({
                     className="w-full px-2.5 py-2 bg-white dark:bg-[#111B2E] border border-[#E4EAF2] dark:border-[#22314F] rounded-xl text-xs text-[#172B4D] dark:text-[#EFF4FB] outline-none"
                   >
                     <option value="hisab">Hisab Reminder</option>
-                    <option value="payment">Customer Payment Reminder (Due-Verified)</option>
+                    <option value="payment">Payment Due Reminder (Due-Verified)</option>
+                    <option value="invoice">Invoice Reminder (Due-Verified)</option>
                     <option value="custom">Custom Event / Task</option>
                     <option value="festival">Festival / Tithi</option>
                   </select>
@@ -376,7 +396,7 @@ export const RemindersModal: React.FC<RemindersModalProps> = ({
                   />
                 </div>
 
-                {(category === 'payment' || category === 'hisab') && (
+                {(category === 'payment' || category === 'hisab' || category === 'invoice') && (
                   <div>
                     <label className="block text-[10px] font-bold text-[#667085] dark:text-[#94A3B8] mb-1">
                       {language === 'ne' ? 'ग्राहकको नाम (ऐच्छिक)' : 'Customer Name (optional)'}
@@ -418,6 +438,7 @@ export const RemindersModal: React.FC<RemindersModalProps> = ({
                       <option value="daily">Daily</option>
                       <option value="weekly">Weekly</option>
                       <option value="monthly">Monthly</option>
+                      <option value="yearly">Yearly</option>
                     </select>
                   </div>
                 </div>
@@ -494,6 +515,22 @@ export const RemindersModal: React.FC<RemindersModalProps> = ({
 
                 <div>
                   <label className="block text-[10px] font-bold text-[#667085] dark:text-[#94A3B8] mb-1">
+                    {language === 'ne' ? 'म्याद अघि सम्झाउने (Lead Time)' : 'Reminder Before Due Date'}
+                  </label>
+                  <select
+                    value={leadMinutes}
+                    onChange={(e) => setLeadMinutes(Number(e.target.value))}
+                    className="w-full px-2 py-2 bg-white dark:bg-[#111B2E] border border-[#E4EAF2] dark:border-[#22314F] rounded-xl text-xs text-[#172B4D] dark:text-[#EFF4FB]"
+                  >
+                    <option value={0}>At scheduled time</option>
+                    <option value={15}>15 minutes before</option>
+                    <option value={60}>1 hour before</option>
+                    <option value={1440}>1 day before</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold text-[#667085] dark:text-[#94A3B8] mb-1">
                     {language === 'ne' ? 'नोट (ऐच्छिक)' : 'Notes (optional)'}
                   </label>
                   <input
@@ -542,8 +579,21 @@ export const RemindersModal: React.FC<RemindersModalProps> = ({
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="font-bold text-[#172B4D] dark:text-[#EFF4FB] truncate">
-                          {r.titleEn || r.titleNe}
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <div
+                            className={`font-bold truncate ${
+                              r.completed
+                                ? 'line-through text-[#667085] dark:text-[#94A3B8]'
+                                : 'text-[#172B4D] dark:text-[#EFF4FB]'
+                            }`}
+                          >
+                            {r.titleEn || r.titleNe}
+                          </div>
+                          {r.completed && (
+                            <span className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 shrink-0">
+                              Completed
+                            </span>
+                          )}
                         </div>
                         {r.customerName && (
                           <div className="text-[10px] text-[#155EEF] dark:text-[#93C5FD] font-semibold">
@@ -562,6 +612,9 @@ export const RemindersModal: React.FC<RemindersModalProps> = ({
                             {r.timeStr}
                           </span>
                           <span>• {formatRepeatLabel(r.repeat)}</span>
+                          {r.leadMinutes && r.leadMinutes > 0 && (
+                            <span>• Early {r.leadMinutes >= 1440 ? '1d' : r.leadMinutes >= 60 ? '1h' : `${r.leadMinutes}m`}</span>
+                          )}
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -595,23 +648,37 @@ export const RemindersModal: React.FC<RemindersModalProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5 pt-1 border-t border-[#E4EAF2]/60 dark:border-[#22314F]/60">
-                      <AlarmClock className="w-3 h-3 text-[#667085] dark:text-[#94A3B8]" />
-                      <span className="text-[10px] text-[#667085] dark:text-[#94A3B8]">Snooze:</span>
-                      <button
-                        type="button"
-                        onClick={() => handleSnooze(r.id, 60)}
-                        className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#F7F9FC] dark:bg-[#111B2E] border border-[#E4EAF2] dark:border-[#22314F] text-[#172B4D] dark:text-[#EFF4FB] cursor-pointer"
-                      >
-                        +1 Hour
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleSnooze(r.id, 1440)}
-                        className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#F7F9FC] dark:bg-[#111B2E] border border-[#E4EAF2] dark:border-[#22314F] text-[#172B4D] dark:text-[#EFF4FB] cursor-pointer"
-                      >
-                        +1 Day
-                      </button>
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1 border-t border-[#E4EAF2]/60 dark:border-[#22314F]/60">
+                      <div className="flex items-center gap-1.5">
+                        <AlarmClock className="w-3 h-3 text-[#667085] dark:text-[#94A3B8]" />
+                        <span className="text-[10px] text-[#667085] dark:text-[#94A3B8]">Snooze:</span>
+                        <button
+                          type="button"
+                          onClick={() => handleSnooze(r.id, 60)}
+                          className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#F7F9FC] dark:bg-[#111B2E] border border-[#E4EAF2] dark:border-[#22314F] text-[#172B4D] dark:text-[#EFF4FB] cursor-pointer"
+                        >
+                          +1 Hour
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSnooze(r.id, 1440)}
+                          className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#F7F9FC] dark:bg-[#111B2E] border border-[#E4EAF2] dark:border-[#22314F] text-[#172B4D] dark:text-[#EFF4FB] cursor-pointer"
+                        >
+                          +1 Day
+                        </button>
+                      </div>
+
+                      {!r.completed && (
+                        <button
+                          type="button"
+                          data-testid={`complete-reminder-${r.id}`}
+                          onClick={() => handleMarkCompleted(r.id)}
+                          className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-300 inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <CheckCircle2 className="w-3 h-3" />
+                          <span>Mark as Completed</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))}

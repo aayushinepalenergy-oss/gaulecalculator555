@@ -31,6 +31,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   ShieldX,
+  Smartphone,
   UserCheck,
   Users,
   X,
@@ -39,9 +40,12 @@ import {
 import {
   AccountActionHistoryRecord,
   AdminAuditLogRecord,
+  AnnouncementAudienceType,
+  AppInstallationRecord,
   Language,
   ManagedUserAccountRecord,
   OperationalAccountAnalytics,
+  SmartAnnouncementRecord,
   UserNotificationRecord,
   UserNotificationType,
   UserVerificationStatus,
@@ -51,9 +55,12 @@ import { formatKathmanduDate, formatKathmanduDateTime } from '../../utils/kathma
 import {
   applyAdminAccountStatusAction,
   applyAdminVerificationAction,
+  fetchAdminAnnouncements,
+  fetchAdminInstallations,
   fetchAdminUserDetail,
   fetchAdminUsersOverview,
-  sendAdminUserNotification,
+  publishAdminAnnouncement,
+  saveAdminAnnouncementDraft,
 } from '../../utils/userGovernanceClient';
 import { playSuccessSound, playTapSound } from '../../utils/audio';
 import { BlueTickBadge, hasOfficialBlueTick } from '../common/BlueTickBadge';
@@ -64,7 +71,7 @@ interface UserAccountsManagementTabProps {
   showToast: (msg: string) => void;
 }
 
-type AccountsSubTab = 'directory' | 'verification' | 'notifications' | 'audit';
+type AccountsSubTab = 'directory' | 'verification' | 'notifications' | 'installations' | 'audit';
 
 type PendingConfirmAction =
   | {
@@ -157,13 +164,49 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
   // Notification Composer State
   const [notifTitle, setNotifTitle] = useState<string>('');
   const [notifMessage, setNotifMessage] = useState<string>('');
-  const [notifType, setNotifType] = useState<UserNotificationType>('announcement');
-  const [notifTargetType, setNotifTargetType] = useState<'all' | 'selected' | 'single'>('all');
-  const [notifTargetUid, setNotifTargetUid] = useState<string>('');
+  const [notifType, setNotifType] = useState<UserNotificationType>('official_announcement');
   const [notifSelectedUids, setNotifSelectedUids] = useState<string[]>([]);
   const [notifScheduledInput, setNotifScheduledInput] = useState<string>('');
   const [notifExpiresInput, setNotifExpiresInput] = useState<string>('');
   const [notifSending, setNotifSending] = useState<boolean>(false);
+
+  // Smart Announcement & Installation Registration State
+  const [installations, setInstallations] = useState<AppInstallationRecord[]>([]);
+  const [installSummary, setInstallSummary] = useState<{
+    total: number;
+    active: number;
+    guest: number;
+    google: number;
+    fcmReady: number;
+  }>({ total: 0, active: 0, guest: 0, google: 0, fcmReady: 0 });
+  const [installSearch, setInstallSearch] = useState<string>('');
+  const [installTypeFilter, setInstallTypeFilter] = useState<'all' | 'guest' | 'google'>('all');
+  const [installationsLoading, setInstallationsLoading] = useState<boolean>(false);
+
+  const [smartAnnouncements, setSmartAnnouncements] = useState<SmartAnnouncementRecord[]>([]);
+  const [editingAnnouncementId, setEditingAnnouncementId] = useState<string | null>(null);
+  const [smartAudienceType, setSmartAudienceType] =
+    useState<AnnouncementAudienceType>('all_eligible');
+  const [smartPriority, setSmartPriority] = useState<'normal' | 'high' | 'urgent'>('normal');
+  const [smartLanguage, setSmartLanguage] = useState<'en' | 'hi' | 'ne'>('en');
+  const [smartShowPreview, setSmartShowPreview] = useState<boolean>(false);
+
+  const loadSmartInstallationsAndNotices = useCallback(async () => {
+    setInstallationsLoading(true);
+    try {
+      const [instRes, annList] = await Promise.all([
+        fetchAdminInstallations().catch(() => null),
+        fetchAdminAnnouncements().catch(() => []),
+      ]);
+      if (instRes) {
+        setInstallations(instRes.installations);
+        setInstallSummary(instRes.summary);
+      }
+      setSmartAnnouncements(annList);
+    } finally {
+      setInstallationsLoading(false);
+    }
+  }, []);
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
@@ -183,12 +226,13 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
           setSelectedUser(refreshed);
         }
       }
+      void loadSmartInstallationsAndNotices();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Unable to load non-private account directory.');
     } finally {
       setLoading(false);
     }
-  }, [selectedUser?.uid]);
+  }, [selectedUser?.uid, loadSmartInstallationsAndNotices]);
 
   useEffect(() => {
     void loadOverview();
@@ -255,6 +299,104 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
       return true;
     });
   }, [users, searchQuery, statusFilter, verificationFilter, blueTickOnly]);
+
+  const filteredInstallations = useMemo(() => {
+    const q = installSearch.trim().toLowerCase();
+    return installations.filter((inst) => {
+      if (installTypeFilter !== 'all' && inst.userType !== installTypeFilter) return false;
+      if (q) {
+        const hay = `${inst.installationId} ${inst.uid || ''} ${inst.platform} ${inst.appVersion}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [installations, installSearch, installTypeFilter]);
+
+  const handleSaveOrPublishSmartAnnouncement = async (mode: 'draft' | 'publish') => {
+    if (!notifTitle.trim() || !notifMessage.trim()) {
+      showToast('Please enter announcement title and message.');
+      return;
+    }
+    if (smartAudienceType === 'selected_users' && notifSelectedUids.length === 0) {
+      showToast('Please select at least one Google user.');
+      return;
+    }
+
+    const scheduledFor = notifScheduledInput ? new Date(notifScheduledInput).getTime() : null;
+    const expiresAt = notifExpiresInput ? new Date(notifExpiresInput).getTime() : null;
+    if (scheduledFor && (!Number.isFinite(scheduledFor) || scheduledFor <= Date.now())) {
+      if (mode === 'draft') {
+        showToast('Scheduled time must be in the future.');
+        return;
+      }
+    }
+    if (expiresAt && (!Number.isFinite(expiresAt) || expiresAt <= Date.now())) {
+      showToast('Expiry date/time must be in the future.');
+      return;
+    }
+
+    const normalizedType:
+      | 'official_announcement'
+      | 'admin_important_message'
+      | 'new_app_update'
+      | 'new_features' =
+      notifType === 'admin_important_message' ||
+      notifType === 'important_notice' ||
+      notifType === 'service_info' ||
+      notifType === 'account_notice'
+        ? 'admin_important_message'
+        : notifType === 'new_app_update' || notifType === 'new_version' || notifType === 'app_update'
+        ? 'new_app_update'
+        : notifType === 'new_features' || notifType === 'new_feature' || notifType === 'new_calculator'
+        ? 'new_features'
+        : 'official_announcement';
+
+    setNotifSending(true);
+    try {
+      const payload = {
+        ...(editingAnnouncementId ? { announcementId: editingAnnouncementId } : {}),
+        title: notifTitle.trim(),
+        message: notifMessage.trim(),
+        type: normalizedType,
+        priority: smartPriority,
+        language: smartLanguage,
+        audienceType: smartAudienceType,
+        targetUids: smartAudienceType === 'selected_users' ? notifSelectedUids : [],
+        scheduledFor: mode === 'draft' ? scheduledFor : null,
+        expiresAt,
+        relatedModule: 'notifications',
+        publishNow: mode === 'publish',
+      };
+
+      const saved =
+        mode === 'publish'
+          ? await publishAdminAnnouncement(payload)
+          : await saveAdminAnnouncementDraft(payload);
+
+      setSmartAnnouncements((prev) => [
+        saved,
+        ...prev.filter((item) => item.announcementId !== saved.announcementId),
+      ]);
+      setEditingAnnouncementId(null);
+      setNotifTitle('');
+      setNotifMessage('');
+      setNotifSelectedUids([]);
+      setNotifScheduledInput('');
+      setNotifExpiresInput('');
+      playSuccessSound();
+      showToast(
+        mode === 'publish'
+          ? `Published with cutoff. Eligible: ${saved.eligibleUsersCount} Google + ${saved.eligibleGuestInstallationsCount} Guest installs.`
+          : saved.status === 'scheduled'
+          ? 'Smart announcement scheduled.'
+          : 'Smart announcement draft saved.'
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Unable to process smart announcement.');
+    } finally {
+      setNotifSending(false);
+    }
+  };
 
   const executeConfirmedAction = async () => {
     const pending = pendingConfirm;
@@ -395,78 +537,6 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
     );
   };
 
-  const handleSendNotification = async (e: React.FormEvent) => {
-    e.preventDefault();
-    playTapSound();
-    if (notifTitle.trim().length < 2 || notifMessage.trim().length < 2) {
-      showToast('Please enter both notification title and message.');
-      return;
-    }
-    if (notifTargetType === 'single' && !notifTargetUid) {
-      showToast('Please select a target user.');
-      return;
-    }
-    if (notifTargetType === 'selected' && notifSelectedUids.length === 0) {
-      showToast('Please select at least one user.');
-      return;
-    }
-
-    const parsedSchedule = notifScheduledInput ? Date.parse(notifScheduledInput) : NaN;
-    const parsedExpiry = notifExpiresInput ? Date.parse(notifExpiresInput) : NaN;
-    const scheduledAt = Number.isFinite(parsedSchedule) && parsedSchedule > 0 ? parsedSchedule : null;
-    const expiresAt = Number.isFinite(parsedExpiry) && parsedExpiry > 0 ? parsedExpiry : null;
-    if (scheduledAt && expiresAt && expiresAt <= scheduledAt) {
-      showToast('Expiry date/time must be later than scheduled date/time.');
-      return;
-    }
-
-    const targetUser = users.find((u) => u.uid === notifTargetUid);
-    setNotifSending(true);
-    try {
-      const res = await sendAdminUserNotification({
-        title: notifTitle.trim(),
-        message: notifMessage.trim(),
-        type: notifType,
-        targetType: notifTargetType,
-        targetUid:
-          notifTargetType === 'single'
-            ? notifTargetUid
-            : notifTargetType === 'selected'
-              ? 'SELECTED'
-              : 'ALL',
-        targetUids: notifTargetType === 'selected' ? notifSelectedUids : undefined,
-        targetEmail: notifTargetType === 'single' ? targetUser?.email || '' : '',
-        targetName:
-          notifTargetType === 'single'
-            ? targetUser?.displayLabel || ''
-            : notifTargetType === 'selected'
-              ? `${notifSelectedUids.length} Selected Users`
-              : 'All Users',
-        scheduledAt,
-        expiresAt,
-      });
-      setNotifications((prev) => [res.notification, ...prev]);
-      setAuditLogs((prev) => [res.auditEntry, ...prev]);
-      setNotifTitle('');
-      setNotifMessage('');
-      setNotifSelectedUids([]);
-      setNotifScheduledInput('');
-      setNotifExpiresInput('');
-      playSuccessSound();
-      showToast(
-        notifTargetType === 'all'
-          ? 'Broadcast notification delivered to all users'
-          : notifTargetType === 'selected'
-            ? `Notification delivered to ${notifSelectedUids.length} selected users`
-            : `Notification delivered to ${targetUser?.displayLabel || 'user'}`
-      );
-    } catch (err: any) {
-      showToast(err?.message || 'Unable to send notification');
-    } finally {
-      setNotifSending(false);
-    }
-  };
-
   return (
     <div className="space-y-4">
       {/* Command Center Overview Header + 4 KPI Cards */}
@@ -574,12 +644,13 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
       )}
 
       {/* Sub-Navigation Bar */}
-      <div className="grid grid-cols-4 gap-1.5 p-1.5 rounded-2xl bg-[#071022] border border-slate-800/90">
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 p-1.5 rounded-2xl bg-[#071022] border border-slate-800/90">
         {(
           [
             { id: 'directory', icon: Users, label: 'All Users' },
             { id: 'verification', icon: BadgeCheck, label: 'Blue Tick' },
-            { id: 'notifications', icon: Bell, label: 'Notices' },
+            { id: 'notifications', icon: Bell, label: 'Smart Notices' },
+            { id: 'installations', icon: Smartphone, label: `Installs (${installSummary.total})` },
             { id: 'audit', icon: History, label: 'Audit Logs' },
           ] as Array<{ id: AccountsSubTab; icon: React.ComponentType<{ className?: string }>; label: string }>
         ).map((item) => {
@@ -594,6 +665,9 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
                 setSubTab(item.id);
                 if (item.id === 'verification') {
                   setBlueTickOnly(false);
+                }
+                if (item.id === 'installations' || item.id === 'notifications') {
+                  void loadSmartInstallationsAndNotices();
                 }
               }}
               className={`min-h-[38px] px-2 py-1.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap ${
@@ -894,78 +968,49 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
         </section>
       )}
 
-      {/* NOTIFICATIONS COMPOSER & LOG */}
+      {/* NOTIFICATIONS & SMART CUTOFF ANNOUNCEMENTS COMPOSER */}
       {subTab === 'notifications' && (
         <div className="space-y-4">
-          <form
-            onSubmit={handleSendNotification}
-            className="admin-glass-card rounded-2xl p-4 space-y-3 text-xs"
-          >
-            <h3 className="font-extrabold uppercase tracking-wider text-sky-300 flex items-center gap-1.5">
-              <Megaphone className="w-4 h-4 text-sky-400" />
-              <span>Send User Notification / Announcement</span>
-            </h3>
-
-            <div className="grid grid-cols-3 gap-2">
-              <button
-                type="button"
-                onClick={() => setNotifTargetType('all')}
-                className={`min-h-[38px] rounded-xl font-bold border cursor-pointer transition-colors ${
-                  notifTargetType === 'all'
-                    ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                    : 'bg-[#071022] text-slate-400 border-slate-700 hover:text-white'
-                }`}
-              >
-                All Users
-              </button>
-              <button
-                type="button"
-                onClick={() => setNotifTargetType('selected')}
-                className={`min-h-[38px] rounded-xl font-bold border cursor-pointer transition-colors ${
-                  notifTargetType === 'selected'
-                    ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                    : 'bg-[#071022] text-slate-400 border-slate-700 hover:text-white'
-                }`}
-              >
-                Selected Users
-              </button>
-              <button
-                type="button"
-                onClick={() => setNotifTargetType('single')}
-                className={`min-h-[38px] rounded-xl font-bold border cursor-pointer transition-colors ${
-                  notifTargetType === 'single'
-                    ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                    : 'bg-[#071022] text-slate-400 border-slate-700 hover:text-white'
-                }`}
-              >
-                One User
-              </button>
+          {/* Smart Cutoff Notice Composer */}
+          <div className="admin-glass-card rounded-2xl p-4 space-y-3 text-xs">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <h3 className="font-extrabold uppercase tracking-wider text-sky-300 flex items-center gap-1.5">
+                <Megaphone className="w-4 h-4 text-sky-400" />
+                <span>Smart Notice Composer (Installation-Time Cutoff)</span>
+              </h3>
+              <span className="text-[10px] font-bold text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 rounded-md">
+                Post-cutoff new installs excluded automatically
+              </span>
             </div>
 
-            {notifTargetType === 'single' && (
-              <div>
-                <label className="block text-[10px] font-bold text-slate-400 mb-1">
-                  Target User
-                </label>
-                <select
-                  value={notifTargetUid}
-                  onChange={(e) => setNotifTargetUid(e.target.value)}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs font-semibold text-slate-100 outline-none focus:border-sky-500"
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {(
+                [
+                  { id: 'all_eligible', label: `All Eligible (${installSummary.active})` },
+                  { id: 'google_only', label: `Google Only (${installSummary.google})` },
+                  { id: 'guest_only', label: `Guest Only (${installSummary.guest})` },
+                  { id: 'selected_users', label: 'Selected Users' },
+                ] as Array<{ id: AnnouncementAudienceType; label: string }>
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setSmartAudienceType(opt.id)}
+                  className={`min-h-[38px] px-2 rounded-xl font-bold border cursor-pointer transition-colors text-[11px] ${
+                    smartAudienceType === opt.id
+                      ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                      : 'bg-[#071022] text-slate-400 border-slate-700 hover:text-white'
+                  }`}
                 >
-                  <option value="">-- Choose user --</option>
-                  {users.map((u) => (
-                    <option key={u.uid} value={u.uid}>
-                      {u.displayLabel} ({u.email || u.phoneNumber || u.uid.slice(0, 8)})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
+                  {opt.label}
+                </button>
+              ))}
+            </div>
 
-            {notifTargetType === 'selected' && (
+            {smartAudienceType === 'selected_users' && (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-[10px] font-bold text-slate-400">
-                  <span>Select Users ({notifSelectedUids.length} selected)</span>
+                  <span>Select Google Users ({notifSelectedUids.length} selected)</span>
                   {notifSelectedUids.length > 0 && (
                     <button
                       type="button"
@@ -976,68 +1021,83 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
                     </button>
                   )}
                 </div>
-                <div className="max-h-40 overflow-y-auto rounded-xl border border-slate-700 bg-[#071022] divide-y divide-slate-800/70">
+                <div className="max-h-36 overflow-y-auto rounded-xl border border-slate-700 bg-[#071022] divide-y divide-slate-800/70">
                   {users.length === 0 ? (
                     <p className="p-3 text-[11px] text-slate-500 text-center">No registered users loaded.</p>
                   ) : (
-                    users.map((u) => {
-                      const checked = notifSelectedUids.includes(u.uid);
-                      return (
-                        <label
-                          key={u.uid}
-                          className="flex items-center gap-2.5 px-3 py-2 cursor-pointer hover:bg-slate-800/40"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleNotifSelectedUid(u.uid)}
-                            className="accent-sky-500"
-                          />
-                          <span className="text-[11px] font-semibold text-slate-100 truncate">
-                            {u.displayLabel}
-                          </span>
-                          <span className="text-[10px] text-slate-400 truncate ml-auto">
-                            {u.email || u.phoneNumber || u.uid.slice(0, 10)}
-                          </span>
-                        </label>
-                      );
-                    })
+                    users.map((u) => (
+                      <label
+                        key={u.uid}
+                        className="flex items-center gap-2.5 px-3 py-2 cursor-pointer hover:bg-slate-800/40"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={notifSelectedUids.includes(u.uid)}
+                          onChange={() => toggleNotifSelectedUid(u.uid)}
+                          className="accent-sky-500"
+                        />
+                        <span className="text-[11px] font-semibold text-slate-100 truncate">
+                          {u.displayLabel}
+                        </span>
+                        <span className="text-[10px] text-slate-400 truncate ml-auto">
+                          {u.email || u.phoneNumber || u.uid.slice(0, 10)}
+                        </span>
+                      </label>
+                    ))
                   )}
                 </div>
               </div>
             )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               <div>
-                <label className="block text-[10px] font-bold text-slate-400 mb-1">
-                  Notification Type
-                </label>
+                <label className="block text-[10px] font-bold text-slate-400 mb-1">Type</label>
                 <select
                   value={notifType}
                   onChange={(e) => setNotifType(e.target.value as UserNotificationType)}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs font-semibold text-slate-100 outline-none focus:border-sky-500"
+                  className="w-full h-10 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs font-semibold text-slate-100 outline-none"
                 >
-                  <option value="announcement">Admin Announcement</option>
-                  <option value="new_version">New App Version Available</option>
-                  <option value="new_feature">New Feature Announcement</option>
-                  <option value="new_calculator">New Calculator Tool Available</option>
-                  <option value="important_notice">Important Official Notice</option>
-                  <option value="maintenance">Maintenance Announcement</option>
-                  <option value="app_update">App Update Announcement</option>
-                  <option value="service_info">Important Service Info</option>
-                  <option value="account_notice">Account Notice</option>
+                  <option value="official_announcement">Official Announcement</option>
+                  <option value="admin_important_message">Admin Important Message</option>
+                  <option value="new_app_update">New App Update</option>
+                  <option value="new_features">New Features</option>
                 </select>
               </div>
               <div>
-                <label className="block text-[10px] font-bold text-slate-400 mb-1">Title</label>
-                <input
-                  type="text"
-                  value={notifTitle}
-                  onChange={(e) => setNotifTitle(e.target.value)}
-                  placeholder="e.g. Scheduled Update v5.1"
-                  className="w-full h-10 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs font-semibold text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-500"
-                />
+                <label className="block text-[10px] font-bold text-slate-400 mb-1">Priority</label>
+                <select
+                  value={smartPriority}
+                  onChange={(e) => setSmartPriority(e.target.value as 'normal' | 'high' | 'urgent')}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs font-semibold text-slate-100 outline-none"
+                >
+                  <option value="normal">Normal</option>
+                  <option value="high">High</option>
+                  <option value="urgent">Urgent</option>
+                </select>
               </div>
+              <div>
+                <label className="block text-[10px] font-bold text-slate-400 mb-1">Language</label>
+                <select
+                  value={smartLanguage}
+                  onChange={(e) => setSmartLanguage(e.target.value as 'en' | 'hi' | 'ne')}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs font-semibold text-slate-100 outline-none"
+                >
+                  <option value="en">English</option>
+                  <option value="hi">Hindi (हिन्दी)</option>
+                  <option value="ne">Nepali (नेपाली)</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold text-slate-400 mb-1">Title</label>
+              <input
+                type="text"
+                value={notifTitle}
+                onChange={(e) => setNotifTitle(e.target.value)}
+                placeholder="e.g. Important Update for Existing Users"
+                className="w-full h-10 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs font-semibold text-slate-100 placeholder:text-slate-500 outline-none"
+              />
             </div>
 
             <div>
@@ -1046,81 +1106,317 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
                 rows={3}
                 value={notifMessage}
                 onChange={(e) => setNotifMessage(e.target.value)}
-                placeholder="Write a clear notice for users..."
-                className="w-full p-3 rounded-xl border border-slate-700 bg-[#071022] text-xs text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-500"
+                placeholder="Write a clear message..."
+                className="w-full p-3 rounded-xl border border-slate-700 bg-[#071022] text-xs text-slate-100 placeholder:text-slate-500 outline-none"
               />
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div>
                 <label className="block text-[10px] font-bold text-slate-400 mb-1">
-                  Schedule Delivery (Optional)
+                  Schedule Future Publish (Optional)
                 </label>
                 <input
                   type="datetime-local"
                   value={notifScheduledInput}
                   onChange={(e) => setNotifScheduledInput(e.target.value)}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs text-slate-100 outline-none focus:border-sky-500"
+                  className="w-full h-10 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs text-slate-100 outline-none"
                 />
               </div>
               <div>
                 <label className="block text-[10px] font-bold text-slate-400 mb-1">
-                  Expiry Date &amp; Time (Optional)
+                  Expiry Time (Optional)
                 </label>
                 <input
                   type="datetime-local"
                   value={notifExpiresInput}
                   onChange={(e) => setNotifExpiresInput(e.target.value)}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs text-slate-100 outline-none focus:border-sky-500"
+                  className="w-full h-10 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs text-slate-100 outline-none"
                 />
               </div>
             </div>
 
-            <button
-              type="submit"
-              disabled={notifSending}
-              className="w-full min-h-[42px] rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 transition-colors"
-            >
-              <Send className="w-3.5 h-3.5" />
-              <span>{notifSending ? 'Sending...' : 'Send Notification'}</span>
-            </button>
-          </form>
+            {smartShowPreview && (notifTitle.trim() || notifMessage.trim()) && (
+              <div className="p-3 rounded-xl bg-[#071022] border border-sky-500/40 space-y-1">
+                <div className="flex items-center justify-between text-[10px] text-sky-300 font-bold">
+                  <span>IN-APP PREVIEW ({smartPriority.toUpperCase()} • {smartLanguage.toUpperCase()})</span>
+                  <span>{smartAudienceType.replace(/_/g, ' ')}</span>
+                </div>
+                <div className="text-xs font-extrabold text-white">{notifTitle || 'Untitled Notice'}</div>
+                <div className="text-[11px] text-slate-300">{notifMessage}</div>
+              </div>
+            )}
 
-          {/* Delivery Log */}
-          <div className="admin-glass-card rounded-2xl p-4 space-y-2.5">
-            <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-300">
-              Recent Announcements &amp; Delivery Status ({notifications.length})
-            </h4>
-            <div className="divide-y divide-slate-800/80 max-h-72 overflow-y-auto">
-              {notifications.length === 0 ? (
-                <p className="py-6 text-center text-xs text-slate-400">No notifications sent yet.</p>
-              ) : (
-                notifications.map((n) => (
-                  <div key={n.id} className="py-2.5 space-y-1 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => setSmartShowPreview((p) => !p)}
+                className="min-h-[40px] rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold cursor-pointer"
+              >
+                {smartShowPreview ? 'Hide Preview' : 'Preview Notice'}
+              </button>
+              <button
+                type="button"
+                disabled={notifSending}
+                onClick={() => void handleSaveOrPublishSmartAnnouncement('draft')}
+                className="min-h-[40px] rounded-xl bg-slate-800 hover:bg-slate-700 border border-sky-500/40 text-sky-200 font-bold cursor-pointer disabled:opacity-60"
+              >
+                {notifScheduledInput ? 'Save Schedule' : 'Save Draft'}
+              </button>
+              <button
+                type="button"
+                disabled={notifSending}
+                onClick={() => void handleSaveOrPublishSmartAnnouncement('publish')}
+                className="min-h-[40px] rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>{notifSending ? 'Publishing...' : 'Publish Now'}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Truthful Smart Announcement Delivery & Cutoff Analytics */}
+          <div className="admin-glass-card rounded-2xl p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-300">
+                Smart Notices &amp; Truthful Delivery Metrics ({smartAnnouncements.length})
+              </h4>
+              <span className="text-[10px] text-slate-400">
+                FCM Acceptance is tracked separately from Client Delivery ACK
+              </span>
+            </div>
+
+            {smartAnnouncements.length === 0 ? (
+              <p className="py-5 text-center text-xs text-slate-400">No smart announcements created yet.</p>
+            ) : (
+              <div className="space-y-2.5 max-h-[420px] overflow-y-auto">
+                {smartAnnouncements.map((ann) => (
+                  <div
+                    key={ann.announcementId}
+                    className="p-3 rounded-xl bg-[#071022] border border-slate-800 space-y-2 text-xs"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <span className="font-extrabold text-white">{ann.title}</span>
+                        <span className="ml-2 text-[10px] text-slate-400 uppercase">
+                          {ann.audienceType.replace(/_/g, ' ')} • {ann.priority}
+                        </span>
+                      </div>
+                      <span
+                        className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-md border shrink-0 ${
+                          ann.status === 'published'
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                            : ann.status === 'scheduled'
+                            ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                            : ann.status === 'expired'
+                            ? 'bg-slate-700/40 text-slate-400 border-slate-700'
+                            : 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                        }`}
+                      >
+                        {ann.status}
+                      </span>
+                    </div>
+
+                    <p className="text-[11px] text-slate-300">{ann.message}</p>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[10px] tabular-nums">
+                      <div className="px-2 py-1 rounded bg-slate-900/80 text-slate-300">
+                        Eligible Users: <strong className="text-white">{ann.eligibleUsersCount}</strong>
+                      </div>
+                      <div className="px-2 py-1 rounded bg-slate-900/80 text-slate-300">
+                        Eligible Guests: <strong className="text-white">{ann.eligibleGuestInstallationsCount}</strong>
+                      </div>
+                      <div className="px-2 py-1 rounded bg-slate-900/80 text-slate-300">
+                        Excluded New: <strong className="text-amber-300">{ann.excludedNewInstallationsCount}</strong>
+                      </div>
+                      <div className="px-2 py-1 rounded bg-slate-900/80 text-slate-300">
+                        Accepted by FCM: <strong className="text-sky-300">{ann.acceptedByFcmCount}</strong>
+                      </div>
+                      <div className="px-2 py-1 rounded bg-slate-900/80 text-slate-300">
+                        Confirmed Delivered: <strong className="text-emerald-300">{ann.deliveredCount}</strong>
+                      </div>
+                      <div className="px-2 py-1 rounded bg-slate-900/80 text-slate-300">
+                        Read: <strong className="text-emerald-400">{ann.readCount}</strong>
+                      </div>
+                      <div className="px-2 py-1 rounded bg-slate-900/80 text-slate-300">
+                        Pending: <strong className="text-slate-200">{ann.pendingCount}</strong>
+                      </div>
+                      <div className="px-2 py-1 rounded bg-slate-900/80 text-slate-300">
+                        Failed: <strong className="text-rose-400">{ann.failedCount}</strong>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
+                      <span>
+                        {ann.publishedAt
+                          ? `Cutoff / Published: ${formatKathmanduDateTime(ann.publishedAt)}`
+                          : ann.scheduledFor
+                          ? `Scheduled: ${formatKathmanduDateTime(ann.scheduledFor)}`
+                          : `Created: ${formatKathmanduDateTime(ann.createdAt)}`}
+                        {ann.expiresAt ? ` • Expires: ${formatKathmanduDateTime(ann.expiresAt)}` : ''}
+                      </span>
+                      {(ann.status === 'draft' || ann.status === 'scheduled') && (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingAnnouncementId(ann.announcementId);
+                              setNotifTitle(ann.title);
+                              setNotifMessage(ann.message);
+                              setSmartAudienceType(ann.audienceType);
+                              setSmartPriority(ann.priority);
+                            }}
+                            className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold cursor-pointer"
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void publishAdminAnnouncement({ announcementId: ann.announcementId }).then((pub) => {
+                              setSmartAnnouncements((prev) =>
+                                prev.map((x) => (x.announcementId === pub.announcementId ? pub : x))
+                              );
+                              showToast('Announcement published.');
+                            }).catch((e) => showToast(e?.message || 'Publish failed.'))}
+                            className="px-2 py-1 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-bold cursor-pointer"
+                          >
+                            Publish Now
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Legacy Direct/User Notifications Log (Backward Compatibility) */}
+          {notifications.length > 0 && (
+            <div className="admin-glass-card rounded-2xl p-4 space-y-2.5">
+              <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-300">
+                Legacy Notifications Log ({notifications.length})
+              </h4>
+              <div className="divide-y divide-slate-800/80 max-h-56 overflow-y-auto">
+                {notifications.map((n) => (
+                  <div key={n.id} className="py-2 space-y-1 text-xs">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-extrabold text-white">{n.title}</span>
-                      <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 whitespace-nowrap shrink-0">
+                      <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
                         {n.deliveryStatus}
                       </span>
                     </div>
                     <p className="text-[11px] text-slate-300">{n.message}</p>
                     <p className="text-[10px] text-slate-400 tabular-nums">
-                      Type: {n.type} • Target:{' '}
-                      {n.targetType === 'all'
-                        ? 'All Users'
-                        : n.targetType === 'selected'
-                          ? `${n.targetUids?.length || 0} Selected Users`
-                          : n.targetName || n.targetEmail || n.targetUid}{' '}
-                      • {formatKathmanduDateTime(n.createdAt)}
-                      {n.scheduledAt ? ` • Scheduled: ${formatKathmanduDateTime(n.scheduledAt)}` : ''}
-                      {n.expiresAt ? ` • Expires: ${formatKathmanduDateTime(n.expiresAt)}` : ''}
+                      {n.type} • {formatKathmanduDateTime(n.createdAt)}
                     </p>
                   </div>
-                ))
-              )}
+                ))}
+              </div>
             </div>
-          </div>
+          )}
         </div>
+      )}
+
+      {/* REGISTERED INSTALLATIONS TAB (NON-PRIVATE METADATA ONLY) */}
+      {subTab === 'installations' && (
+        <section className="admin-glass-card rounded-2xl p-4 space-y-3.5">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+            {[
+              { label: 'Total Registered', value: installSummary.total, cls: 'text-white' },
+              { label: 'Active', value: installSummary.active, cls: 'text-emerald-400' },
+              { label: 'Guest Installs', value: installSummary.guest, cls: 'text-amber-300' },
+              { label: 'Google Bound', value: installSummary.google, cls: 'text-sky-300' },
+              { label: 'FCM Ready', value: installSummary.fcmReady, cls: 'text-emerald-300' },
+            ].map((kpi) => (
+              <div key={kpi.label} className="p-2.5 rounded-xl bg-[#071022] border border-slate-800">
+                <span className="text-[10px] font-bold uppercase text-slate-400 block">{kpi.label}</span>
+                <strong className={`text-lg font-extrabold tabular-nums ${kpi.cls}`}>
+                  {installationsLoading && installations.length === 0 ? '—' : kpi.value}
+                </strong>
+              </div>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative flex-1 min-w-[200px]">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={installSearch}
+                onChange={(e) => setInstallSearch(e.target.value)}
+                placeholder="Search installation ID, UID, platform, or version..."
+                className="w-full h-9 pl-8 pr-3 rounded-xl border border-slate-700 bg-[#071022] text-xs text-slate-100 placeholder:text-slate-500 outline-none"
+              />
+            </div>
+            <select
+              value={installTypeFilter}
+              onChange={(e) => setInstallTypeFilter(e.target.value as 'all' | 'guest' | 'google')}
+              className="h-9 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs font-bold text-slate-100 outline-none"
+            >
+              <option value="all">All Types</option>
+              <option value="guest">Guest Only</option>
+              <option value="google">Google Account</option>
+            </select>
+          </div>
+
+          <div className="divide-y divide-slate-800/80 max-h-[420px] overflow-y-auto">
+            {filteredInstallations.length === 0 ? (
+              <p className="py-6 text-center text-xs text-slate-400">
+                No registered installations match your filter.
+              </p>
+            ) : (
+              filteredInstallations.map((inst) => (
+                <div key={inst.installationId} className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-mono font-bold text-sky-300 truncate max-w-[260px]">
+                        {inst.installationId}
+                      </span>
+                      <span
+                        className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded border ${
+                          inst.userType === 'google'
+                            ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                            : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                        }`}
+                      >
+                        {inst.userType}
+                      </span>
+                      <span className="text-[10px] font-mono text-slate-400 uppercase">
+                        {inst.platform} • v{inst.appVersion}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-slate-400 tabular-nums">
+                      Registered: {formatKathmanduDateTime(inst.registeredAt)} • Last Seen:{' '}
+                      {formatKathmanduDateTime(inst.lastSeenAt)} • Perm: {inst.notificationPermissionStatus}
+                      {inst.uid ? ` • UID: ${inst.uid.slice(0, 12)}...` : ''}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span
+                      className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-md border ${
+                        inst.hasFcmToken
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                          : 'bg-slate-800 text-slate-400 border-slate-700'
+                      }`}
+                    >
+                      {inst.hasFcmToken ? 'FCM Token Ready' : 'No FCM Token'}
+                    </span>
+                    <span
+                      className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-md border ${
+                        inst.status === 'active'
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                          : 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                      }`}
+                    >
+                      {inst.status}
+                    </span>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </section>
       )}
 
       {/* IMMUTABLE AUDIT LOGS VIEW */}
@@ -1217,8 +1513,8 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
                 <button
                   type="button"
                   onClick={() => {
-                    setNotifTargetType('single');
-                    setNotifTargetUid(selectedUser.uid);
+                    setSmartAudienceType('selected_users');
+                    setNotifSelectedUids([selectedUser.uid]);
                     setSubTab('notifications');
                     setSelectedUser(null);
                   }}

@@ -91,7 +91,6 @@ import {
 import {
   clearAllUnifiedNotifications,
   deleteSingleUnifiedNotification,
-  emitUnifiedNotification,
   flushPendingNotificationCloudOps,
   getMergedUnifiedNotifications,
   markAllUnifiedNotificationsRead,
@@ -99,17 +98,31 @@ import {
   maybeGenerateDailySummaryNotification,
   subscribeNotificationStore,
   subscribeUserCloudNotifications,
+  syncNativeNotificationPreferences,
 } from './utils/unifiedNotifications';
 import {
   subscribeBroadcastNotificationsForUser,
   subscribeMyAccountGovernance,
 } from './utils/userGovernanceClient';
 import { notificationEngine } from './utils/notificationEngine';
+import { FirstLaunchPermissionsModal } from './components/FirstLaunchPermissionsModal';
 import {
+  isFirstLaunchPermissionsCompleted,
+  markFirstLaunchPermissionsCompleted,
+  syncAllPermissions,
+} from './utils/permissionManager';
+import {
+  attachAndroidFcmTokenRefreshHandler,
   registerFcmTokenForUser,
   subscribeForegroundFcmMessages,
   unregisterFcmTokenForUser,
 } from './firebase/fcmManager';
+import {
+  acknowledgeNoticeDelivery,
+  flushPendingInstallationRegistration,
+  registerOrSyncInstallation,
+  syncEligibleInstallationNotices,
+} from './utils/installationManager';
 import './utils/androidBridge';
 
 // Core tab & top calculator loaders (idle-preloaded after splash for instant first-tap opening)
@@ -248,6 +261,11 @@ export default function App() {
     }
     return true;
   });
+  const [showFirstLaunchPermissions, setShowFirstLaunchPermissions] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return !isFirstLaunchPermissionsCompleted();
+  });
+  const [isGuidedPermissionsOpen, setIsGuidedPermissionsOpen] = useState<boolean>(false);
   const [appConfig, setAppConfig] = useState<ProtectedAppConfig>(() => appConfigManager.getConfig());
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [isAppLocked, setIsAppLocked] = useState<boolean>(
@@ -307,6 +325,9 @@ export default function App() {
     const onWindowCrash = () => incrementSessionCrashCount();
     window.addEventListener('error', onWindowCrash);
     const stopPerfMonitoring = startClientPerfMonitoring();
+    const unsubAndroidFcmRefresh = attachAndroidFcmTokenRefreshHandler(() =>
+      authManager.getCurrentUser()
+    );
     const startupTimer = setTimeout(() => {
       const runCloudBootSync = () => {
         appConfigManager.startCloudSync();
@@ -317,6 +338,17 @@ export default function App() {
         void appConfigManager.refreshFromCloud();
         void goldSilverRateManager.refreshFromCloud();
         void admobConfigManager.refreshFromCloud(false);
+        const bootUser = authManager.getCurrentUser();
+        void flushPendingInstallationRegistration()
+          .then(() =>
+            registerOrSyncInstallation({
+              uid: bootUser && !bootUser.isGuest ? bootUser.uid : null,
+              isGuest: !bootUser || Boolean(bootUser.isGuest),
+              force: false,
+            })
+          )
+          .then(() => syncEligibleInstallationNotices(bootUser?.uid))
+          .catch(() => {});
         if (typeof navigator === 'undefined' || navigator.onLine !== false) {
           void testConnection().catch(() => {});
           void flushOfflineFeedbackQueue().catch(() => {});
@@ -417,6 +449,14 @@ export default function App() {
             void cloudBackupManager.maybeRunAutomaticBackup(resolvedUser.uid, 'auto_24h').catch(() => {});
           }
         }
+        // Preserve original server registeredAt across Guest, Google login, Logout, and Account Switch
+        void registerOrSyncInstallation({
+          uid: resolvedUser && !resolvedUser.isGuest ? resolvedUser.uid : null,
+          isGuest: !resolvedUser || Boolean(resolvedUser.isGuest),
+          force: true,
+        })
+          .then(() => syncEligibleInstallationNotices(resolvedUser?.uid))
+          .catch(() => {});
       }
     });
 
@@ -442,35 +482,22 @@ export default function App() {
       const current = authManager.getCurrentUser();
       if (wasOffline) {
         wasOffline = false;
-        emitUnifiedNotification({
-          ownerUid: current?.uid,
-          title: 'Internet Connection Restored',
-          message: 'Device is back online. Pending operations will sync automatically.',
-          type: 'internet_restored',
-          relatedModule: current && !current.isGuest ? 'sync' : 'home',
-          dedupKey: `internet_restored_${current?.uid || 'guest'}`,
-          dedupWindowMs: 5 * 60 * 1000,
-          suppressNativeBanner: true,
-        });
       }
       void flushOfflineFeedbackQueue().catch(() => {});
+      void flushPendingInstallationRegistration()
+        .then(() =>
+          registerOrSyncInstallation({
+            uid: current && !current.isGuest ? current.uid : null,
+            isGuest: !current || Boolean(current.isGuest),
+            force: false,
+          })
+        )
+        .then(() => syncEligibleInstallationNotices(current?.uid))
+        .catch(() => {});
       if (current?.uid) {
         void flushPendingNotificationCloudOps(current.uid).catch(() => {});
       }
       if (current && !current.isGuest) {
-        const pendingBefore = syncEngine.getStatusSummary(current.uid).pending;
-        if (pendingBefore > 0) {
-          emitUnifiedNotification({
-            ownerUid: current.uid,
-            title: 'Pending Sync Operations',
-            message: `${pendingBefore} pending record(s) queued for cloud sync.`,
-            type: 'pending_sync_operations',
-            relatedModule: 'sync',
-            dedupKey: `pending_sync_${current.uid}`,
-            dedupWindowMs: 5 * 60 * 1000,
-            suppressNativeBanner: true,
-          });
-        }
         void registerFcmTokenForUser(current.uid).catch(() => {});
         void resumePendingAccountDeletionIfAny(current.uid).catch(() => {});
         void keyEscrowManager
@@ -484,6 +511,18 @@ export default function App() {
     };
     window.addEventListener('offline', handleOfflineEvent);
     window.addEventListener('online', handleOnlineRecovery);
+    const prevAndroidConnHandler = (window as any).onAndroidConnectivityChanged;
+    const wrappedAndroidConnHandler = (online: boolean) => {
+      try {
+        prevAndroidConnHandler?.(online);
+      } catch {}
+      if (online) {
+        handleOnlineRecovery();
+      } else {
+        wasOffline = true;
+      }
+    };
+    (window as any).onAndroidConnectivityChanged = wrappedAndroidConnHandler;
 
     const unsubRole = adminRoleManager.subscribe(() => {
       setIsAdminVerified(superAdminAuth.isSessionValid());
@@ -496,11 +535,18 @@ export default function App() {
         const current = authManager.getCurrentUser();
         runScheduledDailyMilkAutoAdd();
         runScheduledByajAutoAdd();
+        syncAllPermissions();
+        notificationEngine.consumePendingNativeReminderActions();
         notificationEngine.processDueReminders(current?.uid);
+        notificationEngine.syncNativeReminders();
+        syncNativeNotificationPreferences(current?.uid);
         maybeGenerateDailySummaryNotification(current?.uid);
         void autoPurgeExpiredRecycleBin(current?.uid);
         if (typeof navigator === 'undefined' || navigator.onLine !== false) {
           void flushOfflineFeedbackQueue().catch(() => {});
+          void flushPendingInstallationRegistration()
+            .then(() => syncEligibleInstallationNotices(current?.uid))
+            .catch(() => {});
           if (current?.uid) {
             void flushPendingNotificationCloudOps(current.uid).catch(() => {});
           }
@@ -557,6 +603,10 @@ export default function App() {
       window.removeEventListener('error', onWindowCrash);
       window.removeEventListener('offline', handleOfflineEvent);
       window.removeEventListener('online', handleOnlineRecovery);
+      if ((window as any).onAndroidConnectivityChanged === wrappedAndroidConnHandler) {
+        (window as any).onAndroidConnectivityChanged = prevAndroidConnHandler;
+      }
+      unsubAndroidFcmRefresh();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       unsubConfig();
       unsubAuth();
@@ -629,10 +679,12 @@ export default function App() {
   }, [user?.uid]);
 
   // Unified Notifications: subscribe local store, per-user cloud subcollection, broadcasts, FCM, & reminders
-  const lastGovStatusRef = useRef<string | null>(null);
   useEffect(() => {
     const uid = user?.uid || 'guest_local';
+    notificationEngine.consumePendingNativeReminderActions();
     notificationEngine.processDueReminders(uid);
+    notificationEngine.syncNativeReminders();
+    syncNativeNotificationPreferences(uid);
     maybeGenerateDailySummaryNotification(uid);
 
     const unsubStore = subscribeNotificationStore(() => {
@@ -647,37 +699,7 @@ export default function App() {
       void flushPendingNotificationCloudOps(uid).catch(() => {});
       void registerFcmTokenForUser(uid).catch(() => {});
       unsubFcm = subscribeForegroundFcmMessages(uid);
-      unsubGov = subscribeMyAccountGovernance(uid, (gov) => {
-        const prev = lastGovStatusRef.current;
-        lastGovStatusRef.current = gov.accountStatus;
-        if (prev && prev !== gov.accountStatus) {
-          if (gov.accountStatus === 'suspended' || gov.accountStatus === 'blocked') {
-            emitUnifiedNotification({
-              notificationId: `gov_status_${uid}_${gov.accountStatus}`,
-              ownerUid: uid,
-              title: gov.accountStatus === 'blocked' ? 'Account Access Alert' : 'Account Suspended',
-              message: gov.accountStatusReason || `Your account status changed to ${gov.accountStatus}.`,
-              type: 'account_suspended',
-              relatedModule: 'security',
-              dedupKey: `gov_status_${uid}_${gov.accountStatus}`,
-              dedupWindowMs: 60_000,
-            });
-          } else if (gov.accountStatus === 'active' && (prev === 'suspended' || prev === 'blocked')) {
-            emitUnifiedNotification({
-              notificationId: `gov_status_${uid}_reactivated_${Date.now()}`,
-              ownerUid: uid,
-              title: 'Account Reactivated',
-              message: 'Your account access has been restored and reactivated.',
-              type: 'account_reactivated',
-              relatedModule: 'security',
-              dedupKey: `gov_status_${uid}_reactivated`,
-              dedupWindowMs: 60_000,
-            });
-          }
-        }
-      });
-    } else {
-      lastGovStatusRef.current = null;
+      unsubGov = subscribeMyAccountGovernance(uid, () => {});
     }
 
     return () => {
@@ -736,9 +758,9 @@ export default function App() {
   // Global full-APK + saved-data language translation
   useGlobalLanguageTranslator(language);
 
-  // Idle-preload core bottom tabs and top Home calculators after splash disappears
+  // Idle-preload core bottom tabs and top Home calculators after splash/permissions disappear
   useEffect(() => {
-    if (showWelcomeSplash || typeof window === 'undefined') return;
+    if (showWelcomeSplash || showFirstLaunchPermissions || typeof window === 'undefined') return;
     let cancelled = false;
     const loaders = [
       loadToolsView,
@@ -784,7 +806,7 @@ export default function App() {
       if (timerId !== null) window.clearTimeout(timerId);
       if (idleId !== null && w.cancelIdleCallback) w.cancelIdleCallback(idleId);
     };
-  }, [showWelcomeSplash]);
+  }, [showWelcomeSplash, showFirstLaunchPermissions]);
 
   // Keep latest modal & navigation state accessible to Android hardware Back button
   const backContextRef = useRef<{
@@ -803,6 +825,13 @@ export default function App() {
     currentView,
     canCloseLogin: true,
     closeTopModalIfOpen: () => {
+      if (showFirstLaunchPermissions) {
+        markFirstLaunchPermissionsCompleted();
+        setShowFirstLaunchPermissions(false);
+        setShowWelcomeSplash(false);
+        return true;
+      }
+      if (isGuidedPermissionsOpen) { setIsGuidedPermissionsOpen(false); return true; }
       if (showWelcomeSplash) {
         try {
           sessionStorage.setItem(WELCOME_SHOWN_SESSION_KEY, '1');
@@ -1090,6 +1119,10 @@ export default function App() {
   const handleOpenUnifiedNotification = useCallback(
     (item: UnifiedNotificationItem) => {
       void markUnifiedNotificationRead(item.notificationId, user?.uid);
+      if (item.notificationId.startsWith('ann_')) {
+        const annId = item.relatedRecordId || item.notificationId.slice(4);
+        if (annId) void acknowledgeNoticeDelivery(annId, 'read');
+      }
       setIsNotificationsOpen(false);
 
       const mod = item.relatedModule;
@@ -1183,12 +1216,97 @@ export default function App() {
     [user, appConfig.features.disableHamroPasal, showToast]
   );
 
+
+  // Handle native Android tray notification deep-links (cold start & onNewIntent)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleNativePayload = (rawJson: string | Record<string, unknown>) => {
+      try {
+        const parsed =
+          typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+        if (!parsed || typeof parsed !== 'object') return;
+        const notifId = String((parsed as any).notificationId || '');
+        if (notifId) {
+          void markUnifiedNotificationRead(notifId, user?.uid);
+        }
+        const annId = String(
+          (parsed as any).announcementId || (notifId.startsWith('ann_') ? notifId.slice(4) : '')
+        );
+        if (annId) {
+          void acknowledgeNoticeDelivery(annId, 'read');
+        }
+        const mod = String((parsed as any).relatedModule || '');
+        const recId = (parsed as any).relatedRecordId ? String((parsed as any).relatedRecordId) : null;
+        const convId = (parsed as any).conversationId ? String((parsed as any).conversationId) : null;
+        const nType = String((parsed as any).type || 'official_announcement') as any;
+
+        if (!mod || mod === 'notifications') {
+          setIsNotificationsOpen(true);
+          return;
+        }
+        handleOpenUnifiedNotification({
+          notificationId: notifId || `native_${Date.now()}`,
+          ownerUid: user?.uid || 'guest_local',
+          title: String((parsed as any).title || ''),
+          message: String((parsed as any).message || ''),
+          type: nType,
+          createdAt: Date.now(),
+          readAt: Date.now(),
+          isRead: true,
+          relatedModule: mod,
+          relatedRecordId: recId,
+          conversationId: convId,
+          deliveryStatus: 'read',
+          expiryAt: null,
+        });
+      } catch {}
+    };
+
+    (window as any).__ghauleOpenNotificationFromNative = handleNativePayload;
+    try {
+      const initialJson = (window as any).AndroidNotifications?.getInitialNotificationIntentJson?.();
+      if (initialJson) {
+        handleNativePayload(String(initialJson));
+      }
+    } catch {}
+
+    return () => {
+      delete (window as any).__ghauleOpenNotificationFromNative;
+    };
+  }, [handleOpenUnifiedNotification, user?.uid]);
+
   // 100% Pure Offline Interface — Zero Login / Zero Cloud / Zero Admin Blocking
   const isInsideTool = currentView.startsWith('tool_');
   const activeToolId = isInsideTool ? currentView.replace('tool_', '') : null;
   const activeTool = activeToolId
     ? ALL_CALCULATORS.find((c) => c.id === activeToolId)
     : null;
+
+  // First-Launch Permission Screen: shown once BEFORE opening the main GAULE Calculator dashboard
+  if (showFirstLaunchPermissions && !isAppLocked) {
+    return (
+      <>
+        <FirstLaunchPermissionsModal
+          isOpen={true}
+          language={language}
+          isReviewMode={false}
+          onClose={() => {
+            markFirstLaunchPermissionsCompleted();
+            setShowFirstLaunchPermissions(false);
+            setShowWelcomeSplash(false);
+            setIsGuidedPermissionsOpen(false);
+          }}
+          showToast={showToast}
+        />
+        <FriendlyErrorBanner language={language} />
+        {toastMessage && (
+          <div className="fixed top-[calc(4.75rem+env(safe-area-inset-top,0px))] left-1/2 -translate-x-1/2 z-[95] neu-blue-panel text-white text-xs font-bold py-2 px-4 rounded-2xl max-w-[calc(100vw-2rem)] text-center break-words shadow-xl pointer-events-none">
+            {toastMessage}
+          </div>
+        )}
+      </>
+    );
+  }
 
   // Complete separation for Hamro Pasal
   if (currentView === 'hamro_pasal' && !appConfig.features.disableHamroPasal) {
@@ -1202,7 +1320,7 @@ export default function App() {
             onReturnToCalculator={handleBack}
           />
         </Suspense>
-        {showWelcomeSplash && !isAppLocked && (
+        {showWelcomeSplash && !showFirstLaunchPermissions && !isAppLocked && (
           <WelcomeSplash
             language={language}
             onComplete={() => setShowWelcomeSplash(false)}
@@ -1599,6 +1717,7 @@ export default function App() {
                 onLogout={handleLogout}
                 onOpenRecycleBin={() => navigateTo('recycle_bin')}
                 onOpenSyncStatus={() => setIsSyncStatusOpen(true)}
+                onOpenPermissionSetup={() => setIsGuidedPermissionsOpen(true)}
                 onNavigate={navigateTo}
                 onOpenAdminPanel={isAuthorizedAdminUser ? openAdminPanel : undefined}
                 showToast={showToast}
@@ -2026,6 +2145,12 @@ export default function App() {
               notifications={unifiedNotifications}
               onOpenNotification={handleOpenUnifiedNotification}
               onMarkAllRead={() => {
+                for (const n of unifiedNotifications) {
+                  if (!n.isRead && n.notificationId.startsWith('ann_')) {
+                    const annId = n.relatedRecordId || n.notificationId.slice(4);
+                    if (annId) void acknowledgeNoticeDelivery(annId, 'read');
+                  }
+                }
                 void markAllUnifiedNotificationsRead(
                   unifiedNotifications.map((n) => n.notificationId),
                   user?.uid
@@ -2119,17 +2244,32 @@ export default function App() {
         {/* Calm User-Friendly Error Notification Banner */}
         <FriendlyErrorBanner language={language} />
 
-        {/* Cold-Launch Welcome Splash Theme -> Directly reveals Main Dashboard */}
-        {showWelcomeSplash && !isAppLocked && (
+        {/* Cold-Launch Welcome Splash Theme -> Directly reveals Dashboard */}
+        {showWelcomeSplash && !showFirstLaunchPermissions && !isAppLocked && (
           <WelcomeSplash
             language={language}
-            onComplete={() => setShowWelcomeSplash(false)}
+            onComplete={() => {
+              setShowWelcomeSplash(false);
+            }}
+          />
+        )}
+
+        {/* Guided Permission Review (explicitly opened only) */}
+        {isGuidedPermissionsOpen && !isAppLocked && (
+          <FirstLaunchPermissionsModal
+            isOpen={true}
+            language={language}
+            isReviewMode={true}
+            onClose={() => {
+              setIsGuidedPermissionsOpen(false);
+            }}
+            showToast={showToast}
           />
         )}
 
         {/* Ephemeral Snackbar Notification */}
         {toastMessage && (
-          <div className="fixed top-[calc(4.75rem+env(safe-area-inset-top,0px))] left-1/2 -translate-x-1/2 z-[65] neu-blue-panel text-white text-xs font-bold py-2 px-4 rounded-2xl max-w-[calc(100vw-2rem)] text-center break-words shadow-xl pointer-events-none">
+          <div className="fixed top-[calc(4.75rem+env(safe-area-inset-top,0px))] left-1/2 -translate-x-1/2 z-[95] neu-blue-panel text-white text-xs font-bold py-2 px-4 rounded-2xl max-w-[calc(100vw-2rem)] text-center break-words shadow-xl pointer-events-none">
             {toastMessage}
           </div>
         )}

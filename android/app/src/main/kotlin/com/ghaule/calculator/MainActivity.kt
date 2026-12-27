@@ -6,9 +6,11 @@ import android.app.Activity
 import android.app.DownloadManager
 import android.app.PendingIntent
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -64,6 +66,12 @@ import com.ghaule.calculator.auth.BiometricAppLockManager
 import com.ghaule.calculator.auth.FirebaseAuthManager
 import com.ghaule.calculator.jaap.AndroidJaapBridge
 import com.ghaule.calculator.jaap.JaapEventBus
+import com.ghaule.calculator.notifications.AndroidInstallationBridge
+import com.ghaule.calculator.notifications.AndroidNotificationsBridge
+import com.ghaule.calculator.notifications.NativeNotificationScheduler
+import com.ghaule.calculator.notifications.NotificationChannels
+import com.ghaule.calculator.permissions.AndroidPermissionBridge
+import com.ghaule.calculator.permissions.RuntimePermissionManager
 import com.ghaule.calculator.printer.BluetoothThermalPrinter
 import com.ghaule.calculator.scanner.AndroidDocScannerBridge
 import com.ghaule.calculator.scanner.CameraXScannerActivity
@@ -109,8 +117,52 @@ class MainActivity : AppCompatActivity() {
     private lateinit var androidJaapBridge: AndroidJaapBridge
     private lateinit var androidSharedHisabBridge: AndroidSharedHisabBridge
     private lateinit var androidDocScannerBridge: AndroidDocScannerBridge
+    private lateinit var androidPermissionBridge: AndroidPermissionBridge
+    private lateinit var androidNotificationsBridge: AndroidNotificationsBridge
+    private lateinit var androidInstallationBridge: AndroidInstallationBridge
+    private var fcmTokenRefreshReceiverRegistered = false
+    private val fcmTokenRefreshReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val token = intent?.getStringExtra("token")?.trim().orEmpty()
+            if (token.isBlank() || !::webView.isInitialized) return
+            val quoted = JSONObject.quote(token)
+            webView.post {
+                webView.evaluateJavascript(
+                    "if (window.onAndroidFcmTokenRefreshed) { window.onAndroidFcmTokenRefreshed($quoted); }",
+                    null
+                )
+            }
+        }
+    }
+    private val runtimePermissionManager: RuntimePermissionManager = RuntimePermissionManager(
+        activity = this,
+        onStatusUpdated = {
+            if (::androidPermissionBridge.isInitialized) {
+                androidPermissionBridge.pushStatusToWebView()
+            }
+            if (::webView.isInitialized) {
+                val camGranted = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+                webView.post {
+                    webView.evaluateJavascript(
+                        "if (window.onAndroidCameraPermissionChanged) { window.onAndroidCameraPermissionChanged($camGranted); }" +
+                            "if (window.onAndroidCameraPermissionResult) { window.onAndroidCameraPermissionResult($camGranted); }",
+                        null
+                    )
+                }
+            }
+        },
+        onFlowCompleted = {
+            if (::androidPermissionBridge.isInitialized) {
+                androidPermissionBridge.notifyFlowCompletedToWebView()
+            }
+        }
+    )
     private var pendingJaapPermissionCallback: ((Boolean) -> Unit)? = null
     private var pendingWebPermissionRequest: PermissionRequest? = null
+    private var pendingInitialNotificationJson: String? = null
     private var pendingSafTempFile: File? = null
     private var pendingSafMode: String = "export"
     private var pendingSafMetaJson: String = ""
@@ -211,6 +263,10 @@ class MainActivity : AppCompatActivity() {
         val prefs = getSharedPreferences("gaule_app_permissions", Context.MODE_PRIVATE)
         val wasRequestedBefore = prefs.getBoolean("camera_perm_requested_once", false)
         prefs.edit().putBoolean("camera_perm_requested_once", true).apply()
+        if (::androidPermissionBridge.isInitialized) {
+            androidPermissionBridge.markRequested(listOf("camera"))
+            androidPermissionBridge.pushStatusToWebView()
+        }
         val permanentlyDenied = !granted && wasRequestedBefore &&
             !ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.CAMERA)
         webView.post {
@@ -288,20 +344,17 @@ class MainActivity : AppCompatActivity() {
     private val bluetoothPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
-        // Permission response handled; JS caller can re-query paired printers
+        if (::androidPermissionBridge.isInitialized) {
+            androidPermissionBridge.markRequested(listOf("bluetooth"))
+            androidPermissionBridge.pushStatusToWebView()
+        }
     }
 
-    private val initialPermissionsLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        val camGranted = results[Manifest.permission.CAMERA] == true ||
-            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-        webView.post {
-            webView.evaluateJavascript(
-                "if (window.onAndroidCameraPermissionChanged) { window.onAndroidCameraPermissionChanged($camGranted); }" +
-                    "if (window.onAndroidCameraPermissionResult) { window.onAndroidCameraPermissionResult($camGranted); }",
-                null
-            )
+    private val exactAlarmSettingsLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { _ ->
+        if (::androidPermissionBridge.isInitialized) {
+            androidPermissionBridge.pushStatusToWebView()
         }
     }
 
@@ -310,6 +363,10 @@ class MainActivity : AppCompatActivity() {
     ) { results ->
         val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (::androidPermissionBridge.isInitialized) {
+            androidPermissionBridge.markRequested(listOf("microphone"))
+            androidPermissionBridge.pushStatusToWebView()
+        }
         val cb = pendingJaapPermissionCallback
         pendingJaapPermissionCallback = null
         cb?.invoke(micGranted)
@@ -336,6 +393,8 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        NotificationChannels.ensureChannelsCreated(this)
+        pendingInitialNotificationJson = NativeNotificationScheduler.intentToPayloadJson(intent)
 
         window.setFlags(
             WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
@@ -576,6 +635,53 @@ class MainActivity : AppCompatActivity() {
             isTrustedOrigin = { isTrustedLocalOriginActive }
         )
 
+        androidPermissionBridge = AndroidPermissionBridge(
+            activity = this,
+            runtimePermissionManager = runtimePermissionManager,
+            webViewProvider = { if (::webView.isInitialized) webView else null },
+            isTrustedOrigin = { isTrustedLocalOriginActive },
+            onLaunchExactAlarmSettings = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    runCatching {
+                        val intent = Intent(
+                            android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                            Uri.fromParts("package", packageName, null)
+                        )
+                        exactAlarmSettingsLauncher.launch(intent)
+                    }.onFailure {
+                        androidPermissionBridge.openAppSettings()
+                    }
+                }
+            }
+        )
+
+        androidNotificationsBridge = AndroidNotificationsBridge(
+            activity = this,
+            isTrustedOrigin = { isTrustedLocalOriginActive },
+            initialDeepLinkProvider = {
+                val out = pendingInitialNotificationJson
+                pendingInitialNotificationJson = null
+                out
+            }
+        )
+        androidInstallationBridge = AndroidInstallationBridge(
+            activity = this,
+            isTrustedOrigin = { isTrustedLocalOriginActive }
+        )
+
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                fcmTokenRefreshReceiver,
+                IntentFilter("com.ghaule.calculator.FCM_TOKEN_REFRESHED"),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            fcmTokenRefreshReceiverRegistered = true
+        }
+        runCatching {
+            NativeNotificationScheduler.reconcileMissedAndActiveSchedules(this)
+        }
+
         webView.addJavascriptInterface(AndroidAppBridge(), "AndroidApp")
         webView.addJavascriptInterface(biometricAppLockManager, "AndroidAppLock")
         webView.addJavascriptInterface(thermalPrinter, "AndroidThermalPrinter")
@@ -583,6 +689,9 @@ class MainActivity : AppCompatActivity() {
         webView.addJavascriptInterface(androidSharedHisabBridge, "AndroidSharedHisab")
         webView.addJavascriptInterface(androidDocScannerBridge, "AndroidDocScanner")
         webView.addJavascriptInterface(androidJaapBridge, "AndroidJaapCounter")
+        webView.addJavascriptInterface(androidPermissionBridge, "AndroidPermissions")
+        webView.addJavascriptInterface(androidNotificationsBridge, "AndroidNotifications")
+        webView.addJavascriptInterface(androidInstallationBridge, "AndroidInstallations")
         webView.addJavascriptInterface(adMobManager, "AndroidAds")
         adMobManager.initialize()
         (application as? GauleApplication)?.connectivityObserver?.attachWebView(webView)
@@ -924,43 +1033,20 @@ class MainActivity : AppCompatActivity() {
             isTrustedLocalOriginActive = true
             webView.loadUrl(LOCAL_APP_ENTRY_URL)
         }
-
-        // Defer initial permission prompt until after Welcome Splash transitions to Home Dashboard
-        webView.postDelayed({
-            if (!isFinishing && !isDestroyed) {
-                requestAppPermissionsOnceOnFirstInstall()
-            }
-        }, 1200L)
     }
 
-    private fun requestAppPermissionsOnceOnFirstInstall() {
-        val prefs = getSharedPreferences("gaule_app_permissions", Context.MODE_PRIVATE)
-        if (prefs.getBoolean("initial_permissions_requested", false)) {
-            return
-        }
-
-        val candidates = mutableListOf(
-            Manifest.permission.RECORD_AUDIO
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            candidates.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
-            candidates.add(Manifest.permission.READ_EXTERNAL_STORAGE)
-        }
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
-            candidates.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-        }
-
-        val needed = candidates.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
-
-        prefs.edit().putBoolean("initial_permissions_requested", true).apply()
-
-        if (needed.isNotEmpty()) {
-            runCatching {
-                initialPermissionsLauncher.launch(needed.toTypedArray())
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val payloadJson = NativeNotificationScheduler.intentToPayloadJson(intent) ?: return
+        pendingInitialNotificationJson = payloadJson
+        val quoted = JSONObject.quote(payloadJson)
+        if (::webView.isInitialized) {
+            webView.post {
+                webView.evaluateJavascript(
+                    "if (window.__ghauleOpenNotificationFromNative) { window.__ghauleOpenNotificationFromNative($quoted); }",
+                    null
+                )
             }
         }
     }
@@ -970,6 +1056,10 @@ class MainActivity : AppCompatActivity() {
         webView.onResume()
         if (::adMobManager.isInitialized) adMobManager.onResume()
         ViewCompat.requestApplyInsets(rootContainer)
+        runtimePermissionManager.refreshStatuses()
+        runCatching {
+            NativeNotificationScheduler.reconcileMissedAndActiveSchedules(this)
+        }
         val isOnline = (application as? GauleApplication)?.connectivityObserver?.isNetworkAvailable() ?: true
         val camGranted = ContextCompat.checkSelfPermission(
             this,
@@ -996,6 +1086,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (fcmTokenRefreshReceiverRegistered) {
+            runCatching { unregisterReceiver(fcmTokenRefreshReceiver) }
+            fcmTokenRefreshReceiverRegistered = false
+        }
         if (::adMobManager.isInitialized) adMobManager.onDestroy()
         SyncEventBus.setListener(null)
         JaapEventBus.setListener(null)

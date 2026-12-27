@@ -723,4 +723,346 @@ export function evaluateBackupValidationGuard(params: {
   return { allowed: true, effectiveDeletionGeneration };
 }
 
+export type ServerInstallationStatus = 'active' | 'inactive' | 'revoked';
+export type ServerInstallationUserType = 'guest' | 'google';
+export type ServerNotificationPermissionStatus = 'granted' | 'denied' | 'unknown';
+export type ServerAnnouncementAudienceType = 'all_eligible' | 'google_only' | 'guest_only' | 'selected_users';
+export type ServerAnnouncementStatus = 'draft' | 'scheduled' | 'published' | 'expired';
+
+export interface ServerAppInstallationRecord {
+  installationId: string;
+  registeredAt: number;
+  lastSeenAt: number;
+  userType: ServerInstallationUserType;
+  uid: string | null;
+  appVersion: string;
+  platform: 'android' | 'web';
+  status: ServerInstallationStatus;
+  fcmToken: string | null;
+  hasFcmToken: boolean;
+  notificationPermissionStatus: ServerNotificationPermissionStatus;
+  updatedAt: number;
+}
+
+export interface ServerSmartAnnouncementRecord {
+  announcementId: string;
+  title: string;
+  message: string;
+  type:
+    | 'official_announcement'
+    | 'admin_important_message'
+    | 'new_app_update'
+    | 'new_features';
+  priority: 'normal' | 'high' | 'urgent';
+  language: 'en' | 'hi' | 'ne';
+  audienceType: ServerAnnouncementAudienceType;
+  targetUids: string[];
+  status: ServerAnnouncementStatus;
+  createdAt: number;
+  updatedAt: number;
+  scheduledFor?: number | null;
+  publishedAt?: number | null;
+  eligibleInstallationCutoff?: number | null;
+  expiresAt?: number | null;
+  relatedModule?: string;
+  createdByUid: string;
+  createdByEmail: string;
+  eligibleUsersCount: number;
+  eligibleGuestInstallationsCount: number;
+  excludedNewInstallationsCount: number;
+  acceptedByFcmCount: number;
+  deliveredCount: number;
+  readCount: number;
+  pendingCount: number;
+  failedCount: number;
+}
+
+export function isValidInstallationIdServer(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return /^[a-zA-Z0-9_\-:]{16,128}$/.test(trimmed);
+}
+
+export function validateInstallationRegistrationPayload(
+  input: unknown,
+  verifiedCallerUid?: string | null
+): {
+  ok: boolean;
+  error?: string;
+  sanitized?: {
+    installationId: string;
+    userType: ServerInstallationUserType;
+    uid: string | null;
+    appVersion: string;
+    platform: 'android' | 'web';
+    status: ServerInstallationStatus;
+    fcmToken: string | null;
+    hasFcmToken: boolean;
+    notificationPermissionStatus: ServerNotificationPermissionStatus;
+  };
+} {
+  if (!input || typeof input !== 'object') {
+    return { ok: false, error: 'Missing installation registration payload.' };
+  }
+  const body = input as Record<string, unknown>;
+  const installationId = typeof body.installationId === 'string' ? body.installationId.trim() : '';
+  if (!isValidInstallationIdServer(installationId)) {
+    return { ok: false, error: 'Invalid installationId (must be 16-128 safe characters).' };
+  }
+
+  const rawUid = typeof body.uid === 'string' ? body.uid.trim() : '';
+  // When caller has verified non-guest Firebase UID, prefer verifiedCallerUid; never allow guest UID spoofing
+  const cleanCallerUid = verifiedCallerUid && !verifiedCallerUid.startsWith('guest_') ? verifiedCallerUid.trim() : null;
+  let resolvedUid: string | null = null;
+  if (cleanCallerUid) {
+    if (rawUid && rawUid !== cleanCallerUid) {
+      return { ok: false, error: 'Authenticated UID does not match requested installation uid.' };
+    }
+    resolvedUid = cleanCallerUid;
+  } else if (body.userType === 'google') {
+    return { ok: false, error: 'Authenticated Firebase ID token is required to bind a Google account to an installation.' };
+  }
+
+  const userType: ServerInstallationUserType = resolvedUid ? 'google' : 'guest';
+  const appVersion = typeof body.appVersion === 'string' && body.appVersion.trim()
+    ? body.appVersion.trim().slice(0, 64)
+    : 'unknown';
+  const platform = body.platform === 'android' ? 'android' : 'web';
+  const rawPerm = String(body.notificationPermissionStatus || 'unknown').trim().toLowerCase();
+  const notificationPermissionStatus: ServerNotificationPermissionStatus =
+    rawPerm === 'granted' || rawPerm === 'denied' ? rawPerm : 'unknown';
+
+  const rawToken = typeof body.fcmToken === 'string' ? body.fcmToken.trim() : '';
+  const fcmToken = rawToken && rawToken.length >= 16 && rawToken.length <= 4096 ? rawToken : null;
+
+  const rawStatus = String(body.status || 'active').trim().toLowerCase();
+  const status: ServerInstallationStatus =
+    rawStatus === 'inactive' ? 'inactive' : 'active';
+
+  return {
+    ok: true,
+    sanitized: {
+      installationId,
+      userType,
+      uid: resolvedUid,
+      appVersion,
+      platform,
+      status,
+      fcmToken,
+      hasFcmToken: Boolean(fcmToken),
+      notificationPermissionStatus,
+    },
+  };
+}
+
+export function validateSmartAnnouncementPayload(input: unknown): {
+  ok: boolean;
+  error?: string;
+  sanitized?: {
+    announcementId?: string;
+    title: string;
+    message: string;
+    type: 'official_announcement' | 'admin_important_message' | 'new_app_update' | 'new_features';
+    priority: 'normal' | 'high' | 'urgent';
+    language: 'en' | 'hi' | 'ne';
+    audienceType: ServerAnnouncementAudienceType;
+    targetUids: string[];
+    scheduledFor: number | null;
+    expiresAt: number | null;
+    relatedModule: string;
+  };
+} {
+  if (!input || typeof input !== 'object') {
+    return { ok: false, error: 'Missing announcement payload.' };
+  }
+  const body = input as Record<string, unknown>;
+  const title = typeof body.title === 'string' ? body.title.trim().slice(0, 160) : '';
+  const message = typeof body.message === 'string' ? body.message.trim().slice(0, 4000) : '';
+  if (title.length < 2) {
+    return { ok: false, error: 'Announcement title must be at least 2 characters.' };
+  }
+  if (message.length < 4) {
+    return { ok: false, error: 'Announcement message must be at least 4 characters.' };
+  }
+
+  const allowedTypes = new Set([
+    'official_announcement',
+    'admin_important_message',
+    'new_app_update',
+    'new_features',
+  ]);
+  const rawType = String(body.type || 'official_announcement').trim();
+  const type = (allowedTypes.has(rawType) ? rawType : 'official_announcement') as
+    | 'official_announcement'
+    | 'admin_important_message'
+    | 'new_app_update'
+    | 'new_features';
+
+  const rawPriority = String(body.priority || 'normal').trim().toLowerCase();
+  const priority = (rawPriority === 'high' || rawPriority === 'urgent' ? rawPriority : 'normal') as
+    | 'normal'
+    | 'high'
+    | 'urgent';
+
+  const rawLang = String(body.language || 'en').trim().toLowerCase();
+  const language = (rawLang === 'hi' || rawLang === 'ne' ? rawLang : 'en') as 'en' | 'hi' | 'ne';
+
+  const allowedAudiences = new Set(['all_eligible', 'google_only', 'guest_only', 'selected_users']);
+  const rawAudience = String(body.audienceType || 'all_eligible').trim();
+  if (!allowedAudiences.has(rawAudience)) {
+    return { ok: false, error: 'Invalid audienceType.' };
+  }
+  const audienceType = rawAudience as ServerAnnouncementAudienceType;
+
+  const targetUids = Array.isArray(body.targetUids)
+    ? Array.from(
+        new Set(
+          body.targetUids
+            .map((v) => String(v || '').trim())
+            .filter((v) => /^[a-zA-Z0-9_.\-:]{2,160}$/.test(v) && !v.startsWith('guest_'))
+        )
+      )
+    : [];
+
+  if (audienceType === 'selected_users' && targetUids.length === 0) {
+    return { ok: false, error: 'Select at least one Google user for selected_users audience.' };
+  }
+
+  const scheduledFor =
+    body.scheduledFor !== undefined && body.scheduledFor !== null && Number.isFinite(Number(body.scheduledFor))
+      ? Math.max(0, Math.floor(Number(body.scheduledFor)))
+      : null;
+
+  const expiresAt =
+    body.expiresAt !== undefined && body.expiresAt !== null && Number.isFinite(Number(body.expiresAt))
+      ? Math.max(0, Math.floor(Number(body.expiresAt)))
+      : null;
+
+  if (scheduledFor && expiresAt && expiresAt <= scheduledFor) {
+    return { ok: false, error: 'Expiry time must be strictly after scheduled publish time.' };
+  }
+
+  const announcementId =
+    typeof body.announcementId === 'string' && /^[a-zA-Z0-9_\-:]{4,120}$/.test(body.announcementId.trim())
+      ? body.announcementId.trim()
+      : undefined;
+
+  const relatedModule =
+    typeof body.relatedModule === 'string' && body.relatedModule.trim()
+      ? body.relatedModule.trim().slice(0, 60)
+      : 'notifications';
+
+  return {
+    ok: true,
+    sanitized: {
+      ...(announcementId ? { announcementId } : {}),
+      title,
+      message,
+      type,
+      priority,
+      language,
+      audienceType,
+      targetUids,
+      scheduledFor,
+      expiresAt,
+      relatedModule,
+    },
+  };
+}
+
+export function isInstallationEligibleForAnnouncement(
+  installation: Pick<ServerAppInstallationRecord, 'installationId' | 'registeredAt' | 'status' | 'userType' | 'uid'>,
+  announcement: Pick<
+    ServerSmartAnnouncementRecord,
+    'status' | 'publishedAt' | 'eligibleInstallationCutoff' | 'expiresAt' | 'audienceType' | 'targetUids'
+  >,
+  nowMs: number = Date.now()
+): boolean {
+  if (!installation || !installation.installationId) return false;
+  if (installation.status !== 'active') return false;
+  if (typeof installation.registeredAt !== 'number' || !Number.isFinite(installation.registeredAt) || installation.registeredAt <= 0) {
+    return false;
+  }
+
+  if (announcement.status !== 'published') return false;
+
+  const cutoff = Number(announcement.eligibleInstallationCutoff || announcement.publishedAt || 0);
+  if (!Number.isFinite(cutoff) || cutoff <= 0) return false;
+
+  // Strict server cutoff: ONLY installations registered BEFORE announcement publication are eligible.
+  // Post-cutoff new installs and reinstalls NEVER receive historical announcements.
+  if (!(installation.registeredAt < cutoff)) {
+    return false;
+  }
+
+  if (announcement.expiresAt && announcement.expiresAt > 0 && nowMs >= announcement.expiresAt) {
+    return false;
+  }
+
+  switch (announcement.audienceType) {
+    case 'all_eligible':
+      return true;
+    case 'google_only':
+      return installation.userType === 'google' && Boolean(installation.uid);
+    case 'guest_only':
+      return installation.userType === 'guest';
+    case 'selected_users': {
+      const targetSet = new Set(Array.isArray(announcement.targetUids) ? announcement.targetUids : []);
+      return (
+        installation.userType === 'google' &&
+        Boolean(installation.uid) &&
+        targetSet.has(String(installation.uid))
+      );
+    }
+    default:
+      return false;
+  }
+}
+
+export function evaluateAnnouncementAudience(
+  installations: ServerAppInstallationRecord[],
+  announcement: Pick<
+    ServerSmartAnnouncementRecord,
+    'status' | 'publishedAt' | 'eligibleInstallationCutoff' | 'expiresAt' | 'audienceType' | 'targetUids'
+  >,
+  nowMs: number = Date.now()
+): {
+  eligibleInstallations: ServerAppInstallationRecord[];
+  excludedNewInstallations: ServerAppInstallationRecord[];
+  eligibleUsersCount: number;
+  eligibleGuestInstallationsCount: number;
+  excludedNewInstallationsCount: number;
+} {
+  const cutoff = Number(announcement.eligibleInstallationCutoff || announcement.publishedAt || nowMs);
+  const eligibleInstallations: ServerAppInstallationRecord[] = [];
+  const excludedNewInstallations: ServerAppInstallationRecord[] = [];
+  const uniqueGoogleUids = new Set<string>();
+  let eligibleGuestInstallationsCount = 0;
+
+  for (const inst of installations) {
+    if (!inst || !inst.installationId) continue;
+    if (inst.status === 'active' && cutoff > 0 && Number(inst.registeredAt || 0) >= cutoff) {
+      excludedNewInstallations.push(inst);
+      continue;
+    }
+    if (isInstallationEligibleForAnnouncement(inst, { ...announcement, eligibleInstallationCutoff: cutoff, publishedAt: cutoff, status: 'published' }, nowMs)) {
+      eligibleInstallations.push(inst);
+      if (inst.userType === 'google' && inst.uid) {
+        uniqueGoogleUids.add(inst.uid);
+      } else {
+        eligibleGuestInstallationsCount++;
+      }
+    }
+  }
+
+  return {
+    eligibleInstallations,
+    excludedNewInstallations,
+    eligibleUsersCount: uniqueGoogleUids.size,
+    eligibleGuestInstallationsCount,
+    excludedNewInstallationsCount: excludedNewInstallations.length,
+  };
+}
+
+
 

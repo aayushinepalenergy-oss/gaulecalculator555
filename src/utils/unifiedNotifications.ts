@@ -34,6 +34,7 @@ import {
 } from 'firebase/firestore';
 import { auth, db, isFirestoreNetworkDisabled } from '../firebase/config';
 import {
+  ApprovedNotificationType,
   NotificationDeliveryStatus,
   NotificationTargetModule,
   UnifiedNotificationItem,
@@ -55,15 +56,35 @@ const MAX_LOCAL_NOTIFICATIONS = 200;
 
 export const UNIFIED_NOTIFICATIONS_UPDATED_EVENT = 'ghaule-unified-notifications-updated';
 
+export const APPROVED_NOTIFICATION_TYPES: readonly ApprovedNotificationType[] = [
+  'admin_support_reply',
+  'support_chat_message',
+  'hisab_reminder',
+  'payment_due_reminder',
+  'invoice_reminder',
+  'new_app_update',
+  'new_features',
+  'official_announcement',
+  'admin_important_message',
+  'daily_summary',
+] as const;
+
 export const DEFAULT_UNIFIED_NOTIFICATION_SETTINGS: UnifiedNotificationSettings = {
   masterEnabled: true,
-  supportReplyEnabled: true,
+  adminSupportReplyEnabled: true,
+  supportChatMessageEnabled: true,
   hisabRemindersEnabled: true,
-  paymentRemindersEnabled: true,
-  cloudSyncAlertsEnabled: true,
-  securityAlertsEnabled: true,
-  adminAnnouncementsEnabled: true,
+  paymentDueRemindersEnabled: true,
+  invoiceRemindersEnabled: true,
+  newAppUpdateEnabled: true,
+  newFeaturesEnabled: true,
+  officialAnnouncementEnabled: true,
+  adminImportantMessageEnabled: true,
   dailySummaryEnabled: false,
+  // Legacy mirrors
+  supportReplyEnabled: true,
+  paymentRemindersEnabled: true,
+  adminAnnouncementsEnabled: true,
   dailySummaryTime: '20:00',
   soundEnabled: true,
   vibrationEnabled: true,
@@ -179,6 +200,76 @@ export function subscribeNotificationStore(cb: () => void): () => void {
 // SETTINGS & QUIET HOURS
 // ---------------------------------------------------------------------------
 
+export function canonicalizeApprovedNotificationType(
+  type: UnifiedNotificationType | string | null | undefined
+): ApprovedNotificationType | null {
+  switch (type) {
+    case 'admin_support_reply':
+    case 'support_reply':
+    case 'support_resolved':
+    case 'support_status':
+      return 'admin_support_reply';
+    case 'support_chat_message':
+    case 'support_message_received':
+    case 'support_conversation_updated':
+      return 'support_chat_message';
+    case 'hisab_reminder':
+      return 'hisab_reminder';
+    case 'payment_due_reminder':
+    case 'payment_reminder':
+    case 'due_date_reminder':
+    case 'pending_payment_reminder':
+      return 'payment_due_reminder';
+    case 'invoice_reminder':
+      return 'invoice_reminder';
+    case 'new_app_update':
+    case 'new_version':
+    case 'app_update':
+      return 'new_app_update';
+    case 'new_features':
+    case 'new_feature':
+    case 'new_calculator':
+      return 'new_features';
+    case 'official_announcement':
+    case 'announcement':
+    case 'maintenance':
+      return 'official_announcement';
+    case 'admin_important_message':
+    case 'important_notice':
+    case 'service_info':
+    case 'account_notice':
+      return 'admin_important_message';
+    case 'daily_summary':
+      return 'daily_summary';
+    default:
+      return null;
+  }
+}
+
+export function isApprovedUserNotificationType(
+  type: UnifiedNotificationType | string | null | undefined
+): boolean {
+  return canonicalizeApprovedNotificationType(type) !== null;
+}
+
+export function syncNativeNotificationPreferences(uidHint?: string | null): void {
+  if (typeof window === 'undefined' || !isAndroidNativeWebView()) return;
+  try {
+    const uid = resolveNotificationOwnerUid(uidHint);
+    const settings = getNotificationSettings(uid);
+    const nativeBridge = (window as any).AndroidNotifications;
+    if (typeof nativeBridge?.syncSettingsJson === 'function') {
+      nativeBridge.syncSettingsJson(JSON.stringify({ uid, ...settings }));
+    }
+    if (typeof nativeBridge?.syncDailySummarySchedule === 'function') {
+      nativeBridge.syncDailySummarySchedule(
+        Boolean(settings.masterEnabled && settings.dailySummaryEnabled),
+        String(settings.dailySummaryTime || '20:00')
+      );
+    }
+  } catch {}
+}
+
 export function getNotificationSettings(uidHint?: string | null): UnifiedNotificationSettings {
   const uid = resolveNotificationOwnerUid(uidHint);
   try {
@@ -188,6 +279,23 @@ export function getNotificationSettings(uidHint?: string | null): UnifiedNotific
     return {
       ...DEFAULT_UNIFIED_NOTIFICATION_SETTINGS,
       ...parsed,
+      adminSupportReplyEnabled:
+        parsed.adminSupportReplyEnabled ?? parsed.supportReplyEnabled ?? true,
+      supportChatMessageEnabled:
+        parsed.supportChatMessageEnabled ?? parsed.supportReplyEnabled ?? true,
+      hisabRemindersEnabled: parsed.hisabRemindersEnabled ?? true,
+      paymentDueRemindersEnabled:
+        parsed.paymentDueRemindersEnabled ?? parsed.paymentRemindersEnabled ?? true,
+      invoiceRemindersEnabled:
+        parsed.invoiceRemindersEnabled ?? parsed.hisabRemindersEnabled ?? true,
+      newAppUpdateEnabled:
+        parsed.newAppUpdateEnabled ?? parsed.adminAnnouncementsEnabled ?? true,
+      newFeaturesEnabled:
+        parsed.newFeaturesEnabled ?? parsed.adminAnnouncementsEnabled ?? true,
+      officialAnnouncementEnabled:
+        parsed.officialAnnouncementEnabled ?? parsed.adminAnnouncementsEnabled ?? true,
+      adminImportantMessageEnabled:
+        parsed.adminImportantMessageEnabled ?? parsed.adminAnnouncementsEnabled ?? true,
     };
   } catch {
     return { ...DEFAULT_UNIFIED_NOTIFICATION_SETTINGS };
@@ -200,11 +308,48 @@ export function saveNotificationSettings(
 ): UnifiedNotificationSettings {
   const uid = resolveNotificationOwnerUid(uidHint);
   const current = getNotificationSettings(uid);
+  const mergedPatch: Partial<UnifiedNotificationSettings> = { ...patch };
+
+  if (typeof patch.supportReplyEnabled === 'boolean') {
+    if (patch.adminSupportReplyEnabled === undefined) {
+      mergedPatch.adminSupportReplyEnabled = patch.supportReplyEnabled;
+    }
+    if (patch.supportChatMessageEnabled === undefined) {
+      mergedPatch.supportChatMessageEnabled = patch.supportReplyEnabled;
+    }
+  }
+  if (typeof patch.paymentRemindersEnabled === 'boolean' && patch.paymentDueRemindersEnabled === undefined) {
+    mergedPatch.paymentDueRemindersEnabled = patch.paymentRemindersEnabled;
+  }
+  if (typeof patch.adminAnnouncementsEnabled === 'boolean') {
+    if (patch.officialAnnouncementEnabled === undefined) {
+      mergedPatch.officialAnnouncementEnabled = patch.adminAnnouncementsEnabled;
+    }
+    if (patch.adminImportantMessageEnabled === undefined) {
+      mergedPatch.adminImportantMessageEnabled = patch.adminAnnouncementsEnabled;
+    }
+    if (patch.newAppUpdateEnabled === undefined) {
+      mergedPatch.newAppUpdateEnabled = patch.adminAnnouncementsEnabled;
+    }
+    if (patch.newFeaturesEnabled === undefined) {
+      mergedPatch.newFeaturesEnabled = patch.adminAnnouncementsEnabled;
+    }
+  }
+
   const next: UnifiedNotificationSettings = {
     ...current,
-    ...patch,
+    ...mergedPatch,
   };
+  next.supportReplyEnabled = next.adminSupportReplyEnabled || next.supportChatMessageEnabled;
+  next.paymentRemindersEnabled = next.paymentDueRemindersEnabled;
+  next.adminAnnouncementsEnabled =
+    next.officialAnnouncementEnabled ||
+    next.adminImportantMessageEnabled ||
+    next.newAppUpdateEnabled ||
+    next.newFeaturesEnabled;
+
   writeStorage(`${STORAGE_SETTINGS_PREFIX}${uid}`, JSON.stringify(next));
+  syncNativeNotificationPreferences(uid);
   emitNotificationsChanged();
 
   if (canSyncUserCloud(uid)) {
@@ -228,60 +373,36 @@ export function saveNotificationSettings(
 }
 
 export function isCategoryEnabledForType(
-  type: UnifiedNotificationType,
+  type: UnifiedNotificationType | string,
   settings: UnifiedNotificationSettings
 ): boolean {
-  if (!settings.masterEnabled) {
-    // Account suspension/reactivation & completed data deletion notices are critical governance notices
-    return type === 'account_suspended' || type === 'account_reactivated' || type === 'data_deletion_completed';
-  }
-  switch (type) {
-    case 'support_reply':
-    case 'support_message_received':
-    case 'support_conversation_updated':
-    case 'support_resolved':
-    case 'support_status':
-      return settings.supportReplyEnabled;
-    case 'hisab_saved':
-    case 'hisab_updated':
+  const canonical = canonicalizeApprovedNotificationType(type);
+  if (!canonical) return false;
+  if (!settings.masterEnabled) return false;
+
+  switch (canonical) {
+    case 'admin_support_reply':
+      return settings.adminSupportReplyEnabled !== false;
+    case 'support_chat_message':
+      return settings.supportChatMessageEnabled !== false;
     case 'hisab_reminder':
-    case 'invoice_created':
-    case 'invoice_updated':
-      return settings.hisabRemindersEnabled;
-    case 'payment_reminder':
-    case 'due_date_reminder':
-    case 'pending_payment_reminder':
-      return settings.paymentRemindersEnabled;
-    case 'cloud_sync_completed':
-    case 'cloud_sync_failed':
-    case 'internet_restored':
-    case 'pending_sync_operations':
-    case 'backup_completed':
-    case 'backup_failed':
-    case 'restore_completed':
-    case 'restore_failed':
-    case 'cloud_storage_warning':
-      return settings.cloudSyncAlertsEnabled;
-    case 'new_device_login':
-    case 'google_login_alert':
-    case 'security_settings_changed':
-    case 'account_access_alert':
-    case 'account_suspended':
-    case 'account_reactivated':
-    case 'delete_data_status':
-    case 'data_deletion_completed':
-      return settings.securityAlertsEnabled;
-    case 'new_version':
-    case 'new_feature':
-    case 'new_calculator':
-    case 'maintenance':
-    case 'important_notice':
-    case 'announcement':
-      return settings.adminAnnouncementsEnabled;
+      return settings.hisabRemindersEnabled !== false;
+    case 'payment_due_reminder':
+      return settings.paymentDueRemindersEnabled !== false;
+    case 'invoice_reminder':
+      return settings.invoiceRemindersEnabled !== false;
+    case 'new_app_update':
+      return settings.newAppUpdateEnabled !== false;
+    case 'new_features':
+      return settings.newFeaturesEnabled !== false;
+    case 'official_announcement':
+      return settings.officialAnnouncementEnabled !== false;
+    case 'admin_important_message':
+      return settings.adminImportantMessageEnabled !== false;
     case 'daily_summary':
-      return settings.dailySummaryEnabled;
+      return Boolean(settings.dailySummaryEnabled);
     default:
-      return true;
+      return false;
   }
 }
 
@@ -361,9 +482,23 @@ export function triggerOsNotificationIfPermitted(
 
   if (isAndroidNativeWebView()) {
     try {
-      const androidBridge = (window as any).AndroidNotifications || (window as any).AndroidApp;
-      if (typeof androidBridge?.showNotification === 'function') {
-        androidBridge.showNotification(title, body, item.notificationId, item.relatedModule || 'home');
+      const nativeBridge = (window as any).AndroidNotifications || (window as any).AndroidApp;
+      if (typeof nativeBridge?.showRichNotification === 'function') {
+        nativeBridge.showRichNotification(
+          JSON.stringify({
+            title,
+            body,
+            notificationId: item.notificationId,
+            relatedModule: item.relatedModule || 'home',
+            type: item.type,
+            relatedRecordId: item.relatedRecordId || '',
+            conversationId: item.conversationId || '',
+          })
+        );
+        return true;
+      }
+      if (typeof nativeBridge?.showNotification === 'function') {
+        nativeBridge.showNotification(title, body, item.notificationId, item.relatedModule || 'home');
         return true;
       }
     } catch {}
@@ -521,9 +656,13 @@ export function toCloudUserNotificationDoc(item: UnifiedNotificationItem): Recor
 }
 
 export function emitUnifiedNotification(input: EmitUnifiedNotificationInput): UnifiedNotificationItem | null {
+  const canonicalType = canonicalizeApprovedNotificationType(input.type);
+  if (!canonicalType) {
+    return null;
+  }
   const uid = resolveNotificationOwnerUid(input.ownerUid);
   const settings = getNotificationSettings(uid);
-  if (!isCategoryEnabledForType(input.type, settings)) {
+  if (!isCategoryEnabledForType(canonicalType, settings)) {
     return null;
   }
 
@@ -558,7 +697,7 @@ export function emitUnifiedNotification(input: EmitUnifiedNotificationInput): Un
     ownerUid: uid,
     title: String(input.title || 'Notification').trim().slice(0, 160),
     message: String(input.message || '').trim().slice(0, 2000),
-    type: input.type,
+    type: canonicalType,
     createdAt: now,
     readAt: null,
     isRead: false,
@@ -660,25 +799,8 @@ export async function createCloudUserNotificationForTarget(params: {
 // MERGE & SUBSCRIPTION (ONE SINGLE CHRONOLOGICAL LIST)
 // ---------------------------------------------------------------------------
 
-export function mapAdminTypeToUnified(type: UserNotificationType): UnifiedNotificationType {
-  switch (type) {
-    case 'maintenance':
-      return 'maintenance';
-    case 'app_update':
-    case 'new_version':
-      return 'new_version';
-    case 'new_feature':
-      return 'new_feature';
-    case 'new_calculator':
-      return 'new_calculator';
-    case 'important_notice':
-    case 'service_info':
-      return 'important_notice';
-    case 'account_notice':
-      return 'account_access_alert';
-    default:
-      return 'announcement';
-  }
+export function mapAdminTypeToUnified(type: UserNotificationType): ApprovedNotificationType {
+  return canonicalizeApprovedNotificationType(type) || 'official_announcement';
 }
 
 export function isBroadcastTargetedToUid(
@@ -713,7 +835,7 @@ export function convertAdminBroadcastToUnified(
     ownerUid: uid,
     title: n.title,
     message: n.message,
-    type: isSupportReply ? 'support_reply' : mapAdminTypeToUnified(n.type),
+    type: isSupportReply ? 'admin_support_reply' : mapAdminTypeToUnified(n.type),
     createdAt: n.createdAt,
     readAt: isRead ? n.createdAt : null,
     isRead,
@@ -745,14 +867,17 @@ export function getMergedUnifiedNotifications(
 
   const merged = new Map<string, UnifiedNotificationItem>();
 
-  // 1. Local scoped items
+  // 1. Local scoped items (strictly filtered to canonical approved types)
   for (const item of getStoredLocalNotifications(uid)) {
+    const canonical = canonicalizeApprovedNotificationType(item.type);
+    if (!canonical) continue;
     if (dismissed.has(item.notificationId) || pendingDeletedIds.has(item.notificationId)) continue;
     if (item.expiryAt && item.expiryAt <= now) continue;
     if (item.scheduledAt && item.scheduledAt > now) continue;
     const isRead = item.isRead || legacyRead.has(item.notificationId) || pendingReadMap.has(item.notificationId);
     merged.set(item.notificationId, {
       ...item,
+      type: canonical,
       isRead,
       readAt: item.readAt || pendingReadMap.get(item.notificationId) || (isRead ? item.createdAt : null),
     });
@@ -761,6 +886,8 @@ export function getMergedUnifiedNotifications(
   // 2. Cloud per-user items (`users/{uid}/notifications`)
   for (const item of cloudUserNotifs) {
     if (!item || !item.notificationId) continue;
+    const canonical = canonicalizeApprovedNotificationType(item.type);
+    if (!canonical) continue;
     if (item.ownerUid && item.ownerUid !== uid) continue;
     if (item.deleted || dismissed.has(item.notificationId) || pendingDeletedIds.has(item.notificationId)) continue;
     if (item.expiryAt && item.expiryAt <= now) continue;
@@ -780,6 +907,7 @@ export function getMergedUnifiedNotifications(
 
     merged.set(item.notificationId, {
       ...item,
+      type: canonical,
       ownerUid: uid,
       isRead,
       readAt,
@@ -796,7 +924,6 @@ export function getMergedUnifiedNotifications(
     if (!isCategoryEnabledForType(converted.type, settings)) continue;
     const existing = merged.get(b.id);
     if (existing) {
-      // Avoid duplicates if already stored in `users/{uid}/notifications` (e.g., support reply)
       const isRead = existing.isRead || converted.isRead || pendingReadMap.has(b.id);
       merged.set(b.id, {
         ...existing,
@@ -1405,8 +1532,7 @@ export function maybeGenerateDailySummaryNotification(
   if (
     snap.todayTransactionsCount === 0 &&
     snap.verifiedPendingDueAmount <= 0 &&
-    snap.activeRemindersCount === 0 &&
-    snap.pendingSyncCount === 0
+    snap.activeRemindersCount === 0
   ) {
     // Do not generate empty or fabricated daily summaries
     return null;
@@ -1423,9 +1549,6 @@ export function maybeGenerateDailySummaryNotification(
   }
   if (snap.activeRemindersCount > 0) {
     parts.push(`${snap.activeRemindersCount} active reminder(s)`);
-  }
-  if (snap.pendingSyncCount > 0) {
-    parts.push(`${snap.pendingSyncCount} pending cloud sync item(s)`);
   }
 
   writeStorage(`${STORAGE_DAILY_SUMMARY_PREFIX}${uid}`, todayKey);

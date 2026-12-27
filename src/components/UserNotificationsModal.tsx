@@ -18,15 +18,8 @@ import {
   Receipt,
   CalendarClock,
   Wallet,
-  Cloud,
-  CloudOff,
-  HardDrive,
-  Wifi,
   ShieldAlert,
-  ShieldCheck,
-  Smartphone,
   Sparkles,
-  Wrench,
   Megaphone,
   BarChart3,
   CheckCheck,
@@ -57,21 +50,22 @@ function getNotificationIconMeta(type: UnifiedNotificationType): {
   iconBg: string;
 } {
   switch (type) {
+    case 'admin_support_reply':
+    case 'support_resolved':
     case 'support_reply':
-    case 'support_message_received':
-    case 'support_conversation_updated':
     case 'support_status':
       return {
-        icon: MessageSquare,
+        icon: CheckCircle2,
         iconBg: 'bg-blue-100 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300',
       };
-    case 'support_resolved':
+    case 'support_chat_message':
+    case 'support_message_received':
+    case 'support_conversation_updated':
       return {
-        icon: CheckCircle2,
-        iconBg: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300',
+        icon: MessageSquare,
+        iconBg: 'bg-sky-100 text-sky-700 dark:bg-sky-950/70 dark:text-sky-300',
       };
-    case 'hisab_saved':
-    case 'hisab_updated':
+    case 'invoice_reminder':
     case 'invoice_created':
     case 'invoice_updated':
       return {
@@ -79,10 +73,13 @@ function getNotificationIconMeta(type: UnifiedNotificationType): {
         iconBg: 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-300',
       };
     case 'hisab_reminder':
+    case 'hisab_saved':
+    case 'hisab_updated':
       return {
         icon: CalendarClock,
         iconBg: 'bg-amber-100 text-amber-700 dark:bg-amber-950/70 dark:text-amber-300',
       };
+    case 'payment_due_reminder':
     case 'payment_reminder':
     case 'due_date_reminder':
     case 'pending_payment_reminder':
@@ -90,69 +87,35 @@ function getNotificationIconMeta(type: UnifiedNotificationType): {
         icon: Wallet,
         iconBg: 'bg-orange-100 text-orange-700 dark:bg-orange-950/70 dark:text-orange-300',
       };
-    case 'cloud_sync_completed':
-    case 'backup_completed':
-    case 'restore_completed':
-      return {
-        icon: Cloud,
-        iconBg: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300',
-      };
-    case 'cloud_sync_failed':
-    case 'backup_failed':
-    case 'restore_failed':
-    case 'pending_sync_operations':
-      return {
-        icon: CloudOff,
-        iconBg: 'bg-rose-100 text-rose-700 dark:bg-rose-950/70 dark:text-rose-300',
-      };
-    case 'internet_restored':
-      return {
-        icon: Wifi,
-        iconBg: 'bg-teal-100 text-teal-700 dark:bg-teal-950/70 dark:text-teal-300',
-      };
-    case 'cloud_storage_warning':
-      return {
-        icon: HardDrive,
-        iconBg: 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300',
-      };
-    case 'new_device_login':
-    case 'google_login_alert':
-      return {
-        icon: Smartphone,
-        iconBg: 'bg-sky-100 text-sky-700 dark:bg-sky-950/70 dark:text-sky-300',
-      };
-    case 'security_settings_changed':
-    case 'account_reactivated':
-      return {
-        icon: ShieldCheck,
-        iconBg: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300',
-      };
-    case 'account_access_alert':
-    case 'account_suspended':
-    case 'delete_data_status':
-    case 'data_deletion_completed':
-      return {
-        icon: ShieldAlert,
-        iconBg: 'bg-rose-100 text-rose-700 dark:bg-rose-950/70 dark:text-rose-300',
-      };
+    case 'new_app_update':
     case 'new_version':
-    case 'new_feature':
-    case 'new_calculator':
+    case 'app_update':
       return {
         icon: Sparkles,
         iconBg: 'bg-violet-100 text-violet-700 dark:bg-violet-950/70 dark:text-violet-300',
       };
-    case 'maintenance':
+    case 'new_features':
+    case 'new_feature':
+    case 'new_calculator':
       return {
-        icon: Wrench,
-        iconBg: 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300',
+        icon: Sparkles,
+        iconBg: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300',
+      };
+    case 'admin_important_message':
+    case 'important_notice':
+    case 'service_info':
+    case 'account_notice':
+      return {
+        icon: ShieldAlert,
+        iconBg: 'bg-rose-100 text-rose-700 dark:bg-rose-950/70 dark:text-rose-300',
       };
     case 'daily_summary':
       return {
         icon: BarChart3,
         iconBg: 'bg-cyan-100 text-cyan-700 dark:bg-cyan-950/70 dark:text-cyan-300',
       };
-    case 'important_notice':
+    case 'official_announcement':
+    case 'maintenance':
     case 'announcement':
     default:
       return {
@@ -301,11 +264,11 @@ export const UserNotificationsModal: React.FC<UserNotificationsModalProps> = ({
               </p>
               <p className="text-[11px] text-[#667085] dark:text-[#94A3B8]">
                 {p(
-                  'Support replies, hisab alerts, cloud sync updates, and announcements will appear here.',
-                  'सपोर्ट उत्तर, हिसाब रिमाइंडर, क्लाउड अपडेट और घोषणाएं यहाँ दिखेंगी।',
-                  'सपोर्ट जवाब, हिसाब अलर्ट, क्लाउड अपडेट आ घोषणा इहाँ दिखी।',
-                  'सपोर्ट उत्तर, हिसाब अलर्ट, क्लाउड अपडेट आ घोषणा एतय देखायत।',
-                  'सपोर्ट जवाफ, हिसाब रिमाइन्डर, क्लाउड अपडेट र सूचना यहाँ देखिनेछन्।'
+                  'Support replies, payment & hisab reminders, updates, and official announcements appear here.',
+                  'सपोर्ट उत्तर, पेमेंट और हिसाब रिमाइंडर, अपडेट और आधिकारिक घोषणाएं यहाँ दिखेंगी।',
+                  'सपोर्ट जवाब, पेमेंट आ हिसाब रिमाइंडर, अपडेट आ सूचना इहाँ दिखी।',
+                  'सपोर्ट उत्तर, पेमेंट आ हिसाब रिमाइंडर, अपडेट आ सूचना एतय देखायत।',
+                  'सपोर्ट जवाफ, भुक्तानी र हिसाब रिमाइन्डर, अपडेट र आधिकारिक सूचना यहाँ देखिनेछन्।'
                 )}
               </p>
             </div>
@@ -372,7 +335,7 @@ export const UserNotificationsModal: React.FC<UserNotificationsModalProps> = ({
                       </div>
                     </div>
 
-                    <p className="text-[11px] text-[#475467] dark:text-[#CBD5E1] leading-relaxed line-clamp-3 whitespace-pre-line">
+                    <p className="text-[11px] text-[#475467] dark:text-[#CBD5E1] leading-snug line-clamp-1">
                       {item.message}
                     </p>
 

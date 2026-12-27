@@ -5,20 +5,20 @@
  * GAULE CALCULATOR — Unified Notification System Comprehensive Test Suite
  *
  * Verifies:
- *  1. Single flat newest-first chronological list across all 6 notification categories
- *     (Support, Hisab, Cloud, Security, Official App/Admin, Daily Summary), plus dedup,
+ *  1. Strictly 10 approved notification types & strict exclusion of ALL technical/sync/routine/error events.
+ *  2. Single flat newest-first chronological list across all 10 approved types, plus dedup,
  *     scheduled visibility, expiry filtering, mark read, mark all read, single delete, and Clear All.
- *  2. Clear All strictly preserves ALL business ledgers, milk records, pasal data, customers,
+ *  3. Clear All strictly preserves ALL business ledgers, milk records, pasal data, customers,
  *     byaj entries, reminders, and account state.
- *  3. Strict per-UID and Guest (`guest_*`) notification and settings isolation.
- *  4. Master OFF, per-category toggles, and Quiet Hours (including overnight 22:00-07:00).
- *  5. Live Payment Reminder verification (`verifyModulePendingDueExists`) — notifies when due > 0
- *     and suppresses settled accounts (`hasPendingDue === false`), plus AD/BS repeat & snooze.
+ *  4. Strict per-UID and Guest (`guest_*`) notification and settings isolation + all 10 per-type toggles
+ *     + Master OFF + Quiet Hours (including overnight 22:00-07:00).
+ *  5. Live Payment & Invoice Reminder verification (`verifyModulePendingDueExists`), yearly repeat,
+ *     `leadMinutes` early trigger, `markReminderCompleted`, and `consumePendingNativeReminderActions`.
  *  6. Real-data Daily Summary (`maybeGenerateDailySummaryNotification`) — suppressed when empty,
- *     accurately reflects real user records (`ghaule_milk_*_v2_*`, `customers`, `hamro_pasal_*`).
+ *     accurately reflects real user records without technical sync wording.
  *  7. Admin notification server endpoints (`/api/v1/admin/notifications` single/selected/all,
- *     scheduling, expiry, non-admin 401/403 rejection) and Support reply (`users/{uid}/notifications` &
- *     `user_notifications`) with `conversationId` deep link + duplicate follow-up prevention.
+ *     canonical types, scheduling, expiry, non-admin 401/403 rejection) and Support reply/chat
+ *     (`admin_support_reply` & `support_chat_message`) + duplicate follow-up prevention.
  */
 
 import test, { after, beforeEach } from 'node:test';
@@ -83,6 +83,9 @@ Object.defineProperty(globalThis, 'navigator', {
 (globalThis as any).__GHAULE_OFFLINE_TEST__ = false;
 
 const {
+  APPROVED_NOTIFICATION_TYPES,
+  canonicalizeApprovedNotificationType,
+  isApprovedUserNotificationType,
   emitUnifiedNotification,
   getMergedUnifiedNotifications,
   markUnifiedNotificationRead,
@@ -126,9 +129,83 @@ beforeEach(() => {
   delete (globalThis as any).__GHAULE_TEST_AUTH_UID__;
   (globalThis as any).__GHAULE_OFFLINE_TEST__ = false;
   (authManager as any).activeUser = null;
+  delete (globalThis as any).window.AndroidNotifications;
 });
 
-test('Single unified chronological list merges all 6 domains newest-first, enforces schedule/expiry/dedup, and Clear All preserves business data', async () => {
+test('Strictly allows only the 10 approved notification types and drops technical/sync/routine-save/error events', () => {
+  assert.equal(APPROVED_NOTIFICATION_TYPES.length, 10);
+  for (const t of APPROVED_NOTIFICATION_TYPES) {
+    assert.equal(isApprovedUserNotificationType(t), true);
+    assert.equal(canonicalizeApprovedNotificationType(t), t);
+  }
+
+  const excludedTypes = [
+    'cloud_sync_started',
+    'cloud_sync_completed',
+    'cloud_sync_failed',
+    'sync_pending',
+    'pending_sync_operations',
+    'internet_restored',
+    'backup_created',
+    'backup_restored',
+    'data_migrated',
+    'storage_warning',
+    'hisab_saved',
+    'hisab_updated',
+    'invoice_created',
+    'receipt_generated',
+    'milk_entry_saved',
+    'byaj_saved',
+    'google_login_alert',
+    'account_suspended',
+    'account_reactivated',
+    'blue_tick_updated',
+    'error_telemetry',
+  ];
+
+  const uid = 'uid_filter_check';
+  clearNotificationMemoryCachesForUid(uid);
+
+  for (const badType of excludedTypes) {
+    assert.equal(isApprovedUserNotificationType(badType as any), false, `Expected ${badType} to be excluded`);
+    const res = emitUnifiedNotification({
+      ownerUid: uid,
+      title: `Technical ${badType}`,
+      message: 'Should never enter user inbox',
+      type: badType as any,
+      triggerAlertCue: false,
+      triggerOsPush: false,
+    });
+    assert.equal(res, null, `emitUnifiedNotification must reject ${badType}`);
+  }
+
+  // Even if legacy/corrupted cloud entries are passed into merge, they must be stripped
+  const leakedCloudItems: any[] = [
+    {
+      notificationId: 'bad_cloud_1',
+      ownerUid: uid,
+      title: 'Sync completed',
+      message: 'Cloud sync OK',
+      type: 'cloud_sync_completed',
+      createdAt: Date.now(),
+      isRead: false,
+      deliveryStatus: 'delivered',
+    },
+    {
+      notificationId: 'bad_cloud_2',
+      ownerUid: uid,
+      title: 'Backup done',
+      message: 'Room DB backed up',
+      type: 'backup_created',
+      createdAt: Date.now(),
+      isRead: false,
+      deliveryStatus: 'delivered',
+    },
+  ];
+  assert.equal(getMergedUnifiedNotifications(uid, leakedCloudItems, []).length, 0);
+});
+
+test('Single unified chronological list merges approved types newest-first, enforces schedule/expiry/dedup, and Clear All preserves business data', async () => {
   const uid = 'uid_unified_1';
   (globalThis as any).__GHAULE_TEST_AUTH_UID__ = uid;
   clearNotificationMemoryCachesForUid(uid);
@@ -151,9 +228,9 @@ test('Single unified chronological list merges all 6 domains newest-first, enfor
   const now = Date.now();
   emitUnifiedNotification({
     ownerUid: uid,
-    title: 'New Hisab Saved',
-    message: 'Hari Prasad Khata updated.',
-    type: 'hisab_saved',
+    title: 'Hisab Reminder',
+    message: 'Check Ram Lal khata balance today.',
+    type: 'hisab_reminder',
     relatedModule: 'khata',
     relatedRecordId: 'c_1',
     createdAt: now - 5000,
@@ -162,29 +239,29 @@ test('Single unified chronological list merges all 6 domains newest-first, enfor
   });
   emitUnifiedNotification({
     ownerUid: uid,
-    title: 'Cloud Sync Completed',
-    message: 'All pending entries synced to Firebase.',
-    type: 'cloud_sync_completed',
-    relatedModule: 'sync',
+    title: 'Payment Due Reminder',
+    message: 'Rs. 1,500 due from Hari Prasad.',
+    type: 'payment_due_reminder',
+    relatedModule: 'khata',
     createdAt: now - 4000,
     triggerAlertCue: false,
     triggerOsPush: false,
   });
   emitUnifiedNotification({
     ownerUid: uid,
-    title: 'Google Account Login Alert',
-    message: 'Signed in with Google.',
-    type: 'google_login_alert',
-    relatedModule: 'security',
+    title: 'Invoice Reminder',
+    message: 'Invoice #INV-204 due today.',
+    type: 'invoice_reminder',
+    relatedModule: 'invoice_maker',
     createdAt: now - 3000,
     triggerAlertCue: false,
     triggerOsPush: false,
   });
   emitUnifiedNotification({
     ownerUid: uid,
-    title: 'Support Reply',
+    title: 'Admin Support Reply',
     message: 'Admin replied to your support message.',
-    type: 'support_reply',
+    type: 'admin_support_reply',
     relatedModule: 'support_chat',
     conversationId: 'TKT-20261226-ABC123',
     createdAt: now - 2000,
@@ -196,7 +273,7 @@ test('Single unified chronological list merges all 6 domains newest-first, enfor
     ownerUid: uid,
     title: 'Future Scheduled Notice',
     message: 'Should stay hidden right now.',
-    type: 'important_notice',
+    type: 'admin_important_message',
     scheduledAt: now + 3600_000,
     createdAt: now - 1000,
     triggerAlertCue: false,
@@ -207,7 +284,7 @@ test('Single unified chronological list merges all 6 domains newest-first, enfor
     ownerUid: uid,
     title: 'Expired Notice',
     message: 'Expired yesterday.',
-    type: 'maintenance',
+    type: 'official_announcement',
     expiryAt: now - 10_000,
     createdAt: now - 20_000,
     triggerAlertCue: false,
@@ -217,9 +294,9 @@ test('Single unified chronological list merges all 6 domains newest-first, enfor
   // Duplicate with same dedupKey within window is suppressed (returns existing item without creating a second entry)
   const dup = emitUnifiedNotification({
     ownerUid: uid,
-    title: 'Support Reply Dup',
-    message: 'Duplicate reply',
-    type: 'support_reply',
+    title: 'Support Chat Message',
+    message: 'New chat message received',
+    type: 'support_chat_message',
     dedupKey: 'dup_test_key',
     dedupWindowMs: 60_000,
     createdAt: now - 1500,
@@ -229,9 +306,9 @@ test('Single unified chronological list merges all 6 domains newest-first, enfor
   assert.ok(dup);
   const dup2 = emitUnifiedNotification({
     ownerUid: uid,
-    title: 'Support Reply Dup',
-    message: 'Duplicate reply',
-    type: 'support_reply',
+    title: 'Support Chat Message',
+    message: 'Duplicate chat message',
+    type: 'support_chat_message',
     dedupKey: 'dup_test_key',
     dedupWindowMs: 60_000,
     createdAt: now - 500,
@@ -240,13 +317,13 @@ test('Single unified chronological list merges all 6 domains newest-first, enfor
   });
   assert.equal(dup2?.notificationId, dup.notificationId);
 
-  // Admin broadcast merged into the exact same single list
+  // Admin broadcasts merged into the exact same single list
   const broadcasts: UserNotificationRecord[] = [
     {
       id: 'adm_b1',
-      title: 'New Calculator Tool Available',
-      message: 'Check out the updated tools!',
-      type: 'new_calculator',
+      title: 'New Features Released',
+      message: 'Check out the updated invoice & calendar reminders!',
+      type: 'new_features',
       targetType: 'all',
       targetUid: 'ALL',
       deliveryStatus: 'delivered',
@@ -262,14 +339,14 @@ test('Single unified chronological list merges all 6 domains newest-first, enfor
   for (let i = 1; i < list.length; i += 1) {
     assert.ok(list[i - 1].createdAt >= list[i].createdAt);
   }
-  assert.equal(list[0].title, 'New Calculator Tool Available');
+  assert.equal(list[0].title, 'New Features Released');
   assert.equal(list.some((n) => n.title === 'Future Scheduled Notice'), false);
   assert.equal(list.some((n) => n.title === 'Expired Notice'), false);
 
   // Mark one read -> unread count decreases
   const targetId = list[1].notificationId;
   await markUnifiedNotificationRead(targetId, uid);
-  let afterOneRead = getMergedUnifiedNotifications(uid, [], broadcasts);
+  const afterOneRead = getMergedUnifiedNotifications(uid, [], broadcasts);
   assert.equal(afterOneRead.find((n) => n.notificationId === targetId)?.isRead, true);
   assert.equal(afterOneRead.filter((n) => !n.isRead).length, 5);
 
@@ -299,7 +376,7 @@ test('Single unified chronological list merges all 6 domains newest-first, enfor
   assert.equal(JSON.parse(localMem.getItem(`${prefix}byaj_ledger`) || '[]').length, 1);
 });
 
-test('Strict UID & Guest isolation plus settings, quiet hours, and targeted broadcast matching', async () => {
+test('Strict UID & Guest isolation plus all 10 per-type toggles, quiet hours, and targeted broadcast matching', async () => {
   const uidA = 'uid_user_A';
   const uidB = 'uid_user_B';
   const guestUid = 'guest_local_1';
@@ -310,25 +387,25 @@ test('Strict UID & Guest isolation plus settings, quiet hours, and targeted broa
 
   emitUnifiedNotification({
     ownerUid: uidA,
-    title: 'User A Private Notice',
+    title: 'User A Hisab Reminder',
     message: 'Only for A',
-    type: 'hisab_saved',
+    type: 'hisab_reminder',
     triggerAlertCue: false,
     triggerOsPush: false,
   });
   emitUnifiedNotification({
     ownerUid: uidB,
-    title: 'User B Private Notice',
+    title: 'User B Invoice Reminder',
     message: 'Only for B',
-    type: 'hisab_saved',
+    type: 'invoice_reminder',
     triggerAlertCue: false,
     triggerOsPush: false,
   });
   emitUnifiedNotification({
     ownerUid: guestUid,
-    title: 'Guest Local Notice',
+    title: 'Guest Payment Reminder',
     message: 'Only for Guest',
-    type: 'hisab_saved',
+    type: 'payment_due_reminder',
     triggerAlertCue: false,
     triggerOsPush: false,
   });
@@ -338,18 +415,18 @@ test('Strict UID & Guest isolation plus settings, quiet hours, and targeted broa
   const listG = getMergedUnifiedNotifications(guestUid);
 
   assert.equal(listA.length, 1);
-  assert.equal(listA[0].title, 'User A Private Notice');
+  assert.equal(listA[0].title, 'User A Hisab Reminder');
   assert.equal(listB.length, 1);
-  assert.equal(listB[0].title, 'User B Private Notice');
+  assert.equal(listB[0].title, 'User B Invoice Reminder');
   assert.equal(listG.length, 1);
-  assert.equal(listG[0].title, 'Guest Local Notice');
+  assert.equal(listG[0].title, 'Guest Payment Reminder');
 
   // Targeted broadcast checks
   const selBroadcast: UserNotificationRecord = {
     id: 'b_sel',
-    title: 'VIP Notice',
+    title: 'Important Message',
     message: 'Selected only',
-    type: 'important_notice',
+    type: 'admin_important_message',
     targetType: 'selected',
     targetUid: 'SELECTED',
     targetUids: [uidA],
@@ -361,38 +438,58 @@ test('Strict UID & Guest isolation plus settings, quiet hours, and targeted broa
   assert.equal(isBroadcastTargetedToUid(selBroadcast, uidA), true);
   assert.equal(isBroadcastTargetedToUid(selBroadcast, uidB), false);
   assert.equal(isBroadcastTargetedToUid(selBroadcast, guestUid), false);
-  assert.ok(convertAdminBroadcastToUnified(selBroadcast, uidA, new Set()));
+  assert.equal(convertAdminBroadcastToUnified(selBroadcast, uidA, new Set()).type, 'admin_important_message');
 
-  // Master toggle OFF suppresses regular notifications but permits critical governance alerts
+  // Master toggle OFF suppresses all notifications
   saveNotificationSettings({ masterEnabled: false }, uidA);
-  const blockedRegular = emitUnifiedNotification({
-    ownerUid: uidA,
-    title: 'Hisab Updated',
-    message: 'Should be suppressed',
-    type: 'hisab_updated',
-    triggerAlertCue: false,
-    triggerOsPush: false,
-  });
-  assert.equal(blockedRegular, null);
+  assert.equal(
+    emitUnifiedNotification({
+      ownerUid: uidA,
+      title: 'Important Notice',
+      message: 'Should be suppressed when master is OFF',
+      type: 'admin_important_message',
+      triggerAlertCue: false,
+      triggerOsPush: false,
+    }),
+    null
+  );
 
-  const allowedCritical = emitUnifiedNotification({
-    ownerUid: uidA,
-    title: 'Account Suspended',
-    message: 'Critical governance alert',
-    type: 'account_suspended',
-    triggerAlertCue: false,
-    triggerOsPush: false,
-  });
-  assert.ok(allowedCritical);
+  // Individual per-type toggle checks for all remaining approved toggles
+  saveNotificationSettings({
+    masterEnabled: true,
+    paymentDueRemindersEnabled: false,
+    invoiceRemindersEnabled: false,
+    newAppUpdateEnabled: false,
+  }, uidA);
 
-  // Category toggle suppression (paymentRemindersEnabled: false)
-  saveNotificationSettings({ masterEnabled: true, paymentRemindersEnabled: false }, uidA);
   assert.equal(
     emitUnifiedNotification({
       ownerUid: uidA,
       title: 'Payment Due',
-      message: 'Should be suppressed',
-      type: 'payment_reminder',
+      message: 'Suppressed by toggle',
+      type: 'payment_due_reminder',
+      triggerAlertCue: false,
+      triggerOsPush: false,
+    }),
+    null
+  );
+  assert.equal(
+    emitUnifiedNotification({
+      ownerUid: uidA,
+      title: 'Invoice Due',
+      message: 'Suppressed by toggle',
+      type: 'invoice_reminder',
+      triggerAlertCue: false,
+      triggerOsPush: false,
+    }),
+    null
+  );
+  assert.equal(
+    emitUnifiedNotification({
+      ownerUid: uidA,
+      title: 'App Update',
+      message: 'Suppressed by toggle',
+      type: 'new_app_update',
       triggerAlertCue: false,
       triggerOsPush: false,
     }),
@@ -414,7 +511,7 @@ test('Strict UID & Guest isolation plus settings, quiet hours, and targeted broa
   assert.equal(isWithinQuietHours(quietSettings, midday), false);
 });
 
-test('Live Payment Reminder verification & Real-data Daily Summary generation accuracy', () => {
+test('Live Payment & Invoice Reminder verification, leadMinutes, yearly repeat, mark done, native actions, and clean Daily Summary', () => {
   const uid = 'uid_business_verify_1';
   (globalThis as any).__GHAULE_TEST_AUTH_UID__ = uid;
   (authManager as any).activeUser = { uid, isGuest: false, name: 'Kisan' };
@@ -443,10 +540,11 @@ test('Live Payment Reminder verification & Real-data Daily Summary generation ac
     ])
   );
   localMem.setItem(
-    `ghaule_milk_records_v2_${uid}`,
+    `ghaule_milk_daily_records_v2_${uid}`,
     JSON.stringify([
       {
         id: 'mr_today',
+        customerId: 'mc_unpaid',
         date: todayStr,
         totalAmount: 900,
         paidAmount: 0,
@@ -466,29 +564,30 @@ test('Live Payment Reminder verification & Real-data Daily Summary generation ac
   const paidCheck = verifyModulePendingDueExists(uid, 'khata', 'kh_paid');
   assert.equal(paidCheck.hasPendingDue, false);
 
-  // Schedule 2 payment reminders: 1 unpaid (triggers), 1 already paid (suppressed)
-  const pastTime = '00:01';
-  notificationEngine.saveReminder({
+  // 1) Payment reminder with due > 0 (yearly repeat, triggers and advances year)
+  const unpaidRem = notificationEngine.saveReminder({
     category: 'payment',
     titleEn: 'Collect Gopal Due',
     titleNe: 'Collect Gopal Due',
     dateType: 'AD',
     adDate: todayStr,
-    timeStr: pastTime,
-    repeat: 'weekly',
+    timeStr: '00:01',
+    repeat: 'yearly',
     reminderModule: 'khata',
     relatedRecordId: 'kh_unpaid',
     customerName: 'Gopal',
     pendingAmount: 2400,
     enabled: true,
   });
+
+  // 2) Payment reminder already paid -> suppressed & auto-completed
   const paidRem = notificationEngine.saveReminder({
     category: 'payment',
     titleEn: 'Collect Shyam Due',
     titleNe: 'Collect Shyam Due',
     dateType: 'AD',
     adDate: todayStr,
-    timeStr: pastTime,
+    timeStr: '00:01',
     repeat: 'none',
     reminderModule: 'khata',
     relatedRecordId: 'kh_paid',
@@ -497,34 +596,70 @@ test('Live Payment Reminder verification & Real-data Daily Summary generation ac
     enabled: true,
   });
 
-  const triggered = notificationEngine.processDueReminders(uid, refNow);
-  assert.equal(triggered, 1);
+  // 3) Invoice reminder scheduled for 12:30 with 60 min leadMinutes (fires at 12:00 because 12:30 - 60m = 11:30 <= 12:00)
+  const invRem = notificationEngine.saveReminder({
+    category: 'invoice',
+    titleEn: 'Invoice #88 Due',
+    titleNe: 'Invoice #88 Due',
+    dateType: 'AD',
+    adDate: todayStr,
+    timeStr: '12:30',
+    leadMinutes: 60,
+    repeat: 'none',
+    reminderModule: 'invoice_maker',
+    relatedRecordId: 'kh_unpaid',
+    customerName: 'Gopal',
+    pendingAmount: 2400,
+    enabled: true,
+  });
 
-  // Paid reminder auto-disabled without false alert; repeating unpaid reminder advanced date
+  const triggered = notificationEngine.processDueReminders(uid, refNow);
+  assert.equal(triggered, 2);
+
+  // Paid reminder auto-disabled/completed without false alert; yearly payment reminder advanced +1 year
   const allRems = notificationEngine.getAllReminders();
   assert.equal(allRems.find((r) => r.id === paidRem.id)?.enabled, false);
+  assert.equal(allRems.find((r) => r.id === paidRem.id)?.completed, true);
+
+  const nextYearExpected = `${Number(todayStr.slice(0, 4)) + 1}${todayStr.slice(4)}`;
+  assert.equal(allRems.find((r) => r.id === unpaidRem.id)?.adDate, nextYearExpected);
+
   const items = getMergedUnifiedNotifications(uid);
-  assert.equal(items.some((n) => n.title === 'Collect Gopal Due'), true);
+  assert.equal(items.some((n) => n.title === 'Collect Gopal Due' && n.type === 'payment_due_reminder'), true);
+  assert.equal(items.some((n) => n.title === 'Invoice #88 Due' && n.type === 'invoice_reminder'), true);
   assert.equal(items.some((n) => n.title === 'Collect Shyam Due'), false);
 
-  // Real Daily Summary generated once per day from actual snapshot (respects dailySummaryTime 20:00)
+  // Mark Done + Native tray snooze/complete action consumption
+  assert.equal(notificationEngine.markReminderCompleted(invRem.id), true);
+  assert.equal(notificationEngine.getAllReminders().find((r) => r.id === invRem.id)?.completed, true);
+
+  (globalThis as any).window.AndroidNotifications = {
+    consumePendingActionsJson: () =>
+      JSON.stringify([{ reminderId: unpaidRem.id, action: 'snooze', minutes: 60 }]),
+  };
+  assert.equal(notificationEngine.consumePendingNativeReminderActions(), 1);
+  assert.ok((notificationEngine.getAllReminders().find((r) => r.id === unpaidRem.id)?.snoozedUntil || 0) > Date.now());
+
+  // Real Daily Summary generated once per day from actual snapshot with clean business wording (NO technical sync text)
   const eveningNow = new Date(refNow);
   eveningNow.setHours(20, 30, 0, 0);
   const summaryItem = maybeGenerateDailySummaryNotification(uid, eveningNow);
   assert.ok(summaryItem);
   assert.equal(summaryItem?.type, 'daily_summary');
   assert.ok(summaryItem?.message.toLowerCase().includes('verified pending'));
+  assert.equal(/sync|firebase|room|database/i.test(summaryItem?.message || ''), false);
   // Same-day duplicate Daily Summary suppressed
   assert.equal(maybeGenerateDailySummaryNotification(uid, eveningNow), null);
 });
 
-test('Server Support Reply, Duplicate Follow-Up Prevention, and Targeted/Selected/All Admin Broadcast APIs', async () => {
+test('Server Support Reply, Admin Support Chat Notification, Duplicate Follow-Up Prevention, and Admin Broadcast APIs', async () => {
   const adminUid = 'admin_uid_1';
   const userAUid = 'user_alpha_1';
   const userBUid = 'user_beta_2';
 
   const ticketsMap = new Map<string, FeedbackTicketT>();
   const globalNotifs: UserNotifT[] = [];
+  const adminChatAlerts: Array<{ ticketId: string; messagePreview: string }> = [];
   const auditLogs: Array<Record<string, any>> = [];
 
   setAccountTokenVerifierForTesting(async (token) => {
@@ -578,6 +713,9 @@ test('Server Support Reply, Duplicate Follow-Up Prevention, and Targeted/Selecte
     async saveTicket(t) { ticketsMap.set(t.ticketId, structuredClone(t)); },
     async deleteTicket(id) { ticketsMap.delete(id); },
     async createUserNotification(n) { globalNotifs.push(structuredClone(n)); },
+    async notifyAdminOfSupportMessage(ticket, messagePreview) {
+      adminChatAlerts.push({ ticketId: ticket.ticketId, messagePreview });
+    },
     async appendAdminAuditLog(e) { auditLogs.push(structuredClone(e)); },
   });
 
@@ -594,7 +732,7 @@ test('Server Support Reply, Duplicate Follow-Up Prevention, and Targeted/Selecte
   const adminToken = issueSuperAdminSessionToken(adminUid, 'gaulecalculator@gmail.com');
 
   try {
-    // 1. User submits support message
+    // 1. User submits support message -> triggers admin chat alert
     const subResp = await fetch(`${baseUrl}/api/v1/feedback/submit`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer USER_A_TOK' },
@@ -609,16 +747,17 @@ test('Server Support Reply, Duplicate Follow-Up Prevention, and Targeted/Selecte
     const subJson = await subResp.json();
     assert.equal(subResp.status, 201);
     const ticketId = subJson.data.ticket.ticketId;
+    assert.equal(adminChatAlerts.some((a) => a.ticketId === ticketId), true);
 
     // 2. Normal user CANNOT send admin notifications (403)
     const forbidResp = await fetch(`${baseUrl}/api/v1/admin/notifications`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer USER_A_TOK' },
-      body: JSON.stringify({ title: 'Hack', message: 'No', type: 'announcement', targetType: 'all' }),
+      body: JSON.stringify({ title: 'Hack', message: 'No', type: 'official_announcement', targetType: 'all' }),
     });
     assert.equal(forbidResp.status, 403);
 
-    // 3. Super Admin replies to support ticket -> creates targeted notification with exact conversationId
+    // 3. Super Admin replies to support ticket -> creates canonical admin_support_reply notification
     const replyResp = await fetch(`${baseUrl}/api/v1/admin/feedback/${ticketId}/reply`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
@@ -627,6 +766,7 @@ test('Server Support Reply, Duplicate Follow-Up Prevention, and Targeted/Selecte
     assert.equal(replyResp.status, 200);
     const replyNotif = globalNotifs.find((n) => n.conversationId === ticketId);
     assert.ok(replyNotif);
+    assert.equal(replyNotif?.type, 'admin_support_reply');
     assert.equal(replyNotif?.targetUid, userAUid);
     assert.equal(replyNotif?.relatedModule, 'support_chat');
 
@@ -646,14 +786,14 @@ test('Server Support Reply, Duplicate Follow-Up Prevention, and Targeted/Selecte
     const thread = ticketsMap.get(ticketId)?.conversationHistory || [];
     assert.equal(thread.filter((m) => m.message === 'Thanks, checking now!').length, 1);
 
-    // 5. Super Admin sends Selected Users notification with scheduling/expiry metadata
+    // 5. Super Admin sends Selected Users notification using canonical type `new_app_update`
     const selResp = await fetch(`${baseUrl}/api/v1/admin/notifications`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
-        title: 'Selected Beta Notice',
-        message: 'New Version v5.1 Ready',
-        type: 'new_version',
+        title: 'Selected Beta Update',
+        message: 'New App Update v5.2 Ready',
+        type: 'new_app_update',
         targetType: 'selected',
         targetUids: [userAUid],
         expiresAt: Date.now() + 86400_000,
@@ -661,6 +801,7 @@ test('Server Support Reply, Duplicate Follow-Up Prevention, and Targeted/Selecte
     });
     const selJson = await selResp.json();
     assert.equal(selResp.status, 200);
+    assert.equal(selJson.notification.type, 'new_app_update');
     assert.equal(selJson.notification.targetType, 'selected');
     assert.deepEqual(selJson.notification.targetUids, [userAUid]);
     assert.equal(isBroadcastTargetedToUid(selJson.notification, userAUid), true);

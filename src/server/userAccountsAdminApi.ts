@@ -321,24 +321,11 @@ const defaultFirebaseAdapter: GovernancePersistenceAdapter = {
 
     const nowMs = Date.now();
     const isScheduledForFuture = typeof entry.scheduledAt === 'number' && entry.scheduledAt > nowMs;
-    if (!isScheduledForFuture && recipientUids.length > 0) {
-      const tokenSet = new Set<string>();
-      for (const recipientUid of recipientUids.slice(0, 50)) {
+    if (!isScheduledForFuture) {
+      if (entry.targetType === 'all') {
         try {
-          const tokenSnap = await db.collection('users').doc(recipientUid).collection('fcmTokens').get();
-          tokenSnap.docs.forEach((d) => {
-            const tok = String(d.data()?.token || d.id || '').trim();
-            if (tok) tokenSet.add(tok);
-          });
-        } catch {
-          // ignore per-user token lookup failure
-        }
-      }
-      const tokens = Array.from(tokenSet);
-      if (tokens.length > 0) {
-        try {
-          await getMessaging(getAdminApp()).sendEachForMulticast({
-            tokens: tokens.slice(0, 200),
+          await getMessaging(getAdminApp()).send({
+            topic: 'gaule_announcements',
             notification: {
               title: entry.title,
               body: entry.message.slice(0, 180),
@@ -346,11 +333,55 @@ const defaultFirebaseAdapter: GovernancePersistenceAdapter = {
             data: {
               notificationId: entry.id,
               type: entry.type,
-              relatedModule: 'home',
+              relatedModule: String(entry.relatedModule || 'home'),
             },
           });
         } catch {
-          // Non-fatal if FCM IAM is unavailable or tokens expired
+          // Non-fatal if FCM topic messaging is unavailable
+        }
+      } else if (recipientUids.length > 0) {
+        const tokenRefs = new Map<string, FirebaseFirestore.DocumentReference>();
+        for (const recipientUid of recipientUids.slice(0, 50)) {
+          try {
+            const tokenSnap = await db.collection('users').doc(recipientUid).collection('fcmTokens').get();
+            tokenSnap.docs.forEach((d) => {
+              const tok = String(d.data()?.token || d.id || '').trim();
+              if (tok) tokenRefs.set(tok, d.ref);
+            });
+          } catch {
+            // ignore per-user token lookup failure
+          }
+        }
+        const tokens = Array.from(tokenRefs.keys());
+        if (tokens.length > 0) {
+          try {
+            const batchTokens = tokens.slice(0, 200);
+            const resp = await getMessaging(getAdminApp()).sendEachForMulticast({
+              tokens: batchTokens,
+              notification: {
+                title: entry.title,
+                body: entry.message.slice(0, 180),
+              },
+              data: {
+                notificationId: entry.id,
+                type: entry.type,
+                relatedModule: String(entry.relatedModule || 'home'),
+              },
+            });
+            resp.responses.forEach((r, idx) => {
+              const code = r.error?.code;
+              if (
+                !r.success &&
+                (code === 'messaging/registration-token-not-registered' ||
+                  code === 'messaging/invalid-registration-token')
+              ) {
+                const ref = tokenRefs.get(batchTokens[idx]);
+                if (ref) void ref.delete().catch(() => {});
+              }
+            });
+          } catch {
+            // Non-fatal if FCM IAM is unavailable or tokens expired
+          }
         }
       }
     }
@@ -1007,6 +1038,12 @@ userAccountsAdminRouter.post('/users/:uid/verification', async (req: Request, re
 });
 
 const ALLOWED_ADMIN_NOTIFICATION_TYPES = new Set<UserNotificationType>([
+  'official_announcement',
+  'new_app_update',
+  'new_features',
+  'admin_important_message',
+  'admin_support_reply',
+  'support_chat_message',
   'announcement',
   'maintenance',
   'app_update',
@@ -1025,7 +1062,7 @@ const ALLOWED_ADMIN_NOTIFICATION_TYPES = new Set<UserNotificationType>([
 userAccountsAdminRouter.post('/notifications', async (req: Request, res: Response) => {
   const title = String(req.body?.title || '').trim().slice(0, 160);
   const message = String(req.body?.message || '').trim().slice(0, 2000);
-  const type = String(req.body?.type || 'announcement').trim() as UserNotificationType;
+  const type = String(req.body?.type || 'official_announcement').trim() as UserNotificationType;
   const targetType = String(req.body?.targetType || 'all').trim() as 'single' | 'selected' | 'all';
   const rawTargetUid = String(req.body?.targetUid || '').trim();
   const rawTargetUids = Array.isArray(req.body?.targetUids) ? req.body.targetUids : [];

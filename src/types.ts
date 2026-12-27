@@ -639,7 +639,20 @@ export type AccountStatusValue = 'active' | 'suspended' | 'blocked' | 'guest';
 
 export type UserVerificationStatus = 'not_verified' | 'pending' | 'approved' | 'rejected';
 
+export type ApprovedNotificationType =
+  | 'admin_support_reply'
+  | 'support_chat_message'
+  | 'hisab_reminder'
+  | 'payment_due_reminder'
+  | 'invoice_reminder'
+  | 'new_app_update'
+  | 'new_features'
+  | 'official_announcement'
+  | 'admin_important_message'
+  | 'daily_summary';
+
 export type UserNotificationType =
+  | ApprovedNotificationType
   | 'announcement'
   | 'maintenance'
   | 'app_update'
@@ -651,22 +664,23 @@ export type UserNotificationType =
   | 'important_notice';
 
 export type UnifiedNotificationType =
-  // A. Support Chat
+  // 10 Canonical Approved Types
+  | ApprovedNotificationType
+  // A. Support Chat aliases
   | 'support_reply'
   | 'support_message_received'
   | 'support_conversation_updated'
   | 'support_resolved'
   | 'support_status'
-  // B. Hisab & Reminders
+  // B. Hisab & Reminders aliases
   | 'hisab_saved'
   | 'hisab_updated'
-  | 'hisab_reminder'
   | 'payment_reminder'
   | 'due_date_reminder'
   | 'pending_payment_reminder'
   | 'invoice_created'
   | 'invoice_updated'
-  // C. Cloud & Firebase
+  // C. Technical/Cloud aliases (strictly excluded from user notifications)
   | 'cloud_sync_completed'
   | 'cloud_sync_failed'
   | 'internet_restored'
@@ -676,7 +690,7 @@ export type UnifiedNotificationType =
   | 'restore_completed'
   | 'restore_failed'
   | 'cloud_storage_warning'
-  // D. Security & Account
+  // D. Security & Account aliases (excluded from user notifications unless official notice)
   | 'new_device_login'
   | 'google_login_alert'
   | 'security_settings_changed'
@@ -685,15 +699,16 @@ export type UnifiedNotificationType =
   | 'account_reactivated'
   | 'delete_data_status'
   | 'data_deletion_completed'
-  // E. Official App & Admin
+  // E. Official App & Admin aliases
   | 'new_version'
   | 'new_feature'
   | 'new_calculator'
+  | 'app_update'
   | 'maintenance'
   | 'important_notice'
-  | 'announcement'
-  // F. Daily Summary
-  | 'daily_summary';
+  | 'service_info'
+  | 'account_notice'
+  | 'announcement';
 
 export type NotificationTargetModule =
   | 'support_chat'
@@ -743,13 +758,24 @@ export interface UnifiedNotificationItem {
 
 export interface UnifiedNotificationSettings {
   masterEnabled: boolean;
-  supportReplyEnabled: boolean;
+  // All 10 Approved Notification Type Toggles
+  adminSupportReplyEnabled: boolean;
+  supportChatMessageEnabled: boolean;
   hisabRemindersEnabled: boolean;
-  paymentRemindersEnabled: boolean;
-  cloudSyncAlertsEnabled: boolean;
-  securityAlertsEnabled: boolean;
-  adminAnnouncementsEnabled: boolean;
+  paymentDueRemindersEnabled: boolean;
+  invoiceRemindersEnabled: boolean;
+  newAppUpdateEnabled: boolean;
+  newFeaturesEnabled: boolean;
+  officialAnnouncementEnabled: boolean;
+  adminImportantMessageEnabled: boolean;
   dailySummaryEnabled: boolean;
+  // Legacy alias keys maintained for backward compatibility
+  supportReplyEnabled?: boolean;
+  paymentRemindersEnabled?: boolean;
+  adminAnnouncementsEnabled?: boolean;
+  cloudSyncAlertsEnabled?: boolean;
+  securityAlertsEnabled?: boolean;
+  // Timing & Tray Preferences
   dailySummaryTime: string; // HH:mm e.g. "20:00"
   soundEnabled: boolean;
   vibrationEnabled: boolean;
@@ -893,3 +919,134 @@ export interface CarBookingRecord {
 
 export * from './types/feedback';
 
+export type InstallationUserType = 'guest' | 'google';
+export type InstallationPlatform = 'android' | 'web';
+export type InstallationStatus = 'active' | 'inactive' | 'revoked';
+
+export interface AppInstallationRecord {
+  installationId: string;
+  registeredAt: number | null;
+  lastSeenAt: number | null;
+  userType: InstallationUserType;
+  uid: string | null;
+  appVersion: string;
+  platform: InstallationPlatform;
+  status: InstallationStatus;
+  fcmToken?: string | null;
+  hasFcmToken?: boolean;
+  notificationPermissionStatus: string;
+  updatedAt: number;
+}
+
+export type AnnouncementAudienceType =
+  | 'all_eligible'
+  | 'google_only'
+  | 'guest_only'
+  | 'selected_users';
+
+export type AnnouncementStatus = 'draft' | 'scheduled' | 'published' | 'expired';
+
+export interface SmartAnnouncementRecord {
+  announcementId: string;
+  title: string;
+  message: string;
+  type: UserNotificationType;
+  status: AnnouncementStatus;
+  audienceType: AnnouncementAudienceType;
+  targetUids?: string[];
+  language: Language | 'all';
+  priority: 'normal' | 'high' | 'urgent';
+  publishedAt: number | null;
+  scheduledAt?: number | null;
+  scheduledFor?: number | null;
+  expiresAt: number | null;
+  eligibleInstallationCutoff: number | null;
+  relatedModule?: string;
+  createdByUid: string;
+  createdByEmail: string;
+  eligibleUsersCount: number;
+  eligibleGuestInstallationsCount: number;
+  excludedNewInstallationsCount: number;
+  acceptedByFcmCount: number;
+  deliveredCount: number;
+  readCount: number;
+  pendingCount: number;
+  failedCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface InstallationNoticeSnapshot {
+  announcementId: string;
+  installationId: string;
+  title: string;
+  message: string;
+  type: UserNotificationType | string;
+  priority: 'normal' | 'high' | 'urgent';
+  language: Language | 'all' | string;
+  audienceType: AnnouncementAudienceType;
+  boundUid: string | null;
+  userType: InstallationUserType;
+  publishedAt: number;
+  eligibleInstallationCutoff: number;
+  expiresAt: number | null;
+  relatedModule?: string | null;
+  deliveryStatus: 'pending' | 'fcm_accepted' | 'delivered' | 'read' | 'failed';
+  deliveredAt: number | null;
+  readAt: number | null;
+  createdAt: number;
+}
+
+export interface AnnouncementDeliveryRecord {
+  deliveryId: string;
+  announcementId: string;
+  installationId: string;
+  uid: string | null;
+  userType?: InstallationUserType;
+  recipientType?: 'google' | 'guest';
+  deliveryStatus: 'pending' | 'fcm_accepted' | 'delivered' | 'read' | 'failed';
+  eligibleAtCutoff?: boolean;
+  fcmAcceptedAt?: number | null;
+  deliveredAt: number | null;
+  readAt: number | null;
+  failedAt?: number | null;
+  failureReason?: string | null;
+  createdAt?: number;
+  updatedAt: number;
+}
+
+export interface NotificationChannelHealthItem {
+  id: string;
+  name: string;
+  enabled: boolean;
+  importance: number;
+}
+
+export type OemManufacturerKey =
+  | 'xiaomi'
+  | 'oppo'
+  | 'vivo'
+  | 'realme'
+  | 'samsung'
+  | 'oneplus'
+  | 'other';
+
+export interface NotificationHealthSnapshot {
+  platform: 'android' | 'web';
+  notificationPermission: 'Granted' | 'Denied';
+  notificationChannels: 'Enabled' | 'Disabled' | 'Not Applicable';
+  batteryOptimization: 'Optimized' | 'Unrestricted' | 'Unknown';
+  exactAlarm: 'Allowed' | 'Not Allowed' | 'Not Required';
+  backgroundRestrictions: 'Restricted' | 'Not Restricted' | 'Unknown';
+  firebaseDeviceRegistration: 'Registered' | 'Not Registered' | 'Unknown';
+  channels: NotificationChannelHealthItem[];
+  manufacturerKey: OemManufacturerKey;
+  manufacturerLabel: string;
+  deviceModel: string;
+  androidSdk: number | null;
+  fcmTokenPresent: boolean;
+  installationId: string | null;
+  installationRegisteredAt: number | null;
+  forceStopNotice: string;
+  checkedAt: number;
+}
