@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Menu, ArrowLeft, Sun, Moon, Mountain, User } from 'lucide-react';
+import { Menu, ArrowLeft, Sun, Moon, Mountain, User, Bell } from 'lucide-react';
 import { Language, UserProfile, AppBrandingConfig } from '../types';
 import { translations } from '../data/translations';
 import { playTapSound } from '../utils/audio';
@@ -22,6 +22,8 @@ interface HeaderProps {
   user?: UserProfile | null;
   onOpenProfileModal?: () => void;
   onOpenLoginModal?: () => void;
+  unreadNotificationCount?: number;
+  onOpenNotifications?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -34,6 +36,8 @@ export const Header: React.FC<HeaderProps> = ({
   user,
   onOpenProfileModal,
   onOpenLoginModal,
+  unreadNotificationCount = 0,
+  onOpenNotifications,
 }) => {
   const t = translations[language];
   const isHome = currentView === 'home';
@@ -132,7 +136,7 @@ export const Header: React.FC<HeaderProps> = ({
           )}
         </div>
 
-        {/* Right Actions: Offline Status + Theme Switch + Profile */}
+        {/* Right Actions: Offline Status + Notifications + Theme Switch + Profile */}
         <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 relative z-30">
           <SyncStatusBadge
             language={language}
@@ -143,6 +147,34 @@ export const Header: React.FC<HeaderProps> = ({
                 : onOpenLoginModal || onOpenProfileModal
             }
           />
+
+          {onOpenNotifications && (
+            <button
+              type="button"
+              data-testid="header-notifications-button"
+              onClick={() => {
+                playTapSound();
+                onOpenNotifications();
+              }}
+              className="relative w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-xl bg-white/15 hover:bg-white/25 active:scale-95 border border-white/20 text-white transition-all cursor-pointer shrink-0"
+              aria-label={
+                unreadNotificationCount > 0
+                  ? `Notifications (${unreadNotificationCount} unread)`
+                  : 'Notifications'
+              }
+              title="Notifications"
+            >
+              <Bell className="w-4 h-4" />
+              {unreadNotificationCount > 0 && (
+                <span
+                  data-testid="header-notifications-badge"
+                  className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-rose-500 border border-[#12316B] text-[9px] font-extrabold text-white flex items-center justify-center leading-none tabular-nums shadow-xs"
+                >
+                  {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
+                </span>
+              )}
+            </button>
+          )}
 
           <button
             type="button"

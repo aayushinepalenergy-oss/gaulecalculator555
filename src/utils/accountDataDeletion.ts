@@ -33,6 +33,10 @@ import {
   invalidateAllClientStorageCaches,
   notifyBackendStorageCacheInvalidation,
 } from './firebaseUsageEstimator';
+import {
+  clearNotificationMemoryCachesForUid,
+  emitUnifiedNotification,
+} from './unifiedNotifications';
 import { purgeScannedDocumentsForUid } from './docScannerStorage';
 
 export const ACCOUNT_DELETION_CONFIRMATION_WORD = 'DELETE';
@@ -85,6 +89,7 @@ const VERIFY_USER_MODULES = [
   'securityAuditLogs',
   'auditLogs',
   'notifications',
+  'fcmTokens',
   'profile',
 ] as const;
 
@@ -280,6 +285,7 @@ async function wipeLocalUidAppDataOnly(uid: string): Promise<void> {
     }
   } catch {}
 
+  clearNotificationMemoryCachesForUid(uid);
   emitRecycleBinUpdated({ type: 'account_data_wiped', uid });
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new CustomEvent('ghaule_bills_updated'));
@@ -649,6 +655,17 @@ export async function executeDeleteAllMyData(params: {
       requestId,
     };
     saveDataDeletionNotification(uid, notif);
+    emitUnifiedNotification({
+      notificationId: notif.id,
+      ownerUid: uid,
+      title: notif.title,
+      message: notif.message,
+      type: 'data_deletion_completed',
+      relatedModule: 'settings',
+      relatedRecordId: requestId,
+      skipCloudWrite: true,
+      triggerOsPush: false,
+    });
     emitDeletionUpdate(completedReq, notif);
     return {
       ok: true,
@@ -678,6 +695,17 @@ export async function executeDeleteAllMyData(params: {
       stages: makeOfflineStages(true),
     };
     offlineRoomDb.saveAccountDeletionRequest(waitingReq);
+    emitUnifiedNotification({
+      ownerUid: uid,
+      title: 'Delete All My Data — Waiting for Internet',
+      message: 'Local data is cleared. Cloud deletion will finish automatically when internet returns.',
+      type: 'delete_data_status',
+      relatedModule: 'settings',
+      relatedRecordId: requestId,
+      dedupKey: `del_wait_${requestId}`,
+      skipCloudWrite: true,
+      triggerOsPush: false,
+    });
     emitDeletionUpdate(waitingReq);
     return {
       ok: true,
@@ -771,6 +799,17 @@ async function runCloudAccountDeletionPipeline(
         updatedAt: failAt,
       };
       offlineRoomDb.saveAccountDeletionRequest(partialReq);
+      emitUnifiedNotification({
+        ownerUid: uid,
+        title: 'Delete All My Data — Partial Failure',
+        message: partialReq.lastError || 'Cloud verification requires a retry.',
+        type: 'delete_data_status',
+        relatedModule: 'settings',
+        relatedRecordId: requestId,
+        dedupKey: `del_partial_${requestId}`,
+        skipCloudWrite: true,
+        triggerOsPush: false,
+      });
       emitDeletionUpdate(partialReq);
       return {
         ok: false,
@@ -827,6 +866,17 @@ async function runCloudAccountDeletionPipeline(
     saveDataDeletionNotification(uid, notif);
     invalidateAllClientStorageCaches(uid);
     void notifyBackendStorageCacheInvalidation();
+    emitUnifiedNotification({
+      notificationId: notif.id,
+      ownerUid: uid,
+      title: notif.title,
+      message: notif.message,
+      type: 'data_deletion_completed',
+      relatedModule: 'settings',
+      relatedRecordId: requestId,
+      skipCloudWrite: true,
+      triggerOsPush: false,
+    });
     emitDeletionUpdate(completedReq, notif);
 
     return {
@@ -859,6 +909,17 @@ async function runCloudAccountDeletionPipeline(
       updatedAt: failAt,
     };
     offlineRoomDb.saveAccountDeletionRequest(partialReq);
+    emitUnifiedNotification({
+      ownerUid: uid,
+      title: 'Delete All My Data — Partial Failure',
+      message: partialReq.lastError || 'Cloud deletion was interrupted. Please retry.',
+      type: 'delete_data_status',
+      relatedModule: 'settings',
+      relatedRecordId: requestId,
+      dedupKey: `del_partial_${requestId}`,
+      skipCloudWrite: true,
+      triggerOsPush: false,
+    });
     emitDeletionUpdate(partialReq);
     return {
       ok: false,

@@ -511,6 +511,93 @@ export function subscribeMyAccountGovernance(
 }
 
 /**
+ * Real-time listener for official Admin broadcasts (`ALL`, single UID, or `selected` targetUids).
+ */
+export function subscribeBroadcastNotificationsForUser(
+  uid: string,
+  onUpdate: (items: UserNotificationRecord[]) => void
+): () => void {
+  if (
+    typeof window === 'undefined' ||
+    !uid ||
+    uid.startsWith('guest_') ||
+    !isOnlineAndNotOfflineTest()
+  ) {
+    onUpdate([]);
+    return () => {};
+  }
+  const fbUser = auth?.currentUser;
+  if (!fbUser || fbUser.uid !== uid) {
+    onUpdate([]);
+    return () => {};
+  }
+
+  const directMap = new Map<string, UserNotificationRecord>();
+  const selectedMap = new Map<string, UserNotificationRecord>();
+  const emit = () => {
+    const merged = new Map<string, UserNotificationRecord>();
+    directMap.forEach((v, k) => merged.set(k, v));
+    selectedMap.forEach((v, k) => merged.set(k, v));
+    const sorted = Array.from(merged.values()).sort(
+      (a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0)
+    );
+    onUpdate(sorted);
+  };
+
+  let unsubDirect: (() => void) | null = null;
+  let unsubSelected: (() => void) | null = null;
+
+  try {
+    const qDirect = query(
+      collection(db, 'user_notifications'),
+      where('targetUid', 'in', ['ALL', uid]),
+      limit(100)
+    );
+    unsubDirect = onSnapshot(
+      qDirect,
+      (snap) => {
+        directMap.clear();
+        snap.docs.forEach((d) => {
+          const data = d.data() as UserNotificationRecord;
+          if (data?.id || d.id) {
+            directMap.set(data.id || d.id, { ...data, id: data.id || d.id });
+          }
+        });
+        emit();
+      },
+      () => {}
+    );
+
+    const qSelected = query(
+      collection(db, 'user_notifications'),
+      where('targetUids', 'array-contains', uid),
+      limit(50)
+    );
+    unsubSelected = onSnapshot(
+      qSelected,
+      (snap) => {
+        selectedMap.clear();
+        snap.docs.forEach((d) => {
+          const data = d.data() as UserNotificationRecord;
+          if (data?.id || d.id) {
+            selectedMap.set(data.id || d.id, { ...data, id: data.id || d.id });
+          }
+        });
+        emit();
+      },
+      () => {}
+    );
+  } catch {
+    return () => {};
+  }
+
+  return () => {
+    if (unsubDirect) unsubDirect();
+    if (unsubSelected) unsubSelected();
+  };
+}
+
+/**
  * Super Admin: Fetch real-time / freshly queried non-private operational analytics,
  * registered user directory, notifications, and audit logs. Never returns fake numbers.
  */
@@ -851,16 +938,19 @@ export async function applyAdminVerificationAction(input: {
 }
 
 /**
- * Super Admin: Send single-user notification or broadcast announcement to ALL users.
+ * Super Admin: Send notification to 1 user, selected users, or broadcast to ALL users.
  */
 export async function sendAdminUserNotification(input: {
   title: string;
   message: string;
   type: UserNotificationType;
-  targetType: 'single' | 'all';
+  targetType: 'single' | 'selected' | 'all';
   targetUid?: string;
+  targetUids?: string[];
   targetEmail?: string;
   targetName?: string;
+  scheduledAt?: number | null;
+  expiresAt?: number | null;
 }): Promise<{
   notification: UserNotificationRecord;
   auditEntry: AdminAuditLogRecord;

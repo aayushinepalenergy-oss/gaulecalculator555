@@ -45,6 +45,10 @@ import { adminRoleManager, SUPER_ADMIN_EMAIL } from './adminRoleManager';
 import { securityLogManager } from './securityLogManager';
 import { isAndroidNativeWebView } from './androidBridge';
 import {
+  createCloudUserNotificationForTarget,
+  emitUnifiedNotification,
+} from './unifiedNotifications';
+import {
   FeedbackAdminSummaryCounts,
   FeedbackConversationMessage,
   FeedbackProblemCategory,
@@ -529,6 +533,18 @@ export async function submitUserFeedback(
 
     const cached = getCachedUserFeedbackTickets(ownerUid).filter((t) => t.ticketId !== ticketId);
     setCachedUserFeedbackTickets(ownerUid, [ticket, ...cached]);
+    emitUnifiedNotification({
+      ownerUid,
+      title: `Support Message Received (${ticketId})`,
+      message: `${title} has been submitted to GAULE Support.`,
+      type: 'support_message_received',
+      relatedModule: 'support_chat',
+      relatedRecordId: ticketId,
+      conversationId: ticketId,
+      dedupKey: `fb_submit_${ticketId}`,
+      triggerOsPush: false,
+      triggerAlertCue: false,
+    });
     emitQueueChange();
 
     return { ok: true, queuedOffline: false, ticket };
@@ -666,6 +682,18 @@ export async function flushOfflineFeedbackQueue(): Promise<{ flushed: number; fa
           (t) => t.ticketId !== item.ticketId
         );
         setCachedUserFeedbackTickets(fbUser.uid, [ticket, ...cached]);
+        emitUnifiedNotification({
+          ownerUid: fbUser.uid,
+          title: `Support Message Received (${item.ticketId})`,
+          message: `Your offline support message "${item.title}" has been synced.`,
+          type: 'support_message_received',
+          relatedModule: 'support_chat',
+          relatedRecordId: item.ticketId,
+          conversationId: item.ticketId,
+          dedupKey: `fb_submit_${item.ticketId}`,
+          triggerOsPush: false,
+          triggerAlertCue: false,
+        });
         flushed += 1;
       } catch (err: any) {
         failed += 1;
@@ -695,7 +723,7 @@ export async function flushOfflineFeedbackQueue(): Promise<{ flushed: number; fa
           continue; // Drop follow-up cleanly if admin closed ticket
         }
         const alreadyIncluded = (existing.conversationHistory || []).some(
-          (m) => m.id === fu.messageId
+          (m) => m.id === fu.messageId || (m.senderRole === 'user' && m.message === fu.message && Math.abs(m.createdAt - fu.createdAt) < 10_000)
         );
         if (!alreadyIncluded) {
           const nextStatus: FeedbackTicketStatus =
@@ -719,6 +747,18 @@ export async function flushOfflineFeedbackQueue(): Promise<{ flushed: number; fa
             status: nextStatus,
             unreadByUser: false,
             updatedAt: Math.max(existing.updatedAt, Date.now()),
+          });
+          emitUnifiedNotification({
+            ownerUid: fbUser.uid,
+            title: `Support Conversation Updated (${fu.ticketId})`,
+            message: 'Your queued follow-up message was delivered to Support.',
+            type: 'support_conversation_updated',
+            relatedModule: 'support_chat',
+            relatedRecordId: fu.ticketId,
+            conversationId: fu.ticketId,
+            dedupKey: `fb_fu_${fu.messageId}`,
+            triggerOsPush: false,
+            triggerAlertCue: false,
           });
         }
         flushed += 1;
@@ -760,15 +800,22 @@ function notifyIfNewAdminReply(tickets: FeedbackTicket[]): FeedbackTicket | null
   }
   safeWriteJson(LAST_KNOWN_REPLIED_MAP_KEY, lastSeenMap);
 
-  if (newlyReplied && 'Notification' in window && Notification.permission === 'granted') {
-    try {
-      new Notification(`GAULE Support Reply (${newlyReplied.ticketId})`, {
-        body: newlyReplied.adminReply.slice(0, 140),
-        icon: '/gaule-logo-192.png',
-      });
-    } catch {
-      // ignore notification dispatch errors
-    }
+  if (newlyReplied) {
+    emitUnifiedNotification({
+      notificationId: `fb_reply_${newlyReplied.ticketId}_${newlyReplied.adminRepliedAt}`,
+      ownerUid: newlyReplied.ownerUid,
+      title:
+        newlyReplied.status === 'resolved'
+          ? `Support Resolved (${newlyReplied.ticketId})`
+          : `Support Reply (${newlyReplied.ticketId})`,
+      message: (newlyReplied.adminReply || 'Admin has replied to your support message.').slice(0, 300),
+      type: newlyReplied.status === 'resolved' ? 'support_resolved' : 'support_reply',
+      relatedModule: 'support_chat',
+      relatedRecordId: newlyReplied.ticketId,
+      conversationId: newlyReplied.ticketId,
+      createdAt: newlyReplied.adminRepliedAt || newlyReplied.updatedAt || Date.now(),
+      skipCloudWrite: true,
+    });
   }
   return newlyReplied;
 }
@@ -924,6 +971,17 @@ export async function sendUserFollowUp(params: {
   }
 
   const nowMs = Date.now();
+  const recentDuplicateHistory = (params.ticket.conversationHistory || []).some(
+    (m) => m.senderRole === 'user' && m.message === cleanMsg && nowMs - m.createdAt < 5000
+  );
+  const existingQueued = getOfflineFollowUpQueue();
+  const recentDuplicateQueue = existingQueued.some(
+    (q) => q.ticketId === params.ticket.ticketId && q.message === cleanMsg && nowMs - q.createdAt < 5000
+  );
+  if (recentDuplicateHistory || recentDuplicateQueue) {
+    return { ok: true, queuedOffline: !isFeedbackOnline(), ticket: params.ticket };
+  }
+
   const messageId = `msg_${nowMs}_${Math.random().toString(36).slice(2, 7)}`;
   const senderName =
     params.user?.name && !/^guest/i.test(params.user.name)
@@ -941,7 +999,7 @@ export async function sendUserFollowUp(params: {
       createdAt: nowMs,
       syncState: 'queued_offline',
     };
-    setOfflineFollowUpQueue([...getOfflineFollowUpQueue(), queued]);
+    setOfflineFollowUpQueue([...existingQueued, queued]);
     return { ok: true, queuedOffline: true };
   }
 
@@ -985,6 +1043,18 @@ export async function sendUserFollowUp(params: {
       t.ticketId === updated.ticketId ? updated : t
     );
     setCachedUserFeedbackTickets(fbUser.uid, cached);
+    emitUnifiedNotification({
+      ownerUid: fbUser.uid,
+      title: `Support Conversation Updated (${params.ticket.ticketId})`,
+      message: 'Your follow-up reply was sent to GAULE Support.',
+      type: 'support_conversation_updated',
+      relatedModule: 'support_chat',
+      relatedRecordId: params.ticket.ticketId,
+      conversationId: params.ticket.ticketId,
+      dedupKey: `fb_fu_${messageId}`,
+      triggerOsPush: false,
+      triggerAlertCue: false,
+    });
     emitQueueChange();
 
     return { ok: true, queuedOffline: false, ticket: updated };
@@ -1165,20 +1235,39 @@ export async function replyToFeedbackTicketAdmin(params: {
     // Also create a user notification entry so it appears in the user's bell/inbox
     const adminUid = auth.currentUser?.uid || 'admin';
     const notifId = `fb_reply_${params.ticket.ticketId}_${nowMs}`;
+    const notifTitle =
+      targetStatus === 'resolved'
+        ? `Support Resolved (${params.ticket.ticketId})`
+        : `Support Reply (${params.ticket.ticketId})`;
     await setDoc(doc(db, 'user_notifications', notifId), {
       id: notifId,
-      title: `Support Reply (${params.ticket.ticketId})`,
+      title: notifTitle,
       message: cleanReply.slice(0, 1800),
       type: 'service_info',
       targetType: 'single',
       targetUid: params.ticket.ownerUid,
       targetEmail: params.ticket.userEmail || '',
       targetName: params.ticket.userName || '',
+      relatedModule: 'support_chat',
+      relatedRecordId: params.ticket.ticketId,
+      conversationId: params.ticket.ticketId,
       deliveryStatus: 'sent',
       createdByUid: adminUid,
       createdByEmail: SUPER_ADMIN_EMAIL,
       createdAt: nowMs,
     }).catch(() => {});
+
+    await createCloudUserNotificationForTarget({
+      targetUid: params.ticket.ownerUid,
+      notificationId: notifId,
+      title: notifTitle,
+      message: cleanReply.slice(0, 1800),
+      type: targetStatus === 'resolved' ? 'support_resolved' : 'support_reply',
+      relatedModule: 'support_chat',
+      relatedRecordId: params.ticket.ticketId,
+      conversationId: params.ticket.ticketId,
+      createdAt: nowMs,
+    }).catch(() => false);
 
     void securityLogManager.recordEvent(
       'ADMIN_FEEDBACK_REPLY',
@@ -1231,6 +1320,20 @@ export async function updateFeedbackStatusAdmin(
       updatedAt: nowMs,
     };
     await setDoc(doc(db, FEEDBACK_COLLECTION, ticket.ticketId), updated);
+
+    if (nextStatus === 'resolved') {
+      await createCloudUserNotificationForTarget({
+        targetUid: ticket.ownerUid,
+        notificationId: `fb_res_${ticket.ticketId}_${nowMs}`,
+        title: `Support Resolved (${ticket.ticketId})`,
+        message: 'Your support request has been marked as resolved by GAULE Support.',
+        type: 'support_resolved',
+        relatedModule: 'support_chat',
+        relatedRecordId: ticket.ticketId,
+        conversationId: ticket.ticketId,
+        createdAt: nowMs,
+      }).catch(() => false);
+    }
 
     void securityLogManager.recordEvent(
       'ADMIN_FEEDBACK_STATUS_CHANGE',

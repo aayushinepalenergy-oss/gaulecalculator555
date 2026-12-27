@@ -108,8 +108,12 @@ export interface GauleDoodhBillSummary {
   rateBreakdown: RateBreakdownItem[];
   rateDisplayText: string;
 
-  // 8. Total Milk Amount
+  // 8. Total Milk Amount (supplied net + gross before loss/akaaj deductions)
   totalMilkAmount: number;
+  lossMilk: LitersAndMl;
+  lossDeductionAmount: number;
+  grossScheduledMilk: LitersAndMl;
+  grossScheduledMilkAmount: number;
 
   // 9. Previous Outstanding Balance
   previousOutstandingBalance: number;
@@ -291,6 +295,31 @@ function resolveRecordRates(
   return getEffectiveRatesForDate(customer, rec.date);
 }
 
+function resolveLossDayRates(
+  dayIso: string,
+  rec: DailyMilkRecord | undefined,
+  customer: MilkCustomer,
+  rateHistory: MilkRateHistoryItem[]
+): { morningRate: number; eveningRate: number } {
+  if (rec && rec.ratePerLtr > 0) {
+    return {
+      morningRate: rec.ratePerLtr,
+      eveningRate: rec.eveningRatePerLtr && rec.eveningRatePerLtr > 0 ? rec.eveningRatePerLtr : rec.ratePerLtr,
+    };
+  }
+  const hist = rateHistory
+    .filter((h) => h.effectiveDateISO <= dayIso)
+    .sort((a, b) => b.effectiveDateISO.localeCompare(a.effectiveDateISO) || b.createdAt - a.createdAt);
+  if (hist.length > 0) {
+    const latest = hist[0];
+    return {
+      morningRate: latest.morningRate ?? latest.rate,
+      eveningRate: latest.eveningRate ?? latest.rate,
+    };
+  }
+  return getEffectiveRatesForDate(customer, dayIso);
+}
+
 export function buildGauleDoodhBillSummary(
   customer: MilkCustomer,
   rawStartIso: string,
@@ -339,6 +368,8 @@ export function buildGauleDoodhBillSummary(
   let morningTotalMl = 0;
   let eveningTotalMl = 0;
   let totalMilkAmount = 0;
+  let lossTotalMl = 0;
+  let lossDeductionAmount = 0;
 
   // Track exact per-entry rate breakdown
   const rateBuckets = new Map<string, { rate: number; ml: number; amount: number; shiftLabel?: string }>();
@@ -414,11 +445,15 @@ export function buildGauleDoodhBillSummary(
     }
 
     const isExplicitLossRecord = Boolean(nm) || Boolean(rec && (rec.isNoMilk || rec.totalMilk === 0));
-    if (isExplicitLossRecord) {
+    if (isExplicitLossRecord || hasRegularDailySchedule) {
       totalLossDays++;
-    } else if (hasRegularDailySchedule) {
-      // Customer was scheduled on an active non-holiday day with no supply entry
-      totalLossDays++;
+      const mSched = Math.max(0, Number(customer.morningMilk) || 0);
+      const eSched = Math.max(0, Number(customer.eveningMilk) || 0);
+      if (mSched + eSched > 0) {
+        const { morningRate, eveningRate } = resolveLossDayRates(dayIso, rec, customer, rateHistory);
+        lossTotalMl += Math.round((mSched + eSched) * 1000);
+        lossDeductionAmount += Math.round(mSched * morningRate + eSched * eveningRate);
+      }
     } else {
       excludedNonSupplyDays++;
     }
@@ -444,6 +479,11 @@ export function buildGauleDoodhBillSummary(
   const morningMilk = formatLitersAndMl(morningTotalMl / 1000);
   const eveningMilk = formatLitersAndMl(eveningTotalMl / 1000);
   const totalMilk = formatLitersAndMl((morningTotalMl + eveningTotalMl) / 1000);
+  const lossMilk = formatLitersAndMl(lossTotalMl / 1000);
+  const grossScheduledMilk = formatLitersAndMl((morningTotalMl + eveningTotalMl + lossTotalMl) / 1000);
+  const roundedTotalMilkAmount = Math.round(totalMilkAmount);
+  const roundedLossDeduction = Math.round(lossDeductionAmount);
+  const grossScheduledMilkAmount = roundedTotalMilkAmount + roundedLossDeduction;
 
   // 7. Rates Breakdown
   const rateBreakdown: RateBreakdownItem[] = Array.from(rateBuckets.values())
@@ -583,7 +623,11 @@ export function buildGauleDoodhBillSummary(
     hasMultipleRates,
     rateBreakdown,
     rateDisplayText,
-    totalMilkAmount: Math.round(totalMilkAmount),
+    totalMilkAmount: roundedTotalMilkAmount,
+    lossMilk,
+    lossDeductionAmount: roundedLossDeduction,
+    grossScheduledMilk,
+    grossScheduledMilkAmount,
     previousOutstandingBalance,
     priorAdvanceCreditApplied,
     paymentHistory,
@@ -701,7 +745,13 @@ export function generateGauleDoodhWhatsAppText(
     `🌇 *बेलुका दुध:* ${summary.eveningMilk.labelEn} (${summary.eveningSupplyDays} दिन)`,
     `📊 *कुल जम्मा दुध:* *${summary.totalMilk.labelEn}* (${summary.totalMilk.labelNe})`,
     `🏷 *दर (Rate/Ltr):* ${summary.rateDisplayText}`,
-    `💵 *अवधि दुध रकम:* रु ${summary.totalMilkAmount.toLocaleString()}`,
+    ...(summary.lossDeductionAmount > 0
+      ? [
+          `💵 *कुल नियमित दुध रकम:* रु ${summary.grossScheduledMilkAmount.toLocaleString()}`,
+          `🚫 *दुध नभएको / अकाज कटौती (${summary.totalLossDays} दिन):* - रु ${summary.lossDeductionAmount.toLocaleString()}`,
+          `✅ *पक्का दुध बिल रकम:* रु ${summary.totalMilkAmount.toLocaleString()}`,
+        ]
+      : [`💵 *अवधि दुध रकम:* रु ${summary.totalMilkAmount.toLocaleString()}`]),
     `⏳ *अघिल्लो बाँकी (Prev. Balance):* रु ${summary.previousOutstandingBalance.toLocaleString()}`,
   ];
 

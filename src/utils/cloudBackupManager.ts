@@ -36,6 +36,7 @@ import { userDriveCrypto, EncryptedDriveEnvelope } from '../security/userDriveCr
 import { securityAuditLogger } from './securityAuditLogger';
 import { filterBackupAgainstTombstonesAndExpiry } from './recycleBinEngine';
 import { AutoBackupSettings } from './mdmTypes';
+import { emitUnifiedNotification } from './unifiedNotifications';
 
 export interface BackupSummary {
   customerCount: number;
@@ -371,6 +372,27 @@ class CloudBackupManager {
       throw new Error('Please sign in first to save backups to your Google Account.');
     }
 
+    try {
+      return await this.runUploadBackup(user, onProgress);
+    } catch (err: any) {
+      emitUnifiedNotification({
+        ownerUid: user.uid,
+        title: 'Backup Failed',
+        message: String(err?.message || 'Cloud backup could not be saved.'),
+        type: 'backup_failed',
+        relatedModule: 'backup_restore',
+        dedupKey: `backup_fail_${user.uid}`,
+        dedupWindowMs: 60_000,
+        triggerOsPush: false,
+      });
+      throw err;
+    }
+  }
+
+  private async runUploadBackup(
+    user: ConnectedDriveUser,
+    onProgress?: (step: string, pct: number) => void
+  ): Promise<BackupMetadata> {
     if (onProgress) onProgress('Collecting your account-scoped ledgers and records...', 20);
     const { data, summary } = this.collectAllAppData(user.uid);
     if (Object.keys(data).length === 0) {
@@ -493,6 +515,16 @@ class CloudBackupManager {
     );
 
     if (onProgress) onProgress('Backup saved to your Google Account!', 100);
+    emitUnifiedNotification({
+      ownerUid: user.uid,
+      title: 'Backup Completed',
+      message: `Cloud backup ${backupId} saved safely.`,
+      type: 'backup_completed',
+      relatedModule: 'backup_restore',
+      relatedRecordId: backupId,
+      dedupKey: `backup_ok_${backupId}`,
+      triggerOsPush: false,
+    });
     return metadata;
   }
 
@@ -517,6 +549,37 @@ class CloudBackupManager {
     if (!uid || uid.startsWith('guest_')) {
       throw new Error('Please sign in first to export an encrypted account backup.');
     }
+    try {
+      return await this.runExportEncryptedPendingBackup(uid, activeUser);
+    } catch (err: any) {
+      emitUnifiedNotification({
+        ownerUid: uid,
+        title: 'Backup Failed',
+        message: String(err?.message || 'Encrypted backup export failed.'),
+        type: 'backup_failed',
+        relatedModule: 'backup_restore',
+        dedupKey: `enc_backup_fail_${uid}`,
+        dedupWindowMs: 60_000,
+        triggerOsPush: false,
+      });
+      throw err;
+    }
+  }
+
+  private async runExportEncryptedPendingBackup(
+    uid: string,
+    activeUser: ConnectedDriveUser | null
+  ): Promise<{
+    fileId: string;
+    fileName: string;
+    checksum: string;
+    ownerUid: string;
+    roomRecordCount: number;
+    pendingRecordCount: number;
+    keysCount: number;
+    payloadJson: string;
+    encrypted: boolean;
+  }> {
 
     const { data, summary } = this.collectAllAppData(uid);
     const roomRecords = offlineRoomDb.getRecordsForUid(uid);
@@ -574,6 +637,17 @@ class CloudBackupManager {
       `Exported AES-256-GCM local backup (${fileName}, ${roomRecords.length} Room records, ${pendingCount} pending).`,
       'info'
     );
+
+    emitUnifiedNotification({
+      ownerUid: uid,
+      title: 'Backup Completed',
+      message: `Encrypted backup (${fileName}) created.`,
+      type: 'backup_completed',
+      relatedModule: 'backup_restore',
+      relatedRecordId: `enc_local_${tag}`,
+      dedupKey: `enc_backup_ok_${tag}`,
+      triggerOsPush: false,
+    });
 
     return {
       fileId: `enc_local_${tag}`,
@@ -657,6 +731,34 @@ class CloudBackupManager {
     if (!uid || uid.startsWith('guest_')) {
       throw new Error('Please sign in first to verify and restore an encrypted backup.');
     }
+    try {
+      return await this.runVerifyAndImportEncryptedBackup(rawJsonText, uid);
+    } catch (err: any) {
+      emitUnifiedNotification({
+        ownerUid: uid,
+        title: 'Data Restore Failed',
+        message: String(err?.message || 'Backup verification or restore failed.'),
+        type: 'restore_failed',
+        relatedModule: 'backup_restore',
+        dedupKey: `restore_fail_${uid}`,
+        dedupWindowMs: 60_000,
+        triggerOsPush: false,
+      });
+      throw err;
+    }
+  }
+
+  private async runVerifyAndImportEncryptedBackup(
+    rawJsonText: string,
+    uid: string
+  ): Promise<{
+    success: boolean;
+    keysRestored: number;
+    roomRecordsRestored: number;
+    pendingRestored: number;
+    ownerUid: string;
+    bsDate: string;
+  }> {
 
     let parsedWrapper: any;
     try {
@@ -819,6 +921,17 @@ class CloudBackupManager {
       'info'
     );
 
+    emitUnifiedNotification({
+      ownerUid: uid,
+      title: 'Data Restore Completed',
+      message: `Restored ${keysRestored} record groups & ${roomRecordsRestored} synced entries.`,
+      type: 'restore_completed',
+      relatedModule: 'backup_restore',
+      dedupKey: `restore_enc_ok_${uid}`,
+      dedupWindowMs: 15_000,
+      triggerOsPush: false,
+    });
+
     return {
       success: true,
       keysRestored,
@@ -875,6 +988,29 @@ class CloudBackupManager {
     if (!user) {
       throw new Error('Please sign in first to restore from your Google Account.');
     }
+    try {
+      return await this.runRestoreBackup(user, backupId, onProgress);
+    } catch (err: any) {
+      emitUnifiedNotification({
+        ownerUid: user.uid,
+        title: 'Data Restore Failed',
+        message: String(err?.message || 'Cloud restore failed.'),
+        type: 'restore_failed',
+        relatedModule: 'backup_restore',
+        relatedRecordId: backupId,
+        dedupKey: `restore_cloud_fail_${user.uid}_${backupId}`,
+        dedupWindowMs: 60_000,
+        triggerOsPush: false,
+      });
+      throw err;
+    }
+  }
+
+  private async runRestoreBackup(
+    user: ConnectedDriveUser,
+    backupId: string,
+    onProgress?: (step: string, pct: number) => void
+  ): Promise<{ success: boolean; keysRestored: number; metadata: BackupMetadata }> {
 
     if (onProgress) onProgress('Fetching backup details from your account...', 25);
     const indexSnap = await getDoc(doc(db, 'users', user.uid, 'backups', backupId));
@@ -965,6 +1101,17 @@ class CloudBackupManager {
     );
 
     if (onProgress) onProgress('Restore completed successfully!', 100);
+    emitUnifiedNotification({
+      ownerUid: user.uid,
+      title: 'Data Restore Completed',
+      message: `Cloud backup ${backupId} restored (${keysRestored} record groups).`,
+      type: 'restore_completed',
+      relatedModule: 'backup_restore',
+      relatedRecordId: backupId,
+      dedupKey: `restore_cloud_ok_${backupId}`,
+      dedupWindowMs: 15_000,
+      triggerOsPush: false,
+    });
     return {
       success: true,
       keysRestored,

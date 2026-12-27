@@ -16,6 +16,7 @@ import {
   getLocalTodayIso,
   normalizeByajAutoTime,
 } from './byajAutoEngine';
+import { emitUnifiedNotification } from './unifiedNotifications';
 
 function persistRecordForActiveUser(
   module: string,
@@ -327,6 +328,18 @@ export function saveCustomer(
 
   persistRecordForActiveUser('savedRecords', targetCustomer.id, targetCustomer, 'set');
 
+  emitUnifiedNotification({
+    title: editId ? 'Hisab Updated' : 'New Hisab Saved',
+    message: `${targetCustomer.name || 'Customer'} ledger saved.`,
+    type: editId ? 'hisab_updated' : 'hisab_saved',
+    relatedModule: 'khata',
+    relatedRecordId: targetCustomer.id,
+    dedupKey: `khata_${targetCustomer.id}_${editId ? 'upd' : 'new'}`,
+    dedupWindowMs: 10_000,
+    triggerOsPush: false,
+    triggerAlertCue: false,
+  });
+
   return targetCustomer;
 }
 
@@ -580,6 +593,18 @@ export function saveByajLedgerEntry(
 
   persistRecordForActiveUser('savedRecords', updatedEntry.id, updatedEntry, 'set');
 
+  emitUnifiedNotification({
+    title: 'New Hisab Saved',
+    message: `${updatedEntry.borrowerName || 'Borrower'} Byaj account saved (Principal: रु ${Number(updatedEntry.principal || 0).toLocaleString()}).`,
+    type: 'hisab_saved',
+    relatedModule: 'byaj',
+    relatedRecordId: updatedEntry.id,
+    dedupKey: `byaj_save_${updatedEntry.id}`,
+    dedupWindowMs: 10_000,
+    triggerOsPush: false,
+    triggerAlertCue: false,
+  });
+
   return updatedEntry;
 }
 
@@ -704,6 +729,18 @@ export function addByajPayment(
   localStorage.setItem(getKey(BASE_KEYS.BYAJ_LEDGER), JSON.stringify(updated));
 
   persistRecordForActiveUser('savedRecords', updatedEntry.id, updatedEntry, 'set');
+
+  emitUnifiedNotification({
+    title: 'Hisab Updated',
+    message: `Byaj payment रु ${Number(amount || 0).toLocaleString()} recorded for ${updatedEntry.borrowerName || 'Borrower'}.`,
+    type: 'hisab_updated',
+    relatedModule: 'byaj',
+    relatedRecordId: updatedEntry.id,
+    dedupKey: `byaj_pay_${payment.id}`,
+    dedupWindowMs: 10_000,
+    triggerOsPush: false,
+    triggerAlertCue: false,
+  });
 
   return updatedEntry;
 }

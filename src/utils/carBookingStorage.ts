@@ -16,6 +16,7 @@ import { CarBookingRecord } from '../types';
 import { authManager } from './authManager';
 import { syncEngine } from '../firebase/syncEngine';
 import { deleteForeverFromRecycleBin, moveToRecycleBin } from './recycleBinEngine';
+import { emitUnifiedNotification } from './unifiedNotifications';
 
 export const CAR_BOOKING_RECORDS_SUFFIX = 'car_booking_records';
 
@@ -146,6 +147,19 @@ export function saveCarBookingRecord(
   if (user && !user.isGuest && user.uid === ownerUid) {
     syncEngine.pushItemChange(user.uid, 'savedRecords', result.saved.id, result.saved, 'set');
   }
+
+  emitUnifiedNotification({
+    ownerUid,
+    title: result.isUpdate ? 'Hisab Updated' : 'New Hisab Saved',
+    message: `${result.saved.customerName}: ${result.saved.fromLocation || ''} -> ${result.saved.toLocation || ''} (${result.saved.remainingBalance > 0 ? `Due रु ${result.saved.remainingBalance}` : 'Settled'})`,
+    type: result.isUpdate ? 'hisab_updated' : 'hisab_saved',
+    relatedModule: 'car_booking',
+    relatedRecordId: result.saved.id,
+    dedupKey: `cb_${result.saved.id}_${result.isUpdate ? 'upd' : 'new'}`,
+    dedupWindowMs: 10_000,
+    triggerOsPush: false,
+    triggerAlertCue: false,
+  });
 
   return result;
 }

@@ -232,29 +232,77 @@ export const GauleDoodhTraditionalBill: React.FC<GauleDoodhTraditionalBillProps>
                 </thead>
                 <tbody>
                   {summary.rateBreakdown.length <= 1 ? (
-                    <tr>
-                      <td className="border border-slate-300 px-2 py-1.5">
-                        <div className="font-bold text-slate-900">
-                          कुल दुध आपूर्ति ({summary.totalMilkSupplyDays} दिन)
-                        </div>
-                        <div className="text-[10px] text-slate-600">
-                          बिहान: {summary.morningMilk.labelEn} ({summary.morningSupplyDays} दिन) • बेलुका:{' '}
-                          {summary.eveningMilk.labelEn} ({summary.eveningSupplyDays} दिन)
-                        </div>
-                      </td>
-                      <td className="border border-slate-300 px-2 py-1.5 text-right font-black text-slate-950">
-                        <div>{summary.totalMilk.labelEn}</div>
-                        <div className="text-[10px] font-semibold text-slate-600">
-                          {summary.totalMilk.labelNe}
-                        </div>
-                      </td>
-                      <td className="border border-slate-300 px-2 py-1.5 text-right font-bold">
-                        रु {summary.rateBreakdown[0]?.ratePerLtr ?? summary.primaryRatePerLtr}
-                      </td>
-                      <td className="border border-slate-300 px-2 py-1.5 text-right font-black text-slate-950">
-                        रु {summary.totalMilkAmount.toLocaleString()}
-                      </td>
-                    </tr>
+                    <>
+                      <tr>
+                        <td className="border border-slate-300 px-2 py-1.5">
+                          <div className="font-bold text-slate-900">
+                            {summary.lossDeductionAmount > 0
+                              ? `कुल नियमित दुध (${summary.totalMilkSupplyDays + summary.totalLossDays} दिन)`
+                              : `कुल दुध आपूर्ति (${summary.totalMilkSupplyDays} दिन)`}
+                          </div>
+                          <div className="text-[10px] text-slate-600">
+                            {summary.lossDeductionAmount > 0
+                              ? `आपूर्ति: ${summary.totalMilkSupplyDays} दिन • अकाज/दुध नभएको: ${summary.totalLossDays} दिन • `
+                              : ''}
+                            बिहान: {summary.morningMilk.labelEn} ({summary.morningSupplyDays} दिन) • बेलुका:{' '}
+                            {summary.eveningMilk.labelEn} ({summary.eveningSupplyDays} दिन)
+                          </div>
+                        </td>
+                        <td className="border border-slate-300 px-2 py-1.5 text-right font-black text-slate-950">
+                          {summary.lossDeductionAmount > 0 ? (
+                            <>
+                              <div>{summary.grossScheduledMilk.labelEn}</div>
+                              <div className="text-[10px] font-semibold text-slate-600">
+                                आपूर्ति: {summary.totalMilk.labelEn}
+                              </div>
+                            </>
+                          ) : (
+                            <>
+                              <div>{summary.totalMilk.labelEn}</div>
+                              <div className="text-[10px] font-semibold text-slate-600">
+                                {summary.totalMilk.labelNe}
+                              </div>
+                            </>
+                          )}
+                        </td>
+                        <td className="border border-slate-300 px-2 py-1.5 text-right font-bold">
+                          रु {summary.rateBreakdown[0]?.ratePerLtr ?? summary.primaryRatePerLtr}
+                        </td>
+                        <td className="border border-slate-300 px-2 py-1.5 text-right font-black text-slate-950">
+                          रु {summary.grossScheduledMilkAmount.toLocaleString()}
+                        </td>
+                      </tr>
+                      {summary.lossDeductionAmount > 0 && (
+                        <>
+                          <tr className="bg-amber-50/50">
+                            <td className="border border-slate-300 px-2 py-1 font-semibold text-amber-900">
+                              दुध नभएको / अकाज कटौती ({summary.totalLossDays} दिन)
+                            </td>
+                            <td className="border border-slate-300 px-2 py-1 text-right font-semibold text-amber-800">
+                              - {summary.lossMilk.labelEn}
+                            </td>
+                            <td className="border border-slate-300 px-2 py-1 text-right text-slate-500">
+                              —
+                            </td>
+                            <td className="border border-slate-300 px-2 py-1 text-right font-bold text-amber-800">
+                              - रु {summary.lossDeductionAmount.toLocaleString()}
+                            </td>
+                          </tr>
+                          <tr className="bg-slate-100 font-black">
+                            <td className="border border-slate-300 px-2 py-1.5 text-[#12316B]">
+                              पक्का दुध बिल रकम (आपूर्ति — {summary.totalMilkSupplyDays} दिन)
+                            </td>
+                            <td className="border border-slate-300 px-2 py-1.5 text-right text-[#12316B]">
+                              {summary.totalMilk.labelEn}
+                            </td>
+                            <td className="border border-slate-300 px-2 py-1.5 text-right">—</td>
+                            <td className="border border-slate-300 px-2 py-1.5 text-right text-[#12316B]">
+                              रु {summary.totalMilkAmount.toLocaleString()}
+                            </td>
+                          </tr>
+                        </>
+                      )}
+                    </>
                   ) : (
                     <>
                       {summary.rateBreakdown.map((rb, idx) => (
@@ -273,6 +321,34 @@ export const GauleDoodhTraditionalBill: React.FC<GauleDoodhTraditionalBillProps>
                           </td>
                         </tr>
                       ))}
+                      {summary.lossDeductionAmount > 0 && (
+                        <>
+                          <tr className="bg-slate-50 font-bold">
+                            <td className="border border-slate-300 px-2 py-1 text-slate-900">
+                              कुल नियमित दुध (अकाज र भुक्तानी अघि — {summary.totalMilkSupplyDays + summary.totalLossDays} दिन)
+                            </td>
+                            <td className="border border-slate-300 px-2 py-1 text-right">
+                              {summary.grossScheduledMilk.labelEn}
+                            </td>
+                            <td className="border border-slate-300 px-2 py-1 text-right">Multi</td>
+                            <td className="border border-slate-300 px-2 py-1 text-right text-slate-950">
+                              रु {summary.grossScheduledMilkAmount.toLocaleString()}
+                            </td>
+                          </tr>
+                          <tr className="bg-amber-50/50">
+                            <td className="border border-slate-300 px-2 py-1 font-semibold text-amber-900">
+                              दुध नभएको / अकाज कटौती ({summary.totalLossDays} दिन)
+                            </td>
+                            <td className="border border-slate-300 px-2 py-1 text-right font-semibold text-amber-800">
+                              - {summary.lossMilk.labelEn}
+                            </td>
+                            <td className="border border-slate-300 px-2 py-1 text-right text-slate-500">—</td>
+                            <td className="border border-slate-300 px-2 py-1 text-right font-bold text-amber-800">
+                              - रु {summary.lossDeductionAmount.toLocaleString()}
+                            </td>
+                          </tr>
+                        </>
+                      )}
                       <tr className="bg-slate-100 font-black">
                         <td className="border border-slate-300 px-2 py-1.5">
                           जम्मा दुध ({summary.totalMilkSupplyDays} दिन • बिहान {summary.morningMilk.labelEn} + बेलुका{' '}
@@ -303,11 +379,26 @@ export const GauleDoodhTraditionalBill: React.FC<GauleDoodhTraditionalBillProps>
                 <tr>
                   <td className="border border-slate-300 px-2 py-1.5 font-semibold text-slate-700">
                     कुल दुधको रकम (Total Milk Amount)
+                    {summary.lossDeductionAmount > 0 && (
+                      <span className="block text-[10px] font-medium text-slate-500">
+                        भुक्तानी र अकाज नघटाई जम्मा ({summary.totalMilkSupplyDays + summary.totalLossDays} दिन)
+                      </span>
+                    )}
                   </td>
                   <td className="border border-slate-300 px-2 py-1.5 text-right font-black text-slate-950">
-                    रु {summary.totalMilkAmount.toLocaleString()}
+                    रु {summary.grossScheduledMilkAmount.toLocaleString()}
                   </td>
                 </tr>
+                {summary.lossDeductionAmount > 0 && (
+                  <tr className="bg-amber-50/40">
+                    <td className="border border-slate-300 px-2 py-1.5 font-semibold text-amber-900">
+                      दुध नभएको / अकाज कटौती (Loss / No-Milk — {summary.totalLossDays} दिन)
+                    </td>
+                    <td className="border border-slate-300 px-2 py-1.5 text-right font-black text-amber-800">
+                      - रु {summary.lossDeductionAmount.toLocaleString()}
+                    </td>
+                  </tr>
+                )}
                 <tr>
                   <td className="border border-slate-300 px-2 py-1.5 font-semibold text-slate-700">
                     अघिल्लो बाँकी बक्यौता (Previous Outstanding Balance)

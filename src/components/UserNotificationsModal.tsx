@@ -2,23 +2,41 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * Normal User Notification Inbox Modal
- * Displays official announcements, maintenance notices, app updates, and service notices
- * sent by the Super Admin (single-user or broadcast).
+ * GAULE CALCULATOR — Complete Simple Unified Notifications Screen
+ *
+ * Strictly ONE screen titled "Notifications" showing ALL notification types together
+ * in ONE SINGLE CHRONOLOGICAL LIST (newest first), with NO tabs, filters, or sections.
+ * Basic actions only: Mark All as Read, Clear All, Delete One, and Open Notification.
  */
 
-import React from 'react';
+import React, { useState } from 'react';
 import {
   X,
   Bell,
-  Megaphone,
-  Wrench,
-  ArrowUpCircle,
-  Info,
+  MessageSquare,
+  CheckCircle2,
+  Receipt,
+  CalendarClock,
+  Wallet,
+  Cloud,
+  CloudOff,
+  HardDrive,
+  Wifi,
   ShieldAlert,
+  ShieldCheck,
+  Smartphone,
+  Sparkles,
+  Wrench,
+  Megaphone,
+  BarChart3,
   CheckCheck,
+  Trash2,
 } from 'lucide-react';
-import { Language, UserNotificationRecord, UserNotificationType } from '../types';
+import {
+  Language,
+  UnifiedNotificationItem,
+  UnifiedNotificationType,
+} from '../types';
 import { formatKathmanduDateTime } from '../utils/kathmanduTime';
 import { pick5 } from '../utils/i18nHelper';
 import { playTapSound } from '../utils/audio';
@@ -27,173 +45,342 @@ interface UserNotificationsModalProps {
   isOpen: boolean;
   onClose: () => void;
   language: Language;
-  notifications: UserNotificationRecord[];
-  readIds: Set<string>;
-  onMarkRead: (id: string) => void;
+  notifications: UnifiedNotificationItem[];
+  onOpenNotification: (item: UnifiedNotificationItem) => void;
   onMarkAllRead: () => void;
+  onClearAll: () => void;
+  onDeleteOne: (notificationId: string) => void;
 }
 
-const TYPE_META: Record<
-  UserNotificationType,
-  { label: string; icon: React.ComponentType<{ className?: string }>; tone: string }
-> = {
-  announcement: {
-    label: 'Announcement',
-    icon: Megaphone,
-    tone: 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/50 dark:text-blue-300 dark:border-blue-800/60',
-  },
-  maintenance: {
-    label: 'Maintenance',
-    icon: Wrench,
-    tone: 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/60',
-  },
-  app_update: {
-    label: 'App Update',
-    icon: ArrowUpCircle,
-    tone: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/60',
-  },
-  service_info: {
-    label: 'Service Info',
-    icon: Info,
-    tone: 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-800/60',
-  },
-  account_notice: {
-    label: 'Account Notice',
-    icon: ShieldAlert,
-    tone: 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/60',
-  },
-};
+function getNotificationIconMeta(type: UnifiedNotificationType): {
+  icon: React.ComponentType<{ className?: string }>;
+  iconBg: string;
+} {
+  switch (type) {
+    case 'support_reply':
+    case 'support_message_received':
+    case 'support_conversation_updated':
+    case 'support_status':
+      return {
+        icon: MessageSquare,
+        iconBg: 'bg-blue-100 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300',
+      };
+    case 'support_resolved':
+      return {
+        icon: CheckCircle2,
+        iconBg: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300',
+      };
+    case 'hisab_saved':
+    case 'hisab_updated':
+    case 'invoice_created':
+    case 'invoice_updated':
+      return {
+        icon: Receipt,
+        iconBg: 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-300',
+      };
+    case 'hisab_reminder':
+      return {
+        icon: CalendarClock,
+        iconBg: 'bg-amber-100 text-amber-700 dark:bg-amber-950/70 dark:text-amber-300',
+      };
+    case 'payment_reminder':
+    case 'due_date_reminder':
+    case 'pending_payment_reminder':
+      return {
+        icon: Wallet,
+        iconBg: 'bg-orange-100 text-orange-700 dark:bg-orange-950/70 dark:text-orange-300',
+      };
+    case 'cloud_sync_completed':
+    case 'backup_completed':
+    case 'restore_completed':
+      return {
+        icon: Cloud,
+        iconBg: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300',
+      };
+    case 'cloud_sync_failed':
+    case 'backup_failed':
+    case 'restore_failed':
+    case 'pending_sync_operations':
+      return {
+        icon: CloudOff,
+        iconBg: 'bg-rose-100 text-rose-700 dark:bg-rose-950/70 dark:text-rose-300',
+      };
+    case 'internet_restored':
+      return {
+        icon: Wifi,
+        iconBg: 'bg-teal-100 text-teal-700 dark:bg-teal-950/70 dark:text-teal-300',
+      };
+    case 'cloud_storage_warning':
+      return {
+        icon: HardDrive,
+        iconBg: 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300',
+      };
+    case 'new_device_login':
+    case 'google_login_alert':
+      return {
+        icon: Smartphone,
+        iconBg: 'bg-sky-100 text-sky-700 dark:bg-sky-950/70 dark:text-sky-300',
+      };
+    case 'security_settings_changed':
+    case 'account_reactivated':
+      return {
+        icon: ShieldCheck,
+        iconBg: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300',
+      };
+    case 'account_access_alert':
+    case 'account_suspended':
+    case 'delete_data_status':
+    case 'data_deletion_completed':
+      return {
+        icon: ShieldAlert,
+        iconBg: 'bg-rose-100 text-rose-700 dark:bg-rose-950/70 dark:text-rose-300',
+      };
+    case 'new_version':
+    case 'new_feature':
+    case 'new_calculator':
+      return {
+        icon: Sparkles,
+        iconBg: 'bg-violet-100 text-violet-700 dark:bg-violet-950/70 dark:text-violet-300',
+      };
+    case 'maintenance':
+      return {
+        icon: Wrench,
+        iconBg: 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300',
+      };
+    case 'daily_summary':
+      return {
+        icon: BarChart3,
+        iconBg: 'bg-cyan-100 text-cyan-700 dark:bg-cyan-950/70 dark:text-cyan-300',
+      };
+    case 'important_notice':
+    case 'announcement':
+    default:
+      return {
+        icon: Megaphone,
+        iconBg: 'bg-blue-100 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300',
+      };
+  }
+}
 
 export const UserNotificationsModal: React.FC<UserNotificationsModalProps> = ({
   isOpen,
   onClose,
   language,
   notifications,
-  readIds,
-  onMarkRead,
+  onOpenNotification,
   onMarkAllRead,
+  onClearAll,
+  onDeleteOne,
 }) => {
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+
   if (!isOpen) return null;
 
   const p = (en: string, hi: string, bho: string, mai: string, ne: string) =>
     pick5(language, { en, hi, bho, mai, ne }, 'UserNotificationsModal');
 
-  const unreadCount = notifications.filter((n) => !readIds.has(n.id)).length;
+  const unreadCount = notifications.filter((n) => !n.isRead).length;
 
   return (
     <div
       className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-3 sm:p-4 select-none"
       role="dialog"
       aria-modal="true"
+      aria-label="Notifications"
+      data-testid="notifications-modal"
       onClick={() => {
         playTapSound();
+        setConfirmClearAll(false);
         onClose();
       }}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md max-h-[85dvh] rounded-3xl bg-[#F7F9FC] dark:bg-[#0B1220] border border-[#DCE5F2] dark:border-[#22314F] shadow-2xl flex flex-col overflow-hidden"
+        className="w-full max-w-md max-h-[86dvh] rounded-3xl bg-[#F7F9FC] dark:bg-[#0B1220] border border-[#DCE5F2] dark:border-[#22314F] shadow-2xl flex flex-col overflow-hidden"
       >
+        {/* Single Header: "Notifications" */}
         <header className="px-4 py-3.5 bg-[#12316B] dark:bg-[#0F1B33] text-white flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <Bell className="w-4.5 h-4.5 shrink-0" />
-            <h2 className="text-sm font-bold truncate">
-              {p('Notifications & Notices', 'सूचनाएं और घोषणाएं', 'सूचना आ घोषणा', 'सूचना आ घोषणा', 'सूचना र जानकारी')}
-            </h2>
+            <h2 className="text-sm font-extrabold truncate">Notifications</h2>
             {unreadCount > 0 && (
-              <span className="px-2 py-0.5 rounded-lg bg-white/20 text-[11px] font-extrabold tabular-nums">
+              <span
+                data-testid="notifications-unread-badge"
+                className="px-2 py-0.5 rounded-lg bg-white/20 text-[11px] font-extrabold tabular-nums"
+              >
                 {unreadCount}
               </span>
             )}
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            {unreadCount > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  playTapSound();
-                  onMarkAllRead();
-                }}
-                className="px-2.5 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
-              >
-                <CheckCheck className="w-3.5 h-3.5" />
-                <span>{p('Mark Read', 'सभी पढ़ें', 'सब पढ़ल', 'सभ पढ़ल', 'सबै पढियो')}</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                playTapSound();
-                onClose();
-              }}
-              className="w-8 h-8 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
-              aria-label="Close"
-            >
-              <X className="w-4.5 h-4.5" />
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => {
+              playTapSound();
+              setConfirmClearAll(false);
+              onClose();
+            }}
+            className="w-8 h-8 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
+            aria-label="Close Notifications"
+          >
+            <X className="w-4.5 h-4.5" />
+          </button>
         </header>
 
-        <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5">
+        {/* Simple Action Bar: Mark All as Read & Clear All */}
+        {notifications.length > 0 && (
+          <div className="px-3.5 py-2.5 bg-white/80 dark:bg-[#0F182B] border-b border-[#E4EAF2] dark:border-[#22314F] flex items-center justify-between gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={unreadCount === 0}
+              data-testid="notifications-mark-all-read-btn"
+              onClick={() => {
+                playTapSound();
+                onMarkAllRead();
+              }}
+              className="px-2.5 py-1.5 rounded-xl bg-[#EAF2FF] dark:bg-[#162748] text-[#155EEF] dark:text-[#7BA5FF] text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-default"
+            >
+              <CheckCheck className="w-3.5 h-3.5" />
+              <span>
+                {p('Mark All as Read', 'सभी पढ़ें', 'सब पढ़ल', 'सभ पढ़ल', 'सबै पढियो')}
+              </span>
+            </button>
+
+            {confirmClearAll ? (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="notifications-confirm-clear-all-btn"
+                  onClick={() => {
+                    playTapSound();
+                    setConfirmClearAll(false);
+                    onClearAll();
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold cursor-pointer"
+                >
+                  {p('Confirm Clear', 'हटाएं', 'हटाईं', 'हटाऊ', 'हटाउनुहोस्')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playTapSound();
+                    setConfirmClearAll(false);
+                  }}
+                  className="px-2 py-1.5 rounded-xl bg-slate-200 dark:bg-slate-800 text-[#18243A] dark:text-slate-200 text-[11px] font-bold cursor-pointer"
+                >
+                  {p('Cancel', 'रद्द करें', 'रद्द करीं', 'रद्द करू', 'रद्द')}
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                data-testid="notifications-clear-all-btn"
+                onClick={() => {
+                  playTapSound();
+                  setConfirmClearAll(true);
+                }}
+                className="px-2.5 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{p('Clear All', 'सभी हटाएं', 'सब हटाईं', 'सभ हटाऊ', 'सबै हटाउनुहोस्')}</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Single Chronological List (Newest First — No Tabs, Filters, or Sections) */}
+        <div
+          data-testid="notifications-single-list"
+          className="flex-1 overflow-y-auto p-3.5 space-y-2.5"
+        >
           {notifications.length === 0 ? (
             <div className="py-12 px-4 text-center space-y-2 bg-white dark:bg-[#111B2E] rounded-2xl border border-[#E4EAF2] dark:border-[#22314F]">
               <Bell className="w-8 h-8 text-[#94A3B8] mx-auto" />
               <p className="text-xs font-bold text-[#172B4D] dark:text-[#EFF4FB]">
-                {p('No announcements yet', 'अभी कोई सूचना नहीं है', 'अभी कवनो सूचना नइखे', 'अखन कोनो सूचना नहि अछि', 'अहिले कुनै सूचना छैन')}
+                {p('No notifications yet', 'अभी कोई सूचना नहीं है', 'अभी कवनो सूचना नइखे', 'अखन कोनो सूचना नहि अछि', 'अहिले कुनै सूचना छैन')}
               </p>
               <p className="text-[11px] text-[#667085] dark:text-[#94A3B8]">
                 {p(
-                  'Important updates, maintenance notices, and account alerts will appear here.',
-                  'महत्वपूर्ण अपडेट और सेवा सूचनाएं यहाँ दिखेंगी।',
-                  'जरूरी अपडेट आ सूचना इहाँ दिखी।',
-                  'महत्वपूर्ण अपडेट आ सूचना एतय देखायत।',
-                  'महत्वपूर्ण अपडेट र सेवा जानकारी यहाँ देखिनेछन्।'
+                  'Support replies, hisab alerts, cloud sync updates, and announcements will appear here.',
+                  'सपोर्ट उत्तर, हिसाब रिमाइंडर, क्लाउड अपडेट और घोषणाएं यहाँ दिखेंगी।',
+                  'सपोर्ट जवाब, हिसाब अलर्ट, क्लाउड अपडेट आ घोषणा इहाँ दिखी।',
+                  'सपोर्ट उत्तर, हिसाब अलर्ट, क्लाउड अपडेट आ घोषणा एतय देखायत।',
+                  'सपोर्ट जवाफ, हिसाब रिमाइन्डर, क्लाउड अपडेट र सूचना यहाँ देखिनेछन्।'
                 )}
               </p>
             </div>
           ) : (
             notifications.map((item) => {
-              const meta = TYPE_META[item.type] || TYPE_META.announcement;
+              const meta = getNotificationIconMeta(item.type);
               const Icon = meta.icon;
-              const isUnread = !readIds.has(item.id);
+              const isUnread = !item.isRead;
               return (
-                <button
-                  key={item.id}
-                  type="button"
+                <div
+                  key={item.notificationId}
+                  role="button"
+                  tabIndex={0}
+                  data-testid={`notification-row-${item.notificationId}`}
                   onClick={() => {
                     playTapSound();
-                    onMarkRead(item.id);
+                    onOpenNotification(item);
                   }}
-                  className={`w-full text-left p-3.5 rounded-2xl border transition-colors cursor-pointer space-y-2 ${
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      playTapSound();
+                      onOpenNotification(item);
+                    }
+                  }}
+                  className={`w-full text-left p-3 rounded-2xl border transition-colors cursor-pointer flex items-start gap-2.5 ${
                     isUnread
-                      ? 'bg-white dark:bg-[#13203A] border-[#93C5FD] dark:border-[#2563EB]/60'
+                      ? 'bg-white dark:bg-[#13203A] border-[#93C5FD] dark:border-[#2563EB]/60 shadow-xs'
                       : 'bg-white/75 dark:bg-[#111B2E] border-[#E4EAF2] dark:border-[#22314F]'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold ${meta.tone}`}
-                    >
-                      <Icon className="w-3 h-3" />
-                      <span>{meta.label}</span>
-                    </span>
-                    <div className="flex items-center gap-1.5 text-[10px] text-[#667085] dark:text-[#94A3B8] tabular-nums">
-                      {isUnread && (
-                        <span className="w-2 h-2 rounded-full bg-[#155EEF]" aria-label="Unread" />
-                      )}
-                      <span>{formatKathmanduDateTime(item.createdAt)}</span>
-                    </div>
+                  <div
+                    className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 mt-0.5 ${meta.iconBg}`}
+                  >
+                    <Icon className="w-4 h-4" />
                   </div>
-                  <div className="space-y-1">
-                    <h3 className="text-xs font-extrabold text-[#172B4D] dark:text-[#EFF4FB]">
-                      {item.title}
-                    </h3>
-                    <p className="text-[11px] text-[#475467] dark:text-[#CBD5E1] leading-relaxed whitespace-pre-line">
+
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex items-start justify-between gap-2">
+                      <h3 className="text-xs font-extrabold text-[#172B4D] dark:text-[#EFF4FB] leading-snug line-clamp-1">
+                        {item.title}
+                      </h3>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {isUnread && (
+                          <span
+                            data-testid={`notification-unread-dot-${item.notificationId}`}
+                            className="w-2 h-2 rounded-full bg-[#155EEF]"
+                            aria-label="Unread"
+                          />
+                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            playTapSound();
+                            onDeleteOne(item.notificationId);
+                          }}
+                          aria-label="Delete notification"
+                          data-testid={`notification-delete-${item.notificationId}`}
+                          className="p-1 -m-1 rounded-md text-[#94A3B8] hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <p className="text-[11px] text-[#475467] dark:text-[#CBD5E1] leading-relaxed line-clamp-3 whitespace-pre-line">
                       {item.message}
                     </p>
+
+                    <div className="text-[10px] text-[#667085] dark:text-[#94A3B8] tabular-nums">
+                      {formatKathmanduDateTime(item.createdAt)}
+                    </div>
                   </div>
-                </button>
+                </div>
               );
             })
           )}

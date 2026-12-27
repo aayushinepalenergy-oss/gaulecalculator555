@@ -48,6 +48,7 @@ import { connectionMonitor } from '../firebase/connectionMonitor';
 import { dairyBranding, DEFAULT_DAIRY_PROFILE, isDemoPlaceholderMobile } from './dairyBranding';
 import { offlineRoomDb } from './offlineRoomDb';
 import { runSafeMdmSchemaMigration } from './schemaMigration';
+import { emitUnifiedNotification } from './unifiedNotifications';
 import { isMeaningfulName, preloadUserPhotoForCanvas } from './userIdentityHelper';
 import { uidMigrationAuditor } from './uidMigrationAuditor';
 import { securityAuditLogger } from './securityAuditLogger';
@@ -745,6 +746,19 @@ class AuthManager {
 
     if (accountUpdated) {
       this.setActiveAccount(mergedProfile);
+      if (!mergedProfile.isGuest && mergedProfile.provider === 'google.com') {
+        emitUnifiedNotification({
+          ownerUid: mergedProfile.uid,
+          title: 'Google Account Login Alert',
+          message: `Signed in as ${mergedProfile.email || mergedProfile.name || 'Google User'}.`,
+          type: 'google_login_alert',
+          relatedModule: 'security',
+          dedupKey: `google_login_${mergedProfile.uid}`,
+          dedupWindowMs: 600_000,
+          triggerOsPush: false,
+          triggerAlertCue: false,
+        });
+      }
     }
     if (!mergedProfile.isGuest) {
       this.rememberAccount(mergedProfile);

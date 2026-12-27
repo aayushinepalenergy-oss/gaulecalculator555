@@ -242,8 +242,15 @@ async function run() {
     '3. Multi-rate breakdown separates Rs 80/L and Rs 90/L entries cleanly',
     summary.hasMultipleRates === true &&
       summary.rateBreakdown.length === 2 &&
-      summary.totalMilkAmount === 410,
-    JSON.stringify(summary.rateBreakdown)
+      summary.totalMilkAmount === 410 &&
+      summary.lossDeductionAmount === 400 &&
+      summary.grossScheduledMilkAmount === 810,
+    JSON.stringify({
+      rates: summary.rateBreakdown,
+      net: summary.totalMilkAmount,
+      lossDed: summary.lossDeductionAmount,
+      gross: summary.grossScheduledMilkAmount,
+    })
   );
 
   check(

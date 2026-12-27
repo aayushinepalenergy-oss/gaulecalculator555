@@ -24,6 +24,7 @@ import {
   isRecordActiveInRecycleBin,
 } from '../../utils/recycleBinEngine';
 import { RecycleBinCascadeChild } from '../../types';
+import { emitUnifiedNotification } from '../../utils/unifiedNotifications';
 
 const SHOPS_KEY = 'hamro_pasal_shops';
 const ACTIVE_SHOP_ID_KEY = 'hamro_pasal_active_shop_id';
@@ -562,6 +563,18 @@ class PasalStorageEngine {
     }
 
     this.notify();
+    const activeOwnerUid = authManager.getCurrentUser()?.uid || 'guest_local';
+    emitUnifiedNotification({
+      ownerUid: activeOwnerUid,
+      title: `Invoice Created (#${newOrder.orderNumber})`,
+      message: `${newOrder.customerName || 'Walk-in Customer'} — रु ${Number(newOrder.totalBill || 0).toLocaleString()}`,
+      type: 'invoice_created',
+      relatedModule: 'hamro_pasal',
+      relatedRecordId: newOrder.id,
+      dedupKey: `pasal_ord_${newOrder.id}`,
+      triggerOsPush: false,
+      triggerAlertCue: false,
+    });
     return newOrder;
   }
 
@@ -606,6 +619,18 @@ class PasalStorageEngine {
     this.recalculateCustomerBalance(customerId, sId);
 
     this.notify();
+    const activeOwnerUid = authManager.getCurrentUser()?.uid || 'guest_local';
+    emitUnifiedNotification({
+      ownerUid: activeOwnerUid,
+      title: 'Hisab Updated',
+      message: `Payment रु ${amount.toLocaleString()} received from ${customer.name} (Remaining: रु ${newRemainingBalance.toLocaleString()}).`,
+      type: 'hisab_updated',
+      relatedModule: 'hamro_pasal',
+      relatedRecordId: customer.id,
+      dedupKey: `pasal_pay_${paymentRecord.id}`,
+      triggerOsPush: false,
+      triggerAlertCue: false,
+    });
     return paymentRecord;
   }
 

@@ -158,8 +158,11 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
   const [notifTitle, setNotifTitle] = useState<string>('');
   const [notifMessage, setNotifMessage] = useState<string>('');
   const [notifType, setNotifType] = useState<UserNotificationType>('announcement');
-  const [notifTargetType, setNotifTargetType] = useState<'all' | 'single'>('all');
+  const [notifTargetType, setNotifTargetType] = useState<'all' | 'selected' | 'single'>('all');
   const [notifTargetUid, setNotifTargetUid] = useState<string>('');
+  const [notifSelectedUids, setNotifSelectedUids] = useState<string[]>([]);
+  const [notifScheduledInput, setNotifScheduledInput] = useState<string>('');
+  const [notifExpiresInput, setNotifExpiresInput] = useState<string>('');
   const [notifSending, setNotifSending] = useState<boolean>(false);
 
   const loadOverview = useCallback(async () => {
@@ -386,6 +389,12 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
     });
   };
 
+  const toggleNotifSelectedUid = (uid: string) => {
+    setNotifSelectedUids((prev) =>
+      prev.includes(uid) ? prev.filter((item) => item !== uid) : [...prev, uid]
+    );
+  };
+
   const handleSendNotification = async (e: React.FormEvent) => {
     e.preventDefault();
     playTapSound();
@@ -397,6 +406,19 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
       showToast('Please select a target user.');
       return;
     }
+    if (notifTargetType === 'selected' && notifSelectedUids.length === 0) {
+      showToast('Please select at least one user.');
+      return;
+    }
+
+    const parsedSchedule = notifScheduledInput ? Date.parse(notifScheduledInput) : NaN;
+    const parsedExpiry = notifExpiresInput ? Date.parse(notifExpiresInput) : NaN;
+    const scheduledAt = Number.isFinite(parsedSchedule) && parsedSchedule > 0 ? parsedSchedule : null;
+    const expiresAt = Number.isFinite(parsedExpiry) && parsedExpiry > 0 ? parsedExpiry : null;
+    if (scheduledAt && expiresAt && expiresAt <= scheduledAt) {
+      showToast('Expiry date/time must be later than scheduled date/time.');
+      return;
+    }
 
     const targetUser = users.find((u) => u.uid === notifTargetUid);
     setNotifSending(true);
@@ -406,19 +428,37 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
         message: notifMessage.trim(),
         type: notifType,
         targetType: notifTargetType,
-        targetUid: notifTargetType === 'single' ? notifTargetUid : 'ALL',
-        targetEmail: targetUser?.email || '',
-        targetName: targetUser?.displayLabel || '',
+        targetUid:
+          notifTargetType === 'single'
+            ? notifTargetUid
+            : notifTargetType === 'selected'
+              ? 'SELECTED'
+              : 'ALL',
+        targetUids: notifTargetType === 'selected' ? notifSelectedUids : undefined,
+        targetEmail: notifTargetType === 'single' ? targetUser?.email || '' : '',
+        targetName:
+          notifTargetType === 'single'
+            ? targetUser?.displayLabel || ''
+            : notifTargetType === 'selected'
+              ? `${notifSelectedUids.length} Selected Users`
+              : 'All Users',
+        scheduledAt,
+        expiresAt,
       });
       setNotifications((prev) => [res.notification, ...prev]);
       setAuditLogs((prev) => [res.auditEntry, ...prev]);
       setNotifTitle('');
       setNotifMessage('');
+      setNotifSelectedUids([]);
+      setNotifScheduledInput('');
+      setNotifExpiresInput('');
       playSuccessSound();
       showToast(
         notifTargetType === 'all'
           ? 'Broadcast notification delivered to all users'
-          : `Notification delivered to ${targetUser?.displayLabel || 'user'}`
+          : notifTargetType === 'selected'
+            ? `Notification delivered to ${notifSelectedUids.length} selected users`
+            : `Notification delivered to ${targetUser?.displayLabel || 'user'}`
       );
     } catch (err: any) {
       showToast(err?.message || 'Unable to send notification');
@@ -866,7 +906,7 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
               <span>Send User Notification / Announcement</span>
             </h3>
 
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
               <button
                 type="button"
                 onClick={() => setNotifTargetType('all')}
@@ -876,7 +916,18 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
                     : 'bg-[#071022] text-slate-400 border-slate-700 hover:text-white'
                 }`}
               >
-                Broadcast to All Users
+                All Users
+              </button>
+              <button
+                type="button"
+                onClick={() => setNotifTargetType('selected')}
+                className={`min-h-[38px] rounded-xl font-bold border cursor-pointer transition-colors ${
+                  notifTargetType === 'selected'
+                    ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                    : 'bg-[#071022] text-slate-400 border-slate-700 hover:text-white'
+                }`}
+              >
+                Selected Users
               </button>
               <button
                 type="button"
@@ -887,7 +938,7 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
                     : 'bg-[#071022] text-slate-400 border-slate-700 hover:text-white'
                 }`}
               >
-                One Selected User
+                One User
               </button>
             </div>
 
@@ -911,6 +962,51 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
               </div>
             )}
 
+            {notifTargetType === 'selected' && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[10px] font-bold text-slate-400">
+                  <span>Select Users ({notifSelectedUids.length} selected)</span>
+                  {notifSelectedUids.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setNotifSelectedUids([])}
+                      className="text-sky-400 hover:text-sky-300 cursor-pointer"
+                    >
+                      Clear selection
+                    </button>
+                  )}
+                </div>
+                <div className="max-h-40 overflow-y-auto rounded-xl border border-slate-700 bg-[#071022] divide-y divide-slate-800/70">
+                  {users.length === 0 ? (
+                    <p className="p-3 text-[11px] text-slate-500 text-center">No registered users loaded.</p>
+                  ) : (
+                    users.map((u) => {
+                      const checked = notifSelectedUids.includes(u.uid);
+                      return (
+                        <label
+                          key={u.uid}
+                          className="flex items-center gap-2.5 px-3 py-2 cursor-pointer hover:bg-slate-800/40"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleNotifSelectedUid(u.uid)}
+                            className="accent-sky-500"
+                          />
+                          <span className="text-[11px] font-semibold text-slate-100 truncate">
+                            {u.displayLabel}
+                          </span>
+                          <span className="text-[10px] text-slate-400 truncate ml-auto">
+                            {u.email || u.phoneNumber || u.uid.slice(0, 10)}
+                          </span>
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div>
                 <label className="block text-[10px] font-bold text-slate-400 mb-1">
@@ -921,8 +1017,12 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
                   onChange={(e) => setNotifType(e.target.value as UserNotificationType)}
                   className="w-full h-10 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs font-semibold text-slate-100 outline-none focus:border-sky-500"
                 >
-                  <option value="announcement">Announcement</option>
-                  <option value="maintenance">Maintenance Notice</option>
+                  <option value="announcement">Admin Announcement</option>
+                  <option value="new_version">New App Version Available</option>
+                  <option value="new_feature">New Feature Announcement</option>
+                  <option value="new_calculator">New Calculator Tool Available</option>
+                  <option value="important_notice">Important Official Notice</option>
+                  <option value="maintenance">Maintenance Announcement</option>
                   <option value="app_update">App Update Announcement</option>
                   <option value="service_info">Important Service Info</option>
                   <option value="account_notice">Account Notice</option>
@@ -949,6 +1049,31 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
                 placeholder="Write a clear notice for users..."
                 className="w-full p-3 rounded-xl border border-slate-700 bg-[#071022] text-xs text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-500"
               />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <label className="block text-[10px] font-bold text-slate-400 mb-1">
+                  Schedule Delivery (Optional)
+                </label>
+                <input
+                  type="datetime-local"
+                  value={notifScheduledInput}
+                  onChange={(e) => setNotifScheduledInput(e.target.value)}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs text-slate-100 outline-none focus:border-sky-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-slate-400 mb-1">
+                  Expiry Date &amp; Time (Optional)
+                </label>
+                <input
+                  type="datetime-local"
+                  value={notifExpiresInput}
+                  onChange={(e) => setNotifExpiresInput(e.target.value)}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-700 bg-[#071022] text-xs text-slate-100 outline-none focus:border-sky-500"
+                />
+              </div>
             </div>
 
             <button
@@ -983,8 +1108,12 @@ export const UserAccountsManagementTab: React.FC<UserAccountsManagementTabProps>
                       Type: {n.type} • Target:{' '}
                       {n.targetType === 'all'
                         ? 'All Users'
-                        : n.targetName || n.targetEmail || n.targetUid}{' '}
+                        : n.targetType === 'selected'
+                          ? `${n.targetUids?.length || 0} Selected Users`
+                          : n.targetName || n.targetEmail || n.targetUid}{' '}
                       • {formatKathmanduDateTime(n.createdAt)}
+                      {n.scheduledAt ? ` • Scheduled: ${formatKathmanduDateTime(n.scheduledAt)}` : ''}
+                      {n.expiresAt ? ` • Expires: ${formatKathmanduDateTime(n.expiresAt)}` : ''}
                     </p>
                   </div>
                 ))

@@ -39,6 +39,7 @@ import {
 } from './firebaseUsageEstimator';
 import { offlineRoomDb, isUnsyncedState } from './offlineRoomDb';
 import { getRecycleBinItems } from './recycleBinEngine';
+import { emitUnifiedNotification } from './unifiedNotifications';
 
 const TRENDS_KEY_PREFIX = 'ghaule_storage_trends_v1_';
 const LAST_REPORT_PREFIX = 'ghaule_storage_report_v1_';
@@ -981,6 +982,26 @@ export async function calculateStorageMonitorReport(
     try {
       localStorage.setItem(`${LAST_REPORT_PREFIX}${cleanUid}`, JSON.stringify(report));
     } catch {}
+  }
+
+  if (!isGuest && cleanUid) {
+    const fsLimit = Number(FIREBASE_PLAN_QUOTAS.firestoreLimitBytes || 0);
+    const stLimit = Number(FIREBASE_PLAN_QUOTAS.firebaseStorageLimitBytes || 0);
+    const fsPct = fsLimit > 0 ? Math.round((fsBreakdown.usedBytes / fsLimit) * 100) : 0;
+    const stPct = stLimit > 0 ? Math.round((stBreakdown.usedBytes / stLimit) * 100) : 0;
+    if (fsPct >= 80 || stPct >= 80) {
+      const peakPct = Math.max(fsPct, stPct);
+      emitUnifiedNotification({
+        ownerUid: cleanUid,
+        title: 'Cloud Storage Warning',
+        message: `Cloud storage usage is at ${peakPct}%. Review Storage Monitor or Recycle Bin to free space.`,
+        type: 'cloud_storage_warning',
+        relatedModule: 'storage_monitor',
+        dedupKey: `storage_warn_${cleanUid}`,
+        dedupWindowMs: 86_400_000,
+        triggerOsPush: false,
+      });
+    }
   }
 
   return report;

@@ -8,6 +8,7 @@
  */
 
 import { ActionRateLimiter } from './securityHardening';
+import { emitUnifiedNotification } from './unifiedNotifications';
 
 const PIN_STORAGE_KEY = 'ghaule_owner_security_pin_v1';
 const PIN_HASH_KEY = 'ghaule_owner_security_pin_hash_v2';
@@ -84,18 +85,49 @@ export const ownerSecurity = {
       }
     }).catch(() => {});
 
+    emitUnifiedNotification({
+      title: 'Security Settings Changed',
+      message: 'Owner Security PIN has been updated and enabled.',
+      type: 'security_settings_changed',
+      relatedModule: 'settings',
+      dedupKey: 'pin_set',
+      dedupWindowMs: 5000,
+      triggerOsPush: false,
+      triggerAlertCue: false,
+    });
+
     return true;
   },
 
   enableExistingPin(): boolean {
     if (!this.isPinSet()) return false;
     localStorage.setItem(PIN_ENABLED_KEY, 'true');
+    emitUnifiedNotification({
+      title: 'Security Settings Changed',
+      message: 'Owner Security PIN lock was enabled.',
+      type: 'security_settings_changed',
+      relatedModule: 'settings',
+      dedupKey: 'pin_enable',
+      dedupWindowMs: 5000,
+      triggerOsPush: false,
+      triggerAlertCue: false,
+    });
     return true;
   },
 
   disablePin(currentPin: string): boolean {
     if (this.verifyPin(currentPin)) {
       localStorage.setItem(PIN_ENABLED_KEY, 'false');
+      emitUnifiedNotification({
+        title: 'Security Settings Changed',
+        message: 'Owner Security PIN lock was turned off.',
+        type: 'security_settings_changed',
+        relatedModule: 'settings',
+        dedupKey: 'pin_disable',
+        dedupWindowMs: 5000,
+        triggerOsPush: false,
+        triggerAlertCue: false,
+      });
       return true;
     }
     return false;
@@ -168,6 +200,16 @@ export const ownerSecurity = {
       localStorage.removeItem(PIN_HASH_KEY);
       localStorage.removeItem(PIN_ENABLED_KEY);
       pinRateLimiter.reset();
+      emitUnifiedNotification({
+        title: 'Security Settings Changed',
+        message: 'Owner Security PIN has been removed.',
+        type: 'security_settings_changed',
+        relatedModule: 'settings',
+        dedupKey: 'pin_remove',
+        dedupWindowMs: 5000,
+        triggerOsPush: false,
+        triggerAlertCue: false,
+      });
       return true;
     }
     return false;

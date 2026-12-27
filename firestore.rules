@@ -79,8 +79,7 @@ service cloud.firestore {
         'versionHistory',
         'devices',
         'syncMetadata',
-        'auditLogs',
-        'notifications'
+        'auditLogs'
       ];
     }
 
@@ -984,8 +983,15 @@ service cloud.firestore {
         'type',
         'targetType',
         'targetUid',
+        'targetUids',
         'targetEmail',
         'targetName',
+        'relatedModule',
+        'relatedRecordId',
+        'conversationId',
+        'scheduledAt',
+        'expiresAt',
+        'readCount',
         'deliveryStatus',
         'createdByUid',
         'createdByEmail',
@@ -1000,17 +1006,104 @@ service cloud.firestore {
       data.message is string &&
       data.message.size() > 0 &&
       data.message.size() <= 2000 &&
-      data.type in ['announcement', 'maintenance', 'app_update', 'service_info', 'account_notice'] &&
-      data.targetType in ['single', 'all'] &&
+      data.type in ['announcement', 'maintenance', 'app_update', 'service_info', 'account_notice', 'new_version', 'new_feature', 'new_calculator', 'important_notice'] &&
+      data.targetType in ['single', 'selected', 'all'] &&
       data.targetUid is string &&
       data.targetUid.size() > 0 &&
       data.targetUid.size() <= 160 &&
+      (!('targetUids' in data) || (data.targetUids is list && data.targetUids.size() <= 200)) &&
       (!('targetEmail' in data) || (data.targetEmail is string && data.targetEmail.size() <= 256)) &&
       (!('targetName' in data) || (data.targetName is string && data.targetName.size() <= 160)) &&
-      data.deliveryStatus in ['sent', 'delivered', 'read', 'failed'] &&
+      (!('relatedModule' in data) || data.relatedModule == null || (data.relatedModule is string && data.relatedModule.size() <= 64)) &&
+      (!('relatedRecordId' in data) || data.relatedRecordId == null || (data.relatedRecordId is string && data.relatedRecordId.size() <= 160)) &&
+      (!('conversationId' in data) || data.conversationId == null || (data.conversationId is string && data.conversationId.size() <= 160)) &&
+      (!('scheduledAt' in data) || data.scheduledAt == null || (data.scheduledAt is number && data.scheduledAt >= 0)) &&
+      (!('expiresAt' in data) || data.expiresAt == null || (data.expiresAt is number && data.expiresAt >= 0)) &&
+      (!('readCount' in data) || (data.readCount is number && data.readCount >= 0)) &&
+      data.deliveryStatus in ['pending', 'sent', 'delivered', 'read', 'failed'] &&
       data.createdByUid is string &&
       data.createdByEmail == 'gaulecalculator@gmail.com' &&
       data.createdAt is number;
+    }
+
+    function isValidUnifiedNotificationPayload(data, userId, notificationId) {
+      return data.keys().hasOnly([
+        'notificationId',
+        'ownerUid',
+        'title',
+        'message',
+        'type',
+        'createdAt',
+        'readAt',
+        'isRead',
+        'relatedModule',
+        'relatedRecordId',
+        'conversationId',
+        'deliveryStatus',
+        'expiryAt',
+        'scheduledAt',
+        'dedupKey',
+        'source',
+        'deleted'
+      ]) &&
+      data.keys().hasAll([
+        'notificationId',
+        'ownerUid',
+        'title',
+        'message',
+        'type',
+        'createdAt',
+        'isRead',
+        'deliveryStatus'
+      ]) &&
+      data.notificationId is string &&
+      data.notificationId == notificationId &&
+      data.ownerUid is string &&
+      data.ownerUid == userId &&
+      data.title is string &&
+      data.title.size() > 0 &&
+      data.title.size() <= 160 &&
+      data.message is string &&
+      data.message.size() > 0 &&
+      data.message.size() <= 2000 &&
+      data.type is string &&
+      data.type.size() > 0 &&
+      data.type.size() <= 64 &&
+      data.createdAt is number &&
+      data.createdAt >= 0 &&
+      (!('readAt' in data) || data.readAt == null || (data.readAt is number && data.readAt >= 0)) &&
+      data.isRead is bool &&
+      (!('relatedModule' in data) || data.relatedModule == null || (data.relatedModule is string && data.relatedModule.size() <= 64)) &&
+      (!('relatedRecordId' in data) || data.relatedRecordId == null || (data.relatedRecordId is string && data.relatedRecordId.size() <= 160)) &&
+      (!('conversationId' in data) || data.conversationId == null || (data.conversationId is string && data.conversationId.size() <= 160)) &&
+      data.deliveryStatus in ['pending', 'sent', 'delivered', 'read', 'failed'] &&
+      (!('expiryAt' in data) || data.expiryAt == null || (data.expiryAt is number && data.expiryAt >= 0)) &&
+      (!('scheduledAt' in data) || data.scheduledAt == null || (data.scheduledAt is number && data.scheduledAt >= 0)) &&
+      (!('dedupKey' in data) || (data.dedupKey is string && data.dedupKey.size() <= 200)) &&
+      (!('source' in data) || (data.source is string && data.source.size() <= 32)) &&
+      (!('deleted' in data) || data.deleted is bool);
+    }
+
+    function isValidUserFcmTokenPayload(data, userId, tokenId) {
+      return data.keys().hasOnly([
+        'tokenId',
+        'token',
+        'ownerUid',
+        'platform',
+        'updatedAt'
+      ]) &&
+      data.keys().hasAll(['tokenId', 'token', 'ownerUid', 'platform', 'updatedAt']) &&
+      data.tokenId is string &&
+      data.tokenId == tokenId &&
+      data.token is string &&
+      data.token.size() > 0 &&
+      data.token.size() <= 512 &&
+      data.ownerUid is string &&
+      data.ownerUid == userId &&
+      data.platform is string &&
+      data.platform in ['web', 'android', 'ios'] &&
+      data.updatedAt is number &&
+      data.updatedAt >= 0;
     }
 
     function isValidAdminAuditLogPayload(data, logId) {
@@ -1475,6 +1568,70 @@ service cloud.firestore {
           isAccountWritePermitted(userId);
       }
 
+      // Per-UID unified notification inbox (owner read/update/delete + verified Admin support notification create)
+      match /notifications/{notificationId} {
+        allow get: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(notificationId) &&
+          request.auth.uid == userId &&
+          (resource == null || resource.data.ownerUid == request.auth.uid);
+        allow list: if isSignedIn() &&
+          isValidId(userId) &&
+          request.auth.uid == userId;
+        allow create: if isValidId(userId) &&
+          isValidId(notificationId) &&
+          isValidUnifiedNotificationPayload(incoming(), userId, notificationId) && (
+            (
+              isSignedIn() &&
+              request.auth.uid == userId &&
+              isAccountWritePermitted(userId) &&
+              isNotInPermanentDeletionRegistry(userId, 'notifications__' + notificationId, notificationId)
+            ) ||
+            (
+              isAdmin() &&
+              incoming().type in ['support_reply', 'support_resolved', 'support_status', 'account_suspended', 'account_reactivated', 'announcement']
+            )
+          );
+        allow update: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(notificationId) &&
+          request.auth.uid == userId &&
+          existing().ownerUid == request.auth.uid &&
+          isValidUnifiedNotificationPayload(incoming(), userId, notificationId) &&
+          isAccountWritePermitted(userId);
+        allow delete: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(notificationId) &&
+          request.auth.uid == userId &&
+          resource.data.ownerUid == request.auth.uid &&
+          isAccountWritePermitted(userId);
+      }
+
+      // Per-UID FCM Web/Device push tokens (strictly owner-only)
+      match /fcmTokens/{tokenId} {
+        allow get: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(tokenId) &&
+          request.auth.uid == userId &&
+          (resource == null || resource.data.ownerUid == request.auth.uid);
+        allow list: if isSignedIn() &&
+          isValidId(userId) &&
+          request.auth.uid == userId;
+        allow create, update: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(tokenId) &&
+          request.auth.uid == userId &&
+          isValidUserFcmTokenPayload(incoming(), userId, tokenId) &&
+          isAccountWritePermitted(userId) &&
+          isNotInPermanentDeletionRegistry(userId, 'fcmTokens__' + tokenId, tokenId);
+        allow delete: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(tokenId) &&
+          request.auth.uid == userId &&
+          resource.data.ownerUid == request.auth.uid &&
+          isAccountWritePermitted(userId);
+      }
+
       match /{module}/{recordId} {
         allow get: if isSignedIn() &&
           isValidId(userId) &&
@@ -1733,12 +1890,16 @@ service cloud.firestore {
     match /user_notifications/{notificationId} {
       allow get: if isAdmin() || (
         isSignedIn() &&
-        resource != null &&
-        (resource.data.targetUid == 'ALL' || resource.data.targetUid == request.auth.uid)
+        resource != null && (
+          resource.data.targetUid == 'ALL' || resource.data.targetUid == request.auth.uid ||
+          (resource.data.targetUids is list && request.auth.uid in resource.data.targetUids)
+        )
       );
       allow list: if isAdmin() || (
-        isSignedIn() &&
-        (resource.data.targetUid == 'ALL' || resource.data.targetUid == request.auth.uid)
+        isSignedIn() && (
+          resource.data.targetUid == 'ALL' || resource.data.targetUid == request.auth.uid ||
+          (resource.data.targetUids is list && request.auth.uid in resource.data.targetUids)
+        )
       );
       allow create: if isValidId(notificationId) &&
         isAdmin() &&
@@ -1747,7 +1908,7 @@ service cloud.firestore {
       allow update: if isValidId(notificationId) &&
         isAdmin() &&
         isValidUserNotificationPayload(incoming(), notificationId) &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['deliveryStatus']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['deliveryStatus', 'readCount']);
       allow delete: if false;
     }
 

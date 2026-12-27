@@ -28,6 +28,7 @@ import {
   resolveModuleBillBranding,
 } from './billBrandingResolver';
 import { adToBs } from './nepaliCalendar';
+import { emitUnifiedNotification } from './unifiedNotifications';
 import { getStoredCustomers } from './storage';
 import { getStoredMilkCustomers } from './milkManagementStorage';
 import { getStoredByajLedger } from './storage';
@@ -256,6 +257,18 @@ export function saveUniversalBill(bill: UniversalBill): UniversalBill {
     if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
       window.dispatchEvent(new CustomEvent('ghaule_bills_updated', { detail: stampedBill }));
     }
+    emitUnifiedNotification({
+      ownerUid: ownerUid || undefined,
+      title: index >= 0 ? `Invoice Updated (${stampedBill.billNumber || ''})` : `Invoice Created (${stampedBill.billNumber || ''})`,
+      message: `${stampedBill.customerName || 'Customer'} — रु ${Number(stampedBill.totalAmount || 0).toLocaleString()}`,
+      type: index >= 0 ? 'invoice_updated' : 'invoice_created',
+      relatedModule: 'invoice_maker',
+      relatedRecordId: stampedBill.id,
+      dedupKey: `ubill_${stampedBill.id}_${index >= 0 ? 'upd' : 'new'}`,
+      dedupWindowMs: 10_000,
+      triggerOsPush: false,
+      triggerAlertCue: false,
+    });
     return stampedBill;
   } catch (err) {
     console.error('Failed to save universal bill:', err);

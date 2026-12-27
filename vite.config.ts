@@ -124,6 +124,7 @@ export default defineConfig(() => {
                 globIgnores: [
                   '**/assets/aistudio/Screenshot_*',
                   '**/assets/aistudio/file_*',
+                  '**/firebase-messaging-sw.js',
                   'downloads/**',
                 ],
                 maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
@@ -140,6 +141,7 @@ export default defineConfig(() => {
                   /^\/BingSiteAuth\.xml$/,
                   /^\/google[a-zA-Z0-9_-]+\.html$/,
                   /^\/auth-relay\.html$/,
+                  /^\/firebase-messaging-sw\.js$/,
                 ],
                 runtimeCaching: [
                   {
@@ -156,6 +158,7 @@ export default defineConfig(() => {
                       !url.pathname.startsWith('/node_modules/') &&
                       !url.pathname.startsWith('/src/') &&
                       !url.pathname.startsWith('/@') &&
+                      !url.pathname.startsWith('/firebase-messaging-sw.js') &&
                       (request.destination === 'style' ||
                         request.destination === 'script' ||
                         request.destination === 'worker'),

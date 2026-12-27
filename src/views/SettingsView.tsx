@@ -23,8 +23,9 @@ import {
   FileCheck2,
   Cloud,
   LifeBuoy,
+  Bell,
 } from 'lucide-react';
-import { Language, Currency, UserProfile } from '../types';
+import { Language, Currency, UserProfile, UnifiedNotificationSettings } from '../types';
 import { translations } from '../data/translations';
 import { playTapSound, playSuccessSound } from '../utils/audio';
 import { SUPPORTED_LANGUAGES, localizeNumberString } from '../utils/universalTranslator';
@@ -45,6 +46,12 @@ import {
 } from '../utils/accountDataDeletion';
 import { AccountDeletionRequest } from '../utils/mdmTypes';
 import { DeletionVerificationPanel } from '../components/DeletionVerificationPanel';
+import {
+  getNotificationSettings,
+  saveNotificationSettings,
+  subscribeNotificationStore,
+} from '../utils/unifiedNotifications';
+import { registerFcmTokenForUser } from '../firebase/fcmManager';
 
 interface SettingsViewProps {
   language: Language;
@@ -61,6 +68,7 @@ interface SettingsViewProps {
   onLogout?: () => void | Promise<void>;
   onOpenRecycleBin?: () => void;
   onOpenSyncStatus?: () => void;
+  onOpenReminders?: () => void;
   onNavigate?: (view: string) => void;
   onOpenAdminPanel?: () => void;
   showToast: (msg: string) => void;
@@ -78,6 +86,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onOpenDirectAdModal,
   onOpenRecycleBin,
   onOpenSyncStatus,
+  onOpenReminders,
   onNavigate,
   onOpenAdminPanel,
   showToast,
@@ -109,6 +118,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   // Account Data Deletion ("Delete All My Data") States
   const activeAccountUid = user && !user.isGuest ? user.uid : user?.uid || 'guest_local';
+  const [notifSettings, setNotifSettings] = useState<UnifiedNotificationSettings>(() =>
+    getNotificationSettings(activeAccountUid)
+  );
+  const [isNotifSettingsExpanded, setIsNotifSettingsExpanded] = useState(false);
+
+  useEffect(() => {
+    setNotifSettings(getNotificationSettings(activeAccountUid));
+    return subscribeNotificationStore(() => {
+      setNotifSettings(getNotificationSettings(activeAccountUid));
+    });
+  }, [activeAccountUid]);
+
+  const updateNotifSetting = (patch: Partial<UnifiedNotificationSettings>) => {
+    playTapSound();
+    const next = saveNotificationSettings(patch, activeAccountUid);
+    setNotifSettings(next);
+  };
+
   const [deletionRequest, setDeletionRequest] = useState<AccountDeletionRequest | null>(() =>
     getStoredAccountDeletionState(activeAccountUid)
   );
@@ -748,6 +775,171 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             {currency === 'INR' && <Check className="w-4 h-4 text-white stroke-[2.5] shrink-0" />}
           </button>
         </div>
+      </div>
+
+      {/* Notification Settings Card */}
+      <div
+        className="rounded-2xl neu-card overflow-hidden transition-all duration-200"
+        data-testid="settings-notification-settings-card"
+      >
+        <button
+          type="button"
+          data-testid="settings-notification-settings-toggle"
+          aria-expanded={isNotifSettingsExpanded}
+          onClick={() => {
+            playTapSound();
+            setIsNotifSettingsExpanded((prev) => !prev);
+          }}
+          className="w-full min-h-[54px] p-4 flex items-center justify-between gap-2 text-left cursor-pointer"
+        >
+          <span className="text-xs font-extrabold text-[#18243A] dark:text-[#EFF4FB] flex items-center gap-2.5 min-w-0">
+            <Bell className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" />
+            <span className="truncate">
+              {pick5(language, {
+                en: 'Notification Settings & Reminders',
+                hi: 'सूचना सेटिंग्स और रिमाइन्डर',
+                bho: 'नोटिफिकेशन सेटिंग्स आ रिमाइंडर',
+                mai: 'नोटिफिकेशन सेटिंग्स आ रिमाइंडर',
+                ne: 'सूचना सेटिङ र रिमाइन्डर',
+              })}
+            </span>
+          </span>
+          <span className="flex items-center gap-2 shrink-0">
+            <span
+              className={`text-[10px] font-extrabold px-2 py-0.5 rounded-lg ${
+                notifSettings.masterEnabled
+                  ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {notifSettings.masterEnabled ? 'ON' : 'OFF'}
+            </span>
+            <ChevronDown
+              className={`w-4 h-4 text-[#68758A] dark:text-[#94A3B8] transition-transform duration-200 ${
+                isNotifSettingsExpanded ? 'rotate-180' : ''
+              }`}
+            />
+          </span>
+        </button>
+
+        {isNotifSettingsExpanded && (
+          <div className="px-4 pb-4 space-y-3 text-xs border-t border-[#D7E0EC] dark:border-[#24324D] pt-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {(
+                [
+                  { key: 'masterEnabled' as const, label: 'Notifications ON / OFF' },
+                  { key: 'supportReplyEnabled' as const, label: 'Support Reply Alerts' },
+                  { key: 'hisabRemindersEnabled' as const, label: 'Hisab Reminders' },
+                  { key: 'paymentRemindersEnabled' as const, label: 'Customer Payment Reminders' },
+                  { key: 'cloudSyncAlertsEnabled' as const, label: 'Cloud & Backup Alerts' },
+                  { key: 'securityAlertsEnabled' as const, label: 'Security Alerts' },
+                  { key: 'adminAnnouncementsEnabled' as const, label: 'Official Announcements' },
+                  { key: 'dailySummaryEnabled' as const, label: 'Daily Summary (Real Data)' },
+                  { key: 'soundEnabled' as const, label: 'Notification Sound' },
+                  { key: 'vibrationEnabled' as const, label: 'Vibration' },
+                  { key: 'quietHoursEnabled' as const, label: 'Quiet Hours' },
+                  { key: 'previewEnabled' as const, label: 'Show Preview Text' },
+                ] as const
+              ).map((item) => {
+                const enabled = Boolean(notifSettings[item.key]);
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    data-testid={`notif-setting-${item.key}`}
+                    onClick={() => updateNotifSetting({ [item.key]: !enabled })}
+                    className="min-h-[40px] px-3 py-2 rounded-xl neu-btn flex items-center justify-between gap-2 text-left cursor-pointer"
+                  >
+                    <span className="text-[11px] font-bold text-[#18243A] dark:text-[#EFF4FB] truncate">
+                      {item.label}
+                    </span>
+                    <span
+                      className={`text-[10px] font-extrabold px-2 py-0.5 rounded-md ${
+                        enabled
+                          ? 'bg-[#155EEF] text-white'
+                          : 'bg-[#E4EAF2] dark:bg-[#1E2B44] text-[#667085] dark:text-[#94A3B8]'
+                      }`}
+                    >
+                      {enabled ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {notifSettings.dailySummaryEnabled && (
+              <div className="p-2.5 rounded-xl neu-inset-sm flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold text-[#18243A] dark:text-[#EFF4FB]">
+                  Daily Summary Time
+                </span>
+                <input
+                  type="time"
+                  value={notifSettings.dailySummaryTime}
+                  onChange={(e) => updateNotifSetting({ dailySummaryTime: e.target.value })}
+                  className="px-2 py-1 rounded-lg bg-white dark:bg-[#111B2E] border border-[#CBD5E1] dark:border-[#334155] text-[11px] font-bold tabular-nums"
+                />
+              </div>
+            )}
+
+            {notifSettings.quietHoursEnabled && (
+              <div className="p-2.5 rounded-xl neu-inset-sm grid grid-cols-2 gap-2">
+                <label className="text-[11px] font-bold text-[#18243A] dark:text-[#EFF4FB] flex flex-col gap-1">
+                  <span>Quiet Start</span>
+                  <input
+                    type="time"
+                    value={notifSettings.quietHoursStart}
+                    onChange={(e) => updateNotifSetting({ quietHoursStart: e.target.value })}
+                    className="px-2 py-1 rounded-lg bg-white dark:bg-[#111B2E] border border-[#CBD5E1] dark:border-[#334155] text-[11px] tabular-nums"
+                  />
+                </label>
+                <label className="text-[11px] font-bold text-[#18243A] dark:text-[#EFF4FB] flex flex-col gap-1">
+                  <span>Quiet End</span>
+                  <input
+                    type="time"
+                    value={notifSettings.quietHoursEnd}
+                    onChange={(e) => updateNotifSetting({ quietHoursEnd: e.target.value })}
+                    className="px-2 py-1 rounded-lg bg-white dark:bg-[#111B2E] border border-[#CBD5E1] dark:border-[#334155] text-[11px] tabular-nums"
+                  />
+                </label>
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-2 pt-1">
+              {onOpenReminders && (
+                <button
+                  type="button"
+                  data-testid="settings-open-reminders-btn"
+                  onClick={() => {
+                    playTapSound();
+                    onOpenReminders();
+                  }}
+                  className="flex-1 min-w-[140px] min-h-[40px] px-3 py-2 rounded-xl neu-btn-blue text-white text-[11px] font-extrabold cursor-pointer"
+                >
+                  Manage Reminders
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="settings-enable-push-btn"
+                onClick={async () => {
+                  playTapSound();
+                  const token = await registerFcmTokenForUser(activeAccountUid, {
+                    requestPermission: true,
+                  });
+                  if (token) {
+                    playSuccessSound();
+                    showToast('Push notifications enabled for this device.');
+                  } else {
+                    showToast('Using in-app notifications on this device.');
+                  }
+                }}
+                className="flex-1 min-w-[140px] min-h-[40px] px-3 py-2 rounded-xl neu-btn text-[#18243A] dark:text-[#EFF4FB] text-[11px] font-extrabold cursor-pointer"
+              >
+                Enable Push Alerts
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Help & Feedback / समस्या रिपोर्ट करें */}

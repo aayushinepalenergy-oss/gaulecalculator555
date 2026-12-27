@@ -644,9 +644,120 @@ export type UserNotificationType =
   | 'maintenance'
   | 'app_update'
   | 'service_info'
-  | 'account_notice';
+  | 'account_notice'
+  | 'new_version'
+  | 'new_feature'
+  | 'new_calculator'
+  | 'important_notice';
 
-export type NotificationDeliveryStatus = 'sent' | 'delivered' | 'read' | 'failed';
+export type UnifiedNotificationType =
+  // A. Support Chat
+  | 'support_reply'
+  | 'support_message_received'
+  | 'support_conversation_updated'
+  | 'support_resolved'
+  | 'support_status'
+  // B. Hisab & Reminders
+  | 'hisab_saved'
+  | 'hisab_updated'
+  | 'hisab_reminder'
+  | 'payment_reminder'
+  | 'due_date_reminder'
+  | 'pending_payment_reminder'
+  | 'invoice_created'
+  | 'invoice_updated'
+  // C. Cloud & Firebase
+  | 'cloud_sync_completed'
+  | 'cloud_sync_failed'
+  | 'internet_restored'
+  | 'pending_sync_operations'
+  | 'backup_completed'
+  | 'backup_failed'
+  | 'restore_completed'
+  | 'restore_failed'
+  | 'cloud_storage_warning'
+  // D. Security & Account
+  | 'new_device_login'
+  | 'google_login_alert'
+  | 'security_settings_changed'
+  | 'account_access_alert'
+  | 'account_suspended'
+  | 'account_reactivated'
+  | 'delete_data_status'
+  | 'data_deletion_completed'
+  // E. Official App & Admin
+  | 'new_version'
+  | 'new_feature'
+  | 'new_calculator'
+  | 'maintenance'
+  | 'important_notice'
+  | 'announcement'
+  // F. Daily Summary
+  | 'daily_summary';
+
+export type NotificationTargetModule =
+  | 'support_chat'
+  | 'milk_management'
+  | 'invoice_maker'
+  | 'hamro_pasal'
+  | 'bank_investment'
+  | 'byaj'
+  | 'khata'
+  | 'income_expense'
+  | 'tractor'
+  | 'gold_silver'
+  | 'car_booking'
+  | 'calendar'
+  | 'reminders'
+  | 'sync'
+  | 'backup'
+  | 'storage'
+  | 'devices'
+  | 'security'
+  | 'settings'
+  | 'tools'
+  | 'notebook'
+  | 'home';
+
+export type NotificationDeliveryStatus = 'pending' | 'sent' | 'delivered' | 'read' | 'failed';
+
+export interface UnifiedNotificationItem {
+  notificationId: string;
+  ownerUid: string;
+  title: string;
+  message: string;
+  type: UnifiedNotificationType;
+  createdAt: number;
+  readAt: number | null;
+  isRead: boolean;
+  relatedModule: NotificationTargetModule | string | null;
+  relatedRecordId: string | null;
+  conversationId: string | null;
+  deliveryStatus: NotificationDeliveryStatus;
+  expiryAt: number | null;
+  scheduledAt?: number | null;
+  dedupKey?: string;
+  source?: 'local' | 'user_cloud' | 'admin_broadcast' | 'fcm';
+  deleted?: boolean;
+}
+
+export interface UnifiedNotificationSettings {
+  masterEnabled: boolean;
+  supportReplyEnabled: boolean;
+  hisabRemindersEnabled: boolean;
+  paymentRemindersEnabled: boolean;
+  cloudSyncAlertsEnabled: boolean;
+  securityAlertsEnabled: boolean;
+  adminAnnouncementsEnabled: boolean;
+  dailySummaryEnabled: boolean;
+  dailySummaryTime: string; // HH:mm e.g. "20:00"
+  soundEnabled: boolean;
+  vibrationEnabled: boolean;
+  quietHoursEnabled: boolean;
+  quietHoursStart: string; // HH:mm e.g. "22:00"
+  quietHoursEnd: string;   // HH:mm e.g. "07:00"
+  previewEnabled: boolean;
+}
 
 export interface ManagedUserAccountRecord {
   uid: string;
@@ -722,11 +833,18 @@ export interface UserNotificationRecord {
   title: string;
   message: string;
   type: UserNotificationType;
-  targetType: 'single' | 'all';
+  targetType: 'single' | 'selected' | 'all';
   targetUid: string;
+  targetUids?: string[];
   targetEmail?: string;
   targetName?: string;
   deliveryStatus: NotificationDeliveryStatus;
+  relatedModule?: NotificationTargetModule | string | null;
+  relatedRecordId?: string | null;
+  conversationId?: string | null;
+  scheduledAt?: number | null;
+  expiresAt?: number | null;
+  readCount?: number;
   createdByUid: string;
   createdByEmail: string;
   createdAt: number;

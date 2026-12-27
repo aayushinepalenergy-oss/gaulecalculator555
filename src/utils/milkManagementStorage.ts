@@ -41,6 +41,7 @@ import {
   isRecordActiveInRecycleBin,
 } from './recycleBinEngine';
 import type { RecycleBinCascadeChild } from '../types';
+import { emitUnifiedNotification } from './unifiedNotifications';
 
 const KEYS = {
   CUSTOMERS: 'ghaule_milk_customers_v2',
@@ -489,6 +490,20 @@ export function saveDailyMilkRecord(
   }
 
   triggerBackgroundCloudSync();
+  if (!data.isNoMilk) {
+    emitUnifiedNotification({
+      ownerUid,
+      title: wasEdit ? 'Hisab Updated' : 'New Hisab Saved',
+      message: `${data.customerName}: ${data.totalMilk}L (रु ${data.totalAmount}) on ${data.bsDate}.`,
+      type: wasEdit ? 'hisab_updated' : 'hisab_saved',
+      relatedModule: 'milk_management',
+      relatedRecordId: data.customerId,
+      dedupKey: `milk_day_${data.customerId}_${data.date}`,
+      dedupWindowMs: 15_000,
+      triggerOsPush: false,
+      triggerAlertCue: false,
+    });
+  }
   return target;
 }
 
@@ -1383,10 +1398,10 @@ export function calculatePendingBalance(
   }
 
   for (const rec of sortedSuppliedRecords) {
-    const recAmt = Math.round(rec.totalAmount || 0);
+    const recAmt = Math.round((rec.totalAmount || 0) * 100) / 100;
     if (recAmt <= 0) continue;
-    if (payLeftAfterOpening >= recAmt) {
-      payLeftAfterOpening -= recAmt;
+    if (payLeftAfterOpening >= recAmt - 1e-6) {
+      payLeftAfterOpening = Math.max(0, payLeftAfterOpening - recAmt);
     } else {
       const unpaidPortion = recAmt - payLeftAfterOpening;
       payLeftAfterOpening = 0;
@@ -1401,7 +1416,7 @@ export function calculatePendingBalance(
     remainingBalance <= 0
       ? 0
       : unpaidRecordsDays > 0
-      ? Math.max(1, Math.round(unpaidRecordsDays))
+      ? Math.max(1, Math.ceil(unpaidRecordsDays - 1e-9))
       : 0;
 
   const pendingSinceDays =
@@ -1608,6 +1623,17 @@ export function saveMilkPayment(
   });
 
   triggerBackgroundCloudSync();
+  emitUnifiedNotification({
+    ownerUid,
+    title: 'Hisab Updated',
+    message: `Milk payment रु ${data.amount.toLocaleString()} received from ${data.customerName}.`,
+    type: 'hisab_updated',
+    relatedModule: 'milk_management',
+    relatedRecordId: data.customerId,
+    dedupKey: `milk_pay_${newPayment.id}`,
+    triggerOsPush: false,
+    triggerAlertCue: false,
+  });
   return { payment: newPayment, duplicateDetected: false };
 }
 
@@ -2425,6 +2451,19 @@ export function saveFinalBill(bill: MilkFinalBill): void {
   }
   localStorage.setItem(getStorageKey(KEYS.FINAL_BILLS), JSON.stringify(all));
   triggerBackgroundCloudSync();
+  const activeOwnerUid = authManager.getCurrentUser()?.uid || 'guest_local';
+  emitUnifiedNotification({
+    ownerUid: activeOwnerUid,
+    title: existingIdx >= 0 ? 'Invoice Updated' : 'Invoice Created',
+    message: `${bill.customerName} — Final Milk Bill (रु ${Number(bill.finalRemainingBalance || bill.totalMilkAmount || 0).toLocaleString()}).`,
+    type: existingIdx >= 0 ? 'invoice_updated' : 'invoice_created',
+    relatedModule: 'milk_management',
+    relatedRecordId: bill.customerId,
+    dedupKey: `milk_bill_${bill.id}`,
+    dedupWindowMs: 10_000,
+    triggerOsPush: false,
+    triggerAlertCue: false,
+  });
 }
 
 export function generateFinalEndBill(

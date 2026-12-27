@@ -3,10 +3,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef, useCallback, Suspense } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo, Suspense } from 'react';
 import { lazyWithRetry } from './utils/lazyWithRetry';
 import { Lock, Fingerprint, ShieldCheck, Wrench, Sparkles, RefreshCw } from 'lucide-react';
-import { Language, Currency, UserProfile, ToolCategory, ProtectedAppConfig } from './types';
+import {
+  Language,
+  Currency,
+  UserProfile,
+  ToolCategory,
+  ProtectedAppConfig,
+  UnifiedNotificationItem,
+  UserNotificationRecord,
+} from './types';
 import {
   setStoredLanguage,
   getStoredCurrency,
@@ -80,6 +88,28 @@ import {
   subscribeFeedbackLocalState,
   subscribeMyFeedbackTickets,
 } from './utils/feedbackService';
+import {
+  clearAllUnifiedNotifications,
+  deleteSingleUnifiedNotification,
+  emitUnifiedNotification,
+  flushPendingNotificationCloudOps,
+  getMergedUnifiedNotifications,
+  markAllUnifiedNotificationsRead,
+  markUnifiedNotificationRead,
+  maybeGenerateDailySummaryNotification,
+  subscribeNotificationStore,
+  subscribeUserCloudNotifications,
+} from './utils/unifiedNotifications';
+import {
+  subscribeBroadcastNotificationsForUser,
+  subscribeMyAccountGovernance,
+} from './utils/userGovernanceClient';
+import { notificationEngine } from './utils/notificationEngine';
+import {
+  registerFcmTokenForUser,
+  subscribeForegroundFcmMessages,
+  unregisterFcmTokenForUser,
+} from './firebase/fcmManager';
 import './utils/androidBridge';
 
 // Core tab & top calculator loaders (idle-preloaded after splash for instant first-tap opening)
@@ -130,6 +160,7 @@ const PasalMainView = lazyWithRetry(() => import('./hamroPasal/views/PasalMainVi
 const NotFoundView = lazyWithRetry(() => import('./views/NotFoundView').then((m) => ({ default: m.NotFoundView })));
 const PrivacyPolicyView = lazyWithRetry(() => import('./views/PrivacyPolicyView').then((m) => ({ default: m.PrivacyPolicyView })));
 const HelpFeedbackModal = lazyWithRetry(() => import('./components/support/HelpFeedbackModal').then((m) => ({ default: m.HelpFeedbackModal })));
+const UserNotificationsModal = lazyWithRetry(() => import('./components/UserNotificationsModal').then((m) => ({ default: m.UserNotificationsModal })));
 
 export default function App() {
   const allowAdminPlatform = isAdminAccessEnabledInCurrentPlatform();
@@ -188,7 +219,13 @@ export default function App() {
   const [isLoginModalOpen, setIsLoginModalOpen] = useState<boolean>(false);
   const [isPrivacyModalOpen, setIsPrivacyModalOpen] = useState<boolean>(false);
   const [isFeedbackModalOpen, setIsFeedbackModalOpen] = useState<boolean>(false);
+  const [feedbackInitialTab, setFeedbackInitialTab] = useState<'submit' | 'tickets'>('submit');
+  const [feedbackInitialTicketId, setFeedbackInitialTicketId] = useState<string | null>(null);
   const [feedbackBadgeCount, setFeedbackBadgeCount] = useState<number>(0);
+  const [isNotificationsOpen, setIsNotificationsOpen] = useState<boolean>(false);
+  const [cloudUserNotifications, setCloudUserNotifications] = useState<UnifiedNotificationItem[]>([]);
+  const [adminBroadcasts, setAdminBroadcasts] = useState<UserNotificationRecord[]>([]);
+  const [notifTick, setNotifTick] = useState<number>(0);
   const [isDirectAdModalOpen, setIsDirectAdModalOpen] = useState<boolean>(false);
   const [isApkModalOpen, setIsApkModalOpen] = useState<boolean>(false);
   const [is3DModalOpen, setIs3DModalOpen] = useState<boolean>(false);
@@ -231,6 +268,7 @@ export default function App() {
   const performLogout = async () => {
     const active = authManager.getCurrentUser();
     if (active && !active.isGuest) {
+      await unregisterFcmTokenForUser(active.uid).catch(() => {});
       await authManager.logout();
       showToast(
         pick5(language, {
@@ -396,10 +434,44 @@ export default function App() {
       }
     });
 
+    let wasOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const handleOfflineEvent = () => {
+      wasOffline = true;
+    };
     const handleOnlineRecovery = () => {
       const current = authManager.getCurrentUser();
+      if (wasOffline) {
+        wasOffline = false;
+        emitUnifiedNotification({
+          ownerUid: current?.uid,
+          title: 'Internet Connection Restored',
+          message: 'Device is back online. Pending operations will sync automatically.',
+          type: 'internet_restored',
+          relatedModule: current && !current.isGuest ? 'sync' : 'home',
+          dedupKey: `internet_restored_${current?.uid || 'guest'}`,
+          dedupWindowMs: 5 * 60 * 1000,
+          suppressNativeBanner: true,
+        });
+      }
       void flushOfflineFeedbackQueue().catch(() => {});
+      if (current?.uid) {
+        void flushPendingNotificationCloudOps(current.uid).catch(() => {});
+      }
       if (current && !current.isGuest) {
+        const pendingBefore = syncEngine.getStatusSummary(current.uid).pending;
+        if (pendingBefore > 0) {
+          emitUnifiedNotification({
+            ownerUid: current.uid,
+            title: 'Pending Sync Operations',
+            message: `${pendingBefore} pending record(s) queued for cloud sync.`,
+            type: 'pending_sync_operations',
+            relatedModule: 'sync',
+            dedupKey: `pending_sync_${current.uid}`,
+            dedupWindowMs: 5 * 60 * 1000,
+            suppressNativeBanner: true,
+          });
+        }
+        void registerFcmTokenForUser(current.uid).catch(() => {});
         void resumePendingAccountDeletionIfAny(current.uid).catch(() => {});
         void keyEscrowManager
           .publishCurrentDevicePublicKey(current.uid)
@@ -410,6 +482,7 @@ export default function App() {
         void cloudBackupManager.maybeRunAutomaticBackup(current.uid, 'auto_24h').catch(() => {});
       }
     };
+    window.addEventListener('offline', handleOfflineEvent);
     window.addEventListener('online', handleOnlineRecovery);
 
     const unsubRole = adminRoleManager.subscribe(() => {
@@ -423,9 +496,14 @@ export default function App() {
         const current = authManager.getCurrentUser();
         runScheduledDailyMilkAutoAdd();
         runScheduledByajAutoAdd();
+        notificationEngine.processDueReminders(current?.uid);
+        maybeGenerateDailySummaryNotification(current?.uid);
         void autoPurgeExpiredRecycleBin(current?.uid);
         if (typeof navigator === 'undefined' || navigator.onLine !== false) {
           void flushOfflineFeedbackQueue().catch(() => {});
+          if (current?.uid) {
+            void flushPendingNotificationCloudOps(current.uid).catch(() => {});
+          }
         }
         if (current && !current.isGuest && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
           void authManager.applyOperationalHeartbeat(current).catch(() => {});
@@ -455,6 +533,8 @@ export default function App() {
       runScheduledDailyMilkAutoAdd();
       runScheduledByajAutoAdd();
       const current = authManager.getCurrentUser();
+      notificationEngine.processDueReminders(current?.uid);
+      maybeGenerateDailySummaryNotification(current?.uid);
       const saveData = Boolean((navigator as any)?.connection?.saveData);
       if (
         current &&
@@ -475,6 +555,7 @@ export default function App() {
       clearInterval(milkAutoAddInterval);
       stopPerfMonitoring();
       window.removeEventListener('error', onWindowCrash);
+      window.removeEventListener('offline', handleOfflineEvent);
       window.removeEventListener('online', handleOnlineRecovery);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       unsubConfig();
@@ -546,6 +627,93 @@ export default function App() {
       unsubLive();
     };
   }, [user?.uid]);
+
+  // Unified Notifications: subscribe local store, per-user cloud subcollection, broadcasts, FCM, & reminders
+  const lastGovStatusRef = useRef<string | null>(null);
+  useEffect(() => {
+    const uid = user?.uid || 'guest_local';
+    notificationEngine.processDueReminders(uid);
+    maybeGenerateDailySummaryNotification(uid);
+
+    const unsubStore = subscribeNotificationStore(() => {
+      setNotifTick((t) => t + 1);
+    });
+    const unsubCloud = subscribeUserCloudNotifications(uid, setCloudUserNotifications);
+    const unsubBroadcasts = subscribeBroadcastNotificationsForUser(uid, setAdminBroadcasts);
+
+    let unsubGov = () => {};
+    let unsubFcm = () => {};
+    if (user && !user.isGuest) {
+      void flushPendingNotificationCloudOps(uid).catch(() => {});
+      void registerFcmTokenForUser(uid).catch(() => {});
+      unsubFcm = subscribeForegroundFcmMessages(uid);
+      unsubGov = subscribeMyAccountGovernance(uid, (gov) => {
+        const prev = lastGovStatusRef.current;
+        lastGovStatusRef.current = gov.accountStatus;
+        if (prev && prev !== gov.accountStatus) {
+          if (gov.accountStatus === 'suspended' || gov.accountStatus === 'blocked') {
+            emitUnifiedNotification({
+              notificationId: `gov_status_${uid}_${gov.accountStatus}`,
+              ownerUid: uid,
+              title: gov.accountStatus === 'blocked' ? 'Account Access Alert' : 'Account Suspended',
+              message: gov.accountStatusReason || `Your account status changed to ${gov.accountStatus}.`,
+              type: 'account_suspended',
+              relatedModule: 'security',
+              dedupKey: `gov_status_${uid}_${gov.accountStatus}`,
+              dedupWindowMs: 60_000,
+            });
+          } else if (gov.accountStatus === 'active' && (prev === 'suspended' || prev === 'blocked')) {
+            emitUnifiedNotification({
+              notificationId: `gov_status_${uid}_reactivated_${Date.now()}`,
+              ownerUid: uid,
+              title: 'Account Reactivated',
+              message: 'Your account access has been restored and reactivated.',
+              type: 'account_reactivated',
+              relatedModule: 'security',
+              dedupKey: `gov_status_${uid}_reactivated`,
+              dedupWindowMs: 60_000,
+            });
+          }
+        }
+      });
+    } else {
+      lastGovStatusRef.current = null;
+    }
+
+    return () => {
+      unsubStore();
+      unsubCloud();
+      unsubBroadcasts();
+      unsubGov();
+      unsubFcm();
+    };
+  }, [user?.uid, user?.isGuest]);
+
+  const unifiedNotifications = useMemo(
+    () => getMergedUnifiedNotifications(user?.uid, cloudUserNotifications, adminBroadcasts),
+    [user?.uid, cloudUserNotifications, adminBroadcasts, notifTick]
+  );
+
+  const unreadNotificationCount = useMemo(
+    () => unifiedNotifications.filter((n) => !n.isRead).length,
+    [unifiedNotifications]
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const deepTicket = params.get('notification_ticket');
+      const openNotifs = params.get('open_notifications');
+      if (deepTicket) {
+        setFeedbackInitialTab('tickets');
+        setFeedbackInitialTicketId(deepTicket);
+        setIsFeedbackModalOpen(true);
+      } else if (openNotifs === '1') {
+        setIsNotificationsOpen(true);
+      }
+    } catch {}
+  }, []);
 
   // Persist current tool/view and navigation history across temporary interruptions
   useEffect(() => {
@@ -644,7 +812,8 @@ export default function App() {
         setShowWelcomeSplash(false);
         return true;
       }
-      if (isFeedbackModalOpen) { setIsFeedbackModalOpen(false); return true; }
+      if (isNotificationsOpen) { setIsNotificationsOpen(false); return true; }
+      if (isFeedbackModalOpen) { setIsFeedbackModalOpen(false); setFeedbackInitialTicketId(null); return true; }
       if (isPrivacyModalOpen) { setIsPrivacyModalOpen(false); return true; }
       if (isDirectAdModalOpen) { setIsDirectAdModalOpen(false); return true; }
       if (isSyncStatusOpen) { setIsSyncStatusOpen(false); return true; }
@@ -918,6 +1087,102 @@ export default function App() {
     }, 3000);
   }, []);
 
+  const handleOpenUnifiedNotification = useCallback(
+    (item: UnifiedNotificationItem) => {
+      void markUnifiedNotificationRead(item.notificationId, user?.uid);
+      setIsNotificationsOpen(false);
+
+      const mod = item.relatedModule;
+      switch (mod) {
+        case 'support_chat': {
+          const ticketId = item.conversationId || item.relatedRecordId || null;
+          setFeedbackInitialTab('tickets');
+          setFeedbackInitialTicketId(ticketId);
+          setIsFeedbackModalOpen(true);
+          return;
+        }
+        case 'reminders':
+          setIsRemindersOpen(true);
+          return;
+        case 'sync':
+          setIsSyncStatusOpen(true);
+          return;
+        case 'backup':
+          navigateTo('backup_restore');
+          return;
+        case 'storage':
+          navigateTo('storage_monitor');
+          return;
+        case 'devices':
+          navigateTo('connected_devices');
+          return;
+        case 'settings':
+          navigateTo('settings');
+          return;
+        case 'security':
+          if (item.type === 'new_device_login' || item.type === 'account_access_alert') {
+            navigateTo('connected_devices');
+          } else if (item.type === 'security_settings_changed') {
+            navigateTo('settings');
+          } else if (user && !user.isGuest) {
+            setIsProfileModalOpen(true);
+          } else {
+            navigateTo('settings');
+          }
+          return;
+        case 'milk_management':
+          navigateTo('notebook_dudh');
+          return;
+        case 'car_booking':
+          navigateTo('notebook_car');
+          return;
+        case 'hamro_pasal':
+          if (appConfig.features.disableHamroPasal) {
+            showToast('Hamro Pasal is temporarily disabled by Admin.');
+            return;
+          }
+          navigateTo('hamro_pasal');
+          return;
+        case 'byaj':
+          handleSelectTool('byaj');
+          return;
+        case 'tractor':
+          handleSelectTool('khet-jotai');
+          return;
+        case 'gold_silver':
+          handleSelectTool('gold-silver');
+          return;
+        case 'calendar':
+          handleSelectTool('nepali-patro');
+          return;
+        case 'khata':
+          handleSelectTool('smart-khata');
+          return;
+        case 'invoice_maker':
+          handleSelectTool('shop-billing');
+          return;
+        case 'bank_investment':
+          handleSelectTool('emi');
+          return;
+        case 'income_expense':
+        case 'notebook':
+          navigateTo('notebook');
+          return;
+        case 'tools':
+          navigateTo('tools');
+          return;
+        case 'home':
+        default:
+          if (item.relatedRecordId && !item.type.startsWith('announcement')) {
+            navigateTo('notebook');
+          } else {
+            navigateTo('home');
+          }
+      }
+    },
+    [user, appConfig.features.disableHamroPasal, showToast]
+  );
+
   // 100% Pure Offline Interface — Zero Login / Zero Cloud / Zero Admin Blocking
   const isInsideTool = currentView.startsWith('tool_');
   const activeToolId = isInsideTool ? currentView.replace('tool_', '') : null;
@@ -1046,6 +1311,8 @@ export default function App() {
             }
           }}
           onOpenLoginModal={() => setIsLoginModalOpen(true)}
+          unreadNotificationCount={unreadNotificationCount}
+          onOpenNotifications={() => setIsNotificationsOpen(true)}
           />
         )}
 
@@ -1319,8 +1586,13 @@ export default function App() {
                 onCurrencyChange={handleCurrencyChange}
                 user={user}
                 onOpenPrivacyModal={() => setIsPrivacyModalOpen(true)}
-                onOpenFeedbackModal={() => setIsFeedbackModalOpen(true)}
+                onOpenFeedbackModal={() => {
+                  setFeedbackInitialTab('submit');
+                  setFeedbackInitialTicketId(null);
+                  setIsFeedbackModalOpen(true);
+                }}
                 feedbackBadgeCount={feedbackBadgeCount}
+                onOpenReminders={() => setIsRemindersOpen(true)}
                 onOpenDirectAdModal={isAuthorizedAdminUser ? () => setIsDirectAdModalOpen(true) : undefined}
                 onOpenProfileModal={() => setIsProfileModalOpen(true)}
                 onOpenLoginModal={() => setIsLoginModalOpen(true)}
@@ -1639,7 +1911,11 @@ export default function App() {
               onOpenLoginModal={() => setIsLoginModalOpen(true)}
               onLogout={handleLogout}
               onOpenPrivacyModal={() => setIsPrivacyModalOpen(true)}
-              onOpenFeedbackModal={() => setIsFeedbackModalOpen(true)}
+              onOpenFeedbackModal={() => {
+                setFeedbackInitialTab('submit');
+                setFeedbackInitialTicketId(null);
+                setIsFeedbackModalOpen(true);
+              }}
               feedbackBadgeCount={feedbackBadgeCount}
               onOpenDirectAdModal={isAuthorizedAdminUser ? () => setIsDirectAdModalOpen(true) : undefined}
               onOpenAdminPanel={isAuthorizedAdminUser ? openAdminPanel : undefined}
@@ -1692,7 +1968,11 @@ export default function App() {
               onOpenLoginModal={() => setIsLoginModalOpen(true)}
               onLogout={handleLogout}
               onOpenAdminPanel={isAuthorizedAdminUser ? openAdminPanel : undefined}
-              onOpenFeedbackModal={() => setIsFeedbackModalOpen(true)}
+              onOpenFeedbackModal={() => {
+                setFeedbackInitialTab('submit');
+                setFeedbackInitialTicketId(null);
+                setIsFeedbackModalOpen(true);
+              }}
               feedbackBadgeCount={feedbackBadgeCount}
             />
           )}
@@ -1737,13 +2017,45 @@ export default function App() {
             />
           )}
 
+          {/* Unified Notifications Screen */}
+          {isNotificationsOpen && (
+            <UserNotificationsModal
+              isOpen={isNotificationsOpen}
+              onClose={() => setIsNotificationsOpen(false)}
+              language={language}
+              notifications={unifiedNotifications}
+              onOpenNotification={handleOpenUnifiedNotification}
+              onMarkAllRead={() => {
+                void markAllUnifiedNotificationsRead(
+                  unifiedNotifications.map((n) => n.notificationId),
+                  user?.uid
+                );
+              }}
+              onClearAll={() => {
+                void clearAllUnifiedNotifications(
+                  unifiedNotifications.map((n) => n.notificationId),
+                  user?.uid
+                );
+                showToast('Notifications cleared.');
+              }}
+              onDeleteOne={(id) => {
+                void deleteSingleUnifiedNotification(id, user?.uid);
+              }}
+            />
+          )}
+
           {/* Help & Feedback / Support Ticket Modal */}
           {isFeedbackModalOpen && (
             <HelpFeedbackModal
               isOpen={isFeedbackModalOpen}
-              onClose={() => setIsFeedbackModalOpen(false)}
+              onClose={() => {
+                setIsFeedbackModalOpen(false);
+                setFeedbackInitialTicketId(null);
+              }}
               language={language}
               user={user}
+              initialTab={feedbackInitialTab}
+              initialTicketId={feedbackInitialTicketId}
               showToast={showToast}
             />
           )}

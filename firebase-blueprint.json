@@ -550,23 +550,80 @@
     },
     "UserNotification": {
       "title": "UserNotification",
-      "description": "Single-user or broadcast operational announcement created by Admin",
+      "description": "Single-user, selected-users, or broadcast operational announcement and support reply notice",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
         "title": { "type": "string" },
         "message": { "type": "string" },
-        "type": { "type": "string", "enum": ["announcement", "maintenance", "app_update", "service_info", "account_notice"] },
-        "targetType": { "type": "string", "enum": ["single", "all"] },
+        "type": {
+          "type": "string",
+          "enum": [
+            "announcement",
+            "maintenance",
+            "app_update",
+            "service_info",
+            "account_notice",
+            "new_version",
+            "new_feature",
+            "new_calculator",
+            "important_notice"
+          ]
+        },
+        "targetType": { "type": "string", "enum": ["single", "selected", "all"] },
         "targetUid": { "type": "string" },
+        "targetUids": { "type": "array", "items": { "type": "string" } },
         "targetEmail": { "type": "string" },
         "targetName": { "type": "string" },
-        "deliveryStatus": { "type": "string", "enum": ["sent", "delivered", "read", "failed"] },
+        "relatedModule": { "type": ["string", "null"] },
+        "relatedRecordId": { "type": ["string", "null"] },
+        "conversationId": { "type": ["string", "null"] },
+        "scheduledAt": { "type": ["number", "null"] },
+        "expiresAt": { "type": ["number", "null"] },
+        "deliveryStatus": { "type": "string", "enum": ["pending", "sent", "delivered", "read", "failed"] },
         "createdByUid": { "type": "string" },
         "createdByEmail": { "type": "string" },
         "createdAt": { "type": "number" }
       },
       "required": ["id", "title", "message", "type", "targetType", "targetUid", "deliveryStatus", "createdByUid", "createdByEmail", "createdAt"]
+    },
+    "UserUnifiedNotification": {
+      "title": "UserUnifiedNotification",
+      "description": "User-isolated unified notification item under users/{uid}/notifications/{notificationId}",
+      "type": "object",
+      "properties": {
+        "notificationId": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "type": { "type": "string" },
+        "createdAt": { "type": "number" },
+        "readAt": { "type": ["number", "null"] },
+        "isRead": { "type": "boolean" },
+        "relatedModule": { "type": ["string", "null"] },
+        "relatedRecordId": { "type": ["string", "null"] },
+        "conversationId": { "type": ["string", "null"] },
+        "deliveryStatus": { "type": "string", "enum": ["pending", "sent", "delivered", "read", "failed"] },
+        "expiryAt": { "type": ["number", "null"] },
+        "scheduledAt": { "type": ["number", "null"] },
+        "dedupKey": { "type": "string" },
+        "source": { "type": "string" },
+        "deleted": { "type": "boolean" }
+      },
+      "required": ["notificationId", "ownerUid", "title", "message", "type", "createdAt", "isRead", "deliveryStatus"]
+    },
+    "UserFcmToken": {
+      "title": "UserFcmToken",
+      "description": "User-isolated browser/device FCM push token under users/{uid}/fcmTokens/{tokenId}",
+      "type": "object",
+      "properties": {
+        "tokenId": { "type": "string" },
+        "token": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "platform": { "type": "string" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["tokenId", "token", "ownerUid", "platform", "updatedAt"]
     },
     "AdminAuditLog": {
       "title": "AdminAuditLog",
@@ -988,6 +1045,14 @@
     "/users/{userId}/auditLogs/{recordId}": {
       "schema": "UserDataRecord",
       "description": "User-isolated MDM audit logs"
+    },
+    "/users/{userId}/notifications/{notificationId}": {
+      "schema": "UserUnifiedNotification",
+      "description": "User-isolated unified inbox notifications (owner + verified Admin support reply write)"
+    },
+    "/users/{userId}/fcmTokens/{tokenId}": {
+      "schema": "UserFcmToken",
+      "description": "User-isolated FCM Web/App push token registrations"
     },
     "/permanentDeletionRegistry/{userId}/records/{recordId}": {
       "schema": "PermanentDeletionRegistryEntry",

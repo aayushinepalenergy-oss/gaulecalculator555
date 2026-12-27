@@ -408,14 +408,22 @@ export function renderGauleDoodhBillToCanvases(
       44,
       [
         {
-          text: `कुल दुध आपूर्ति (${summary.totalMilkSupplyDays} दिन • बिहान ${summary.morningMilk.labelEn} + बेलुका ${summary.eveningMilk.labelEn})`,
+          text:
+            summary.lossDeductionAmount > 0
+              ? `कुल नियमित दुध (${summary.totalMilkSupplyDays + summary.totalLossDays} दिन • बिहान ${summary.morningMilk.labelEn} + बेलुका ${summary.eveningMilk.labelEn})`
+              : `कुल दुध आपूर्ति (${summary.totalMilkSupplyDays} दिन • बिहान ${summary.morningMilk.labelEn} + बेलुका ${summary.eveningMilk.labelEn})`,
           width: summaryCols[0].width,
           bold: true,
         },
-        { text: summary.totalMilk.labelEn, width: summaryCols[1].width, align: 'right', bold: true },
+        {
+          text: summary.lossDeductionAmount > 0 ? summary.grossScheduledMilk.labelEn : summary.totalMilk.labelEn,
+          width: summaryCols[1].width,
+          align: 'right',
+          bold: true,
+        },
         { text: `रु ${rateVal}`, width: summaryCols[2].width, align: 'right' },
         {
-          text: `रु ${summary.totalMilkAmount.toLocaleString()}`,
+          text: `रु ${summary.grossScheduledMilkAmount.toLocaleString()}`,
           width: summaryCols[3].width,
           align: 'right',
           bold: true,
@@ -423,6 +431,44 @@ export function renderGauleDoodhBillToCanvases(
       ],
       false
     );
+    if (summary.lossDeductionAmount > 0) {
+      y = drawTableRow(
+        ctx,
+        y,
+        36,
+        [
+          { text: `दुध नभएको / अकाज कटौती (${summary.totalLossDays} दिन)`, width: summaryCols[0].width, color: '#92400e' },
+          { text: `- ${summary.lossMilk.labelEn}`, width: summaryCols[1].width, align: 'right', color: '#92400e' },
+          { text: '—', width: summaryCols[2].width, align: 'right', color: '#64748b' },
+          {
+            text: `- रु ${summary.lossDeductionAmount.toLocaleString()}`,
+            width: summaryCols[3].width,
+            align: 'right',
+            bold: true,
+            color: '#92400e',
+          },
+        ],
+        true
+      );
+      y = drawTableRow(
+        ctx,
+        y,
+        38,
+        [
+          { text: `पक्का दुध बिल रकम (आपूर्ति — ${summary.totalMilkSupplyDays} दिन)`, width: summaryCols[0].width, bold: true, color: '#1e3a8a' },
+          { text: summary.totalMilk.labelEn, width: summaryCols[1].width, align: 'right', bold: true, color: '#1e3a8a' },
+          { text: '—', width: summaryCols[2].width, align: 'right' },
+          {
+            text: `रु ${summary.totalMilkAmount.toLocaleString()}`,
+            width: summaryCols[3].width,
+            align: 'right',
+            bold: true,
+            color: '#1e3a8a',
+          },
+        ],
+        false
+      );
+    }
   } else {
     summary.rateBreakdown.forEach((rb, idx) => {
       y = drawTableRow(
@@ -477,8 +523,17 @@ export function renderGauleDoodhBillToCanvases(
   const ledgerRows: Array<{ label: string; value: string; bold?: boolean; color?: string; bg?: string }> = [
     {
       label: 'कुल दुध रकम (Total Milk Amount)',
-      value: `रु ${summary.totalMilkAmount.toLocaleString()}`,
+      value: `रु ${summary.grossScheduledMilkAmount.toLocaleString()}`,
     },
+    ...(summary.lossDeductionAmount > 0
+      ? [
+          {
+            label: `दुध नभएको / अकाज कटौती (${summary.totalLossDays} दिन)`,
+            value: `- रु ${summary.lossDeductionAmount.toLocaleString()}`,
+            color: '#92400e',
+          },
+        ]
+      : []),
     {
       label: 'अघिल्लो बाँकी बक्यौता (Previous Outstanding Balance)',
       value: `रु ${summary.previousOutstandingBalance.toLocaleString()}`,
@@ -751,13 +806,28 @@ export function buildGauleDoodhBillPrintHTML(
     summary.rateBreakdown.length <= 1
       ? `<tr>
           <td>
-            <strong>कुल दुध आपूर्ति (${summary.totalMilkSupplyDays} दिन)</strong><br/>
-            <span class="sub">बिहान: ${escapeHtml(summary.morningMilk.labelEn)} (${summary.morningSupplyDays} दिन) • बेलुका: ${escapeHtml(summary.eveningMilk.labelEn)} (${summary.eveningSupplyDays} दिन)</span>
+            <strong>${summary.lossDeductionAmount > 0 ? `कुल नियमित दुध (${summary.totalMilkSupplyDays + summary.totalLossDays} दिन)` : `कुल दुध आपूर्ति (${summary.totalMilkSupplyDays} दिन)`}</strong><br/>
+            <span class="sub">${summary.lossDeductionAmount > 0 ? `आपूर्ति: ${summary.totalMilkSupplyDays} दिन • अकाज: ${summary.totalLossDays} दिन • ` : ''}बिहान: ${escapeHtml(summary.morningMilk.labelEn)} (${summary.morningSupplyDays} दिन) • बेलुका: ${escapeHtml(summary.eveningMilk.labelEn)} (${summary.eveningSupplyDays} दिन)</span>
           </td>
-          <td class="num">${escapeHtml(summary.totalMilk.labelEn)}<br/><span class="sub">${escapeHtml(summary.totalMilk.labelNe)}</span></td>
+          <td class="num">${escapeHtml(summary.lossDeductionAmount > 0 ? summary.grossScheduledMilk.labelEn : summary.totalMilk.labelEn)}<br/><span class="sub">${escapeHtml(summary.lossDeductionAmount > 0 ? `आपूर्ति: ${summary.totalMilk.labelEn}` : summary.totalMilk.labelNe)}</span></td>
           <td class="num">रु ${summary.rateBreakdown[0]?.ratePerLtr ?? summary.primaryRatePerLtr}/L</td>
-          <td class="num"><strong>रु ${summary.totalMilkAmount.toLocaleString()}</strong></td>
-        </tr>`
+          <td class="num"><strong>रु ${summary.grossScheduledMilkAmount.toLocaleString()}</strong></td>
+        </tr>${
+          summary.lossDeductionAmount > 0
+            ? `<tr style="background:#fffbeb;">
+                <td style="color:#92400e;">दुध नभएको / अकाज कटौती (${summary.totalLossDays} दिन)</td>
+                <td class="num" style="color:#92400e;">- ${escapeHtml(summary.lossMilk.labelEn)}</td>
+                <td class="num">—</td>
+                <td class="num" style="color:#92400e;"><strong>- रु ${summary.lossDeductionAmount.toLocaleString()}</strong></td>
+              </tr>
+              <tr class="total-sub">
+                <td><strong>पक्का दुध बिल रकम (आपूर्ति — ${summary.totalMilkSupplyDays} दिन)</strong></td>
+                <td class="num"><strong>${escapeHtml(summary.totalMilk.labelEn)}</strong></td>
+                <td class="num">—</td>
+                <td class="num"><strong>रु ${summary.totalMilkAmount.toLocaleString()}</strong></td>
+              </tr>`
+            : ''
+        }`
       : summary.rateBreakdown
           .map(
             (rb) => `<tr>
@@ -891,7 +961,8 @@ export function buildGauleDoodhBillPrintHTML(
     <h4>२. हिसाब तथा बाँकी विवरण (Account Balance Summary)</h4>
     <table>
       <tbody>
-        <tr><td>कुल दुध रकम (Total Milk Amount)</td><td class="num"><strong>रु ${summary.totalMilkAmount.toLocaleString()}</strong></td></tr>
+        <tr><td>कुल दुध रकम (Total Milk Amount)${summary.lossDeductionAmount > 0 ? ` <span class="sub">(भुक्तानी र अकाज नघटाई जम्मा)</span>` : ''}</td><td class="num"><strong>रु ${summary.grossScheduledMilkAmount.toLocaleString()}</strong></td></tr>
+        ${summary.lossDeductionAmount > 0 ? `<tr style="background:#fffbeb;"><td style="color:#92400e;">दुध नभएको / अकाज कटौती (${summary.totalLossDays} दिन)</td><td class="num" style="color:#92400e;"><strong>- रु ${summary.lossDeductionAmount.toLocaleString()}</strong></td></tr>` : ''}
         <tr><td>अघिल्लो बाँकी बक्यौता (Previous Outstanding Balance)</td><td class="num"><strong>रु ${summary.previousOutstandingBalance.toLocaleString()}</strong></td></tr>
         ${summary.priorAdvanceCreditApplied > 0 ? `<tr><td>अघिल्लो एडभान्स समायोजन (Prior Advance Adjustment)</td><td class="num" style="color:#047857;"><strong>- रु ${summary.priorAdvanceCreditApplied.toLocaleString()}</strong></td></tr>` : ''}
         <tr><td>कुल भुक्तानी प्राप्त (Total Amount Paid)</td><td class="num" style="color:#047857;"><strong>- रु ${summary.totalAmountPaid.toLocaleString()}</strong></td></tr>

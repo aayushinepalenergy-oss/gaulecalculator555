@@ -897,6 +897,83 @@ async function runTests() {
     `Got hi=${durHi.text}, ne=${durNe.text}, en=${durEn.text}`
   );
 
+  // -----------------------------------------------------------
+  // 12.4 Partial payment less than 1 full day (Rs 80 out of Rs 1080 @ Rs 90/day) keeps 12 pending days
+  // -----------------------------------------------------------
+  const partialStart = shiftToday(-11);
+  const partialCust = storage.saveMilkCustomer({
+    name: 'Partial Day Customer',
+    address: 'Ward 2',
+    mobile: '9800000222',
+    startDate: partialStart.iso,
+    startBsDate: partialStart.bsStr,
+    startBsYear: partialStart.bs.year,
+    startBsMonth: partialStart.bs.month,
+    startBsDay: partialStart.bs.day,
+    morningMilk: 1,
+    eveningMilk: 0,
+    milkRate: 90,
+    status: 'active',
+  });
+  for (let offset = -11; offset <= 0; offset++) {
+    const dayInfo = shiftToday(offset);
+    storage.saveDailyMilkRecord({
+      customerId: partialCust.id,
+      customerName: partialCust.name,
+      date: dayInfo.iso,
+      bsDate: dayInfo.bsStr,
+      bsYear: dayInfo.bs.year,
+      bsMonth: dayInfo.bs.month,
+      bsDay: dayInfo.bs.day,
+      morningMilk: 1,
+      eveningMilk: 0,
+      totalMilk: 1,
+      ratePerLtr: 90,
+      totalAmount: 90,
+      isNoMilk: false,
+    });
+  }
+
+  storage.saveMilkPayment({
+    customerId: partialCust.id,
+    customerName: partialCust.name,
+    date: shiftToday(0).iso,
+    bsDate: shiftToday(0).bsStr,
+    amount: 80,
+    paymentType: 'partial',
+    paymentMethod: 'cash',
+    remainingBalanceAfter: 1000,
+  });
+
+  const after80 = storage.calculatePendingBalance(partialCust);
+  check(
+    '12.4a Paying Rs 80 out of Rs 1080 (12 days @ Rs 90/day) keeps pendingDays === 12 and remainingBalance === 1000',
+    after80.pendingDays === 12 &&
+      after80.pendingSinceDays === 12 &&
+      after80.remainingBalance === 1000,
+    `Got pendingDays=${after80.pendingDays}, pendingSince=${after80.pendingSinceDays}, rem=${after80.remainingBalance}`
+  );
+
+  storage.saveMilkPayment({
+    customerId: partialCust.id,
+    customerName: partialCust.name,
+    date: shiftToday(0).iso,
+    bsDate: shiftToday(0).bsStr,
+    amount: 10,
+    paymentType: 'partial',
+    paymentMethod: 'cash',
+    remainingBalanceAfter: 990,
+  });
+
+  const after90 = storage.calculatePendingBalance(partialCust);
+  check(
+    '12.4b Paying full 1st day (Rs 90 total out of Rs 1080) reduces pendingDays === 11 and remainingBalance === 990',
+    after90.pendingDays === 11 &&
+      after90.pendingSinceDays === 11 &&
+      after90.remainingBalance === 990,
+    `Got pendingDays=${after90.pendingDays}, pendingSince=${after90.pendingSinceDays}, rem=${after90.remainingBalance}`
+  );
+
   console.log(`\n=== SUMMARY: ${passed} PASSED, ${failed} FAILED ===`);
   process.exit(failed > 0 ? 1 : 0);
 }

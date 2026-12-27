@@ -67,6 +67,7 @@ interface HelpFeedbackModalProps {
   language: Language;
   user: UserProfile | null;
   initialTab?: 'submit' | 'tickets';
+  initialTicketId?: string | null;
   showToast: (msg: string) => void;
 }
 
@@ -76,6 +77,7 @@ export const HelpFeedbackModal: React.FC<HelpFeedbackModalProps> = ({
   language,
   user,
   initialTab = 'submit',
+  initialTicketId = null,
   showToast,
 }) => {
   const p = (en: string, hi: string, bho: string, mai: string, ne: string) =>
@@ -110,10 +112,18 @@ export const HelpFeedbackModal: React.FC<HelpFeedbackModalProps> = ({
     typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
   );
 
+  const [ticketsLoadedOnce, setTicketsLoadedOnce] = useState(false);
+
   useEffect(() => {
-    if (!isOpen) return;
-    setActiveTab(initialTab);
-  }, [isOpen, initialTab]);
+    if (!isOpen) {
+      setTicketsLoadedOnce(false);
+      return;
+    }
+    setActiveTab(initialTicketId ? 'tickets' : initialTab);
+    if (initialTicketId) {
+      setSelectedTicketId(initialTicketId);
+    }
+  }, [isOpen, initialTab, initialTicketId]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -126,6 +136,7 @@ export const HelpFeedbackModal: React.FC<HelpFeedbackModalProps> = ({
     const unsubLocal = subscribeFeedbackLocalState(refreshQueues);
     const unsubRemote = subscribeMyFeedbackTickets((list) => {
       setTickets(list);
+      setTicketsLoadedOnce(true);
     }, user?.uid);
 
     if (isFeedbackOnline() && (getOfflineFeedbackQueue().length > 0 || getOfflineFollowUpQueue().length > 0)) {
@@ -142,6 +153,17 @@ export const HelpFeedbackModal: React.FC<HelpFeedbackModalProps> = ({
     () => tickets.find((t) => t.ticketId === selectedTicketId) || null,
     [tickets, selectedTicketId]
   );
+
+  useEffect(() => {
+    if (!isOpen || !initialTicketId || !ticketsLoadedOnce) return;
+    if (selectedTicketId === initialTicketId && !selectedTicket) {
+      const queuedMatch = queuedTickets.some((q) => q.ticketId === initialTicketId);
+      if (!queuedMatch) {
+        setSelectedTicketId(null);
+        showToast('This support conversation is no longer available.');
+      }
+    }
+  }, [isOpen, initialTicketId, ticketsLoadedOnce, selectedTicketId, selectedTicket, queuedTickets, showToast]);
 
   useEffect(() => {
     if (selectedTicket && selectedTicket.unreadByUser) {

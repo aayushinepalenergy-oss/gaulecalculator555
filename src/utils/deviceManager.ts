@@ -18,6 +18,7 @@ import { auth, db, functions } from '../firebase/config';
 import { DeviceLimitConflictState, DeviceRegistration } from './mdmTypes';
 import { offlineRoomDb } from './offlineRoomDb';
 import { securityAuditLogger } from './securityAuditLogger';
+import { emitUnifiedNotification } from './unifiedNotifications';
 
 export const MAX_ACTIVE_DEVICES_PER_ACCOUNT = 5;
 
@@ -228,6 +229,9 @@ export async function registerCurrentDeviceWithServer(
   }
 
   try {
+    const previousDeviceIds = new Set(
+      offlineRoomDb.getDeviceListForUid(uid).map((d) => d.deviceId)
+    );
     const res = await transport.registerUserDevice({
       deviceId: currentDevice.deviceId,
       platform: currentDevice.platform,
@@ -254,6 +258,15 @@ export async function registerCurrentDeviceWithServer(
       if (conflict.activeDevices.length > 0) {
         offlineRoomDb.saveDeviceListForUid(uid, conflict.activeDevices);
       }
+      emitUnifiedNotification({
+        ownerUid: uid,
+        title: 'Account Access Alert',
+        message: conflict.message || 'Maximum active devices reached for this account.',
+        type: 'account_access_alert',
+        relatedModule: 'devices',
+        dedupKey: `device_limit_${uid}`,
+        dedupWindowMs: 300_000,
+      });
       notifyDeviceListeners();
       return {
         ok: false,
@@ -287,6 +300,18 @@ export async function registerCurrentDeviceWithServer(
         ];
 
     offlineRoomDb.saveDeviceListForUid(uid, activeList);
+    if (!previousDeviceIds.has(currentDevice.deviceId)) {
+      emitUnifiedNotification({
+        ownerUid: uid,
+        title: 'New Device Login',
+        message: `${friendlyName || currentDevice.deviceLabel} registered with your account.`,
+        type: 'new_device_login',
+        relatedModule: 'devices',
+        dedupKey: `new_device_${uid}_${currentDevice.deviceId}`,
+        dedupWindowMs: 3_600_000,
+        triggerOsPush: false,
+      });
+    }
     notifyDeviceListeners();
 
     return {
@@ -310,6 +335,15 @@ export async function registerCurrentDeviceWithServer(
         uid,
         list.map((d) => (d.deviceId === revokedReg.deviceId ? revokedReg : d))
       );
+      emitUnifiedNotification({
+        ownerUid: uid,
+        title: 'Account Access Alert',
+        message: 'This device was revoked from your Google Account.',
+        type: 'account_access_alert',
+        relatedModule: 'devices',
+        dedupKey: `device_revoked_${uid}_${currentDevice.deviceId}`,
+        dedupWindowMs: 300_000,
+      });
       notifyDeviceListeners();
       return {
         ok: false,

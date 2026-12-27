@@ -22,6 +22,7 @@ import path from 'node:path';
 import { getApps, getApp, initializeApp, App } from 'firebase-admin/app';
 import { getFirestore, Firestore } from 'firebase-admin/firestore';
 import { getStorage } from 'firebase-admin/storage';
+import { getMessaging } from 'firebase-admin/messaging';
 import {
   requireSuperAdmin,
   verifyFirebaseIdToken,
@@ -184,7 +185,52 @@ const defaultFeedbackAdapter: FeedbackPersistenceAdapter = {
     await getAdminFirestore().collection('feedback_tickets').doc(ticketId).delete();
   },
   async createUserNotification(notif) {
-    await getAdminFirestore().collection('user_notifications').doc(notif.id).set(notif);
+    const db = getAdminFirestore();
+    await db.collection('user_notifications').doc(notif.id).set(notif);
+    if (notif.targetUid && notif.targetUid !== 'ALL') {
+      await db
+        .collection('users')
+        .doc(notif.targetUid)
+        .collection('notifications')
+        .doc(notif.id)
+        .set({
+          notificationId: notif.id,
+          ownerUid: notif.targetUid,
+          title: notif.title,
+          message: notif.message,
+          type: notif.relatedModule === 'support_chat' ? (notif.title.includes('Resolved') ? 'support_resolved' : 'support_reply') : notif.type,
+          createdAt: notif.createdAt,
+          readAt: null,
+          isRead: false,
+          relatedModule: notif.relatedModule ?? null,
+          relatedRecordId: notif.relatedRecordId ?? null,
+          conversationId: notif.conversationId ?? null,
+          deliveryStatus: 'sent',
+          expiryAt: null,
+        })
+        .catch(() => {});
+
+      try {
+        const tokenSnap = await db.collection('users').doc(notif.targetUid).collection('fcmTokens').get();
+        const tokens = tokenSnap.docs.map((d) => String(d.data()?.token || d.id || '').trim()).filter(Boolean);
+        if (tokens.length > 0) {
+          await getMessaging(getAdminApp()).sendEachForMulticast({
+            tokens,
+            notification: {
+              title: notif.title,
+              body: notif.message.slice(0, 180),
+            },
+            data: {
+              notificationId: notif.id,
+              relatedModule: String(notif.relatedModule || 'support_chat'),
+              conversationId: String(notif.conversationId || ''),
+            },
+          });
+        }
+      } catch {
+        // Non-fatal if FCM IAM is unavailable or tokens expired
+      }
+    }
   },
   async appendAdminAuditLog(entry) {
     await getAdminFirestore().collection('admin_audit_logs').doc(entry.id).set(entry);
@@ -424,6 +470,14 @@ feedbackUserRouter.post('/:ticketId/follow-up', async (req: Request, res: Respon
     }
 
     const nowMs = Date.now();
+    const isDupFollowUp = (existing.conversationHistory || []).some(
+      (m) => m.senderRole === 'user' && m.message === message && nowMs - m.createdAt < 5000
+    );
+    if (isDupFollowUp) {
+      res.json({ success: true, data: { ticket: existing } });
+      return;
+    }
+
     const msgEntry: FeedbackConversationMessage = {
       id: `msg_${nowMs}_${crypto.randomBytes(3).toString('hex')}`,
       senderRole: 'user',
@@ -595,13 +649,19 @@ feedbackAdminRouter.post('/:ticketId/reply', async (req: Request, res: Response)
     await getAdapter()
       .createUserNotification({
         id: notifId,
-        title: `Support Reply (${ticketId})`,
+        title:
+          nextStatus === 'resolved'
+            ? `Support Resolved (${ticketId})`
+            : `Support Reply (${ticketId})`,
         message: replyMessage.slice(0, 1800),
         type: 'service_info',
         targetType: 'single',
         targetUid: existing.ownerUid,
         targetEmail: existing.userEmail || undefined,
         targetName: existing.userName || undefined,
+        relatedModule: 'support_chat',
+        relatedRecordId: ticketId,
+        conversationId: ticketId,
         deliveryStatus: 'sent',
         createdByUid: String(adminActor.uid || 'admin'),
         createdByEmail: SUPER_ADMIN_EMAIL,
@@ -661,6 +721,27 @@ feedbackAdminRouter.patch('/:ticketId/status', async (req: Request, res: Respons
       updatedAt: nowMs,
     };
     await getAdapter().saveTicket(updated);
+    if (nextStatus === 'resolved') {
+      await getAdapter()
+        .createUserNotification({
+          id: `fb_res_${ticketId}_${nowMs}`,
+          title: `Support Resolved (${ticketId})`,
+          message: 'Your support request has been marked as resolved by GAULE Support.',
+          type: 'service_info',
+          targetType: 'single',
+          targetUid: existing.ownerUid,
+          targetEmail: existing.userEmail || undefined,
+          targetName: existing.userName || undefined,
+          relatedModule: 'support_chat',
+          relatedRecordId: ticketId,
+          conversationId: ticketId,
+          deliveryStatus: 'sent',
+          createdByUid: String(adminActor.uid || 'admin'),
+          createdByEmail: SUPER_ADMIN_EMAIL,
+          createdAt: nowMs,
+        })
+        .catch(() => {});
+    }
     await getAdapter()
       .appendAdminAuditLog({
         id: `adm_fb_stat_${nowMs}_${crypto.randomBytes(3).toString('hex')}`,

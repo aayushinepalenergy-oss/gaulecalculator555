@@ -2209,6 +2209,57 @@ export const AdvancedMilkManager: React.FC<AdvancedMilkManagerProps> = ({
             ? balanceBreakdown.pendingDays
             : balanceBreakdown.pendingSinceDays;
 
+        const suppliedDailyRecords = custDaily.filter(
+          (r) => !r.isNoMilk && ((r.totalAmount || 0) > 0 || (r.totalMilk || 0) > 0)
+        );
+        const totalSuppliedDays = suppliedDailyRecords.length;
+        const totalSuppliedMilkLtr =
+          Math.round(suppliedDailyRecords.reduce((sum, r) => sum + (r.totalMilk || 0), 0) * 100) / 100;
+
+        const suppliedDateSet = new Set(
+          suppliedDailyRecords.map((r) => r.date.slice(0, 10)).filter(Boolean)
+        );
+        const startIso = selectedCustomer.startDate ? selectedCustomer.startDate.slice(0, 10) : '';
+        const noMilkDateSet = new Set<string>();
+        custDaily.forEach((r) => {
+          if (r.isNoMilk && r.date) {
+            const dIso = r.date.slice(0, 10);
+            if (dIso <= todayIso && !suppliedDateSet.has(dIso)) {
+              noMilkDateSet.add(dIso);
+            }
+          }
+        });
+        noMilkDays.forEach((n) => {
+          if (n.customerId === selectedCustomer.id && n.isoDate) {
+            const dIso = n.isoDate.slice(0, 10);
+            if (dIso <= todayIso && (!startIso || dIso >= startIso) && !suppliedDateSet.has(dIso)) {
+              noMilkDateSet.add(dIso);
+            }
+          }
+        });
+        const noMilkDaysCount = noMilkDateSet.size;
+        let noMilkDeductedAmount = 0;
+        noMilkDateSet.forEach((dIso) => {
+          const r = getEffectiveRatesForDate(selectedCustomer, dIso);
+          noMilkDeductedAmount += Math.round(
+            (selectedCustomer.morningMilk || 0) * r.morningRate +
+              (selectedCustomer.eveningMilk || 0) * r.eveningRate
+          );
+        });
+
+        const suppliedBillAmount = Math.max(0, profileTotalBilled - balanceBreakdown.totalPriorBalance);
+        const grossRegularMilkAmount = suppliedBillAmount + noMilkDeductedAmount;
+        const grossCalendarDays = totalSuppliedDays + noMilkDaysCount;
+
+        const todayRecord = custDaily.find((r) => r.date === todayIso);
+        const todayRates = getEffectiveRatesForDate(selectedCustomer, todayIso);
+        const scheduledDailyLtr =
+          Math.round(((selectedCustomer.morningMilk || 0) + (selectedCustomer.eveningMilk || 0)) * 100) / 100;
+        const scheduledDailyAmt = Math.round(
+          (selectedCustomer.morningMilk || 0) * todayRates.morningRate +
+            (selectedCustomer.eveningMilk || 0) * todayRates.eveningRate
+        );
+
         const custPaymentsSorted = [...custPaymentsForProfile].sort(
           (a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt
         );
@@ -2277,6 +2328,129 @@ export const AdvancedMilkManager: React.FC<AdvancedMilkManagerProps> = ({
 
               {/* Scrollable Profile Content */}
               <div className="p-4 overflow-y-auto space-y-3.5">
+
+                {/* Always-Visible Total Bill, Akaaj (No Milk), Paid & Remaining Summary */}
+                <div className="rounded-xl bg-[#12316B] dark:bg-[#0F1B33] border border-[#0E2654] dark:border-[#1E325C] text-white p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-[#93C5FD]">
+                      कुल हिसाब सारांश (Account Summary)
+                    </span>
+                    {todayRecord ? (
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-md tabular-nums ${
+                          todayRecord.isNoMilk
+                            ? 'bg-rose-500/25 text-rose-200 border border-rose-400/30'
+                            : 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/30'
+                        }`}
+                      >
+                        {todayRecord.isNoMilk
+                          ? 'आज: दूध गएन (अकाज)'
+                          : `आज: ${todayRecord.totalMilk} L (रु ${Math.round(todayRecord.totalAmount || 0).toLocaleString()})`}
+                      </span>
+                    ) : selectedCustomer.status === 'active' && scheduledDailyLtr > 0 ? (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-white/10 text-[#DBEAFE] border border-white/15 tabular-nums">
+                        दैनिक: {scheduledDailyLtr} L (रु {scheduledDailyAmt.toLocaleString()}/दिन)
+                      </span>
+                    ) : null}
+                  </div>
+
+                  <div className="space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#DBEAFE] font-medium">
+                        {noMilkDaysCount > 0
+                          ? `कुल नियमित दूध (${devNum(grossCalendarDays)} दिन)`
+                          : `कुल दूध पैसा (${devNum(totalSuppliedDays)} दिन · ${totalSuppliedMilkLtr} L)`}
+                      </span>
+                      <span className="font-bold text-white tabular-nums">
+                        रु {grossRegularMilkAmount.toLocaleString()}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#CBD8F5] font-medium">
+                        दूध गएन / अकाज ({devNum(noMilkDaysCount)} दिन)
+                      </span>
+                      <span
+                        className={`font-bold tabular-nums ${
+                          noMilkDeductedAmount > 0 ? 'text-amber-300' : 'text-[#CBD8F5]'
+                        }`}
+                      >
+                        {noMilkDeductedAmount > 0
+                          ? `- रु ${noMilkDeductedAmount.toLocaleString()}`
+                          : 'रु ०'}
+                      </span>
+                    </div>
+
+                    {noMilkDaysCount > 0 && (
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-[#93C5FD]">
+                        <span>
+                          पक्का दूध बिल ({devNum(totalSuppliedDays)} दिन · {totalSuppliedMilkLtr} L)
+                        </span>
+                        <span className="font-bold tabular-nums">
+                          रु {suppliedBillAmount.toLocaleString()}
+                        </span>
+                      </div>
+                    )}
+
+                    {balanceBreakdown.totalPriorBalance > 0 && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[#DBEAFE] font-medium">
+                          पुरानो / अघिल्लो बाँकी (Opening)
+                        </span>
+                        <span className="font-bold text-white tabular-nums">
+                          + रु {balanceBreakdown.totalPriorBalance.toLocaleString()}
+                        </span>
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-emerald-200 font-medium">
+                        दिएको / भुक्तानी ({devNum(custPaymentsSorted.length)} पटक)
+                      </span>
+                      <span className="font-bold text-emerald-300 tabular-nums">
+                        {profileTotalPaid > 0 ? `- रु ${profileTotalPaid.toLocaleString()}` : 'रु ०'}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="pt-2 border-t border-white/15 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-xs font-bold text-white">अहिले बाँकी (Remaining):</span>
+                      <span
+                        className={`text-[10px] font-bold px-1.5 py-0.5 rounded tabular-nums ${
+                          profileRemainingBalance > 0
+                            ? 'bg-rose-500/30 text-rose-100 border border-rose-400/40'
+                            : 'bg-emerald-500/30 text-emerald-100 border border-emerald-400/40'
+                        }`}
+                      >
+                        {profileRemainingBalance > 0
+                          ? `${devNum(profilePendingDays)} दिन बाँकी`
+                          : 'चुक्ता (Paid)'}
+                      </span>
+                    </div>
+                    <span
+                      className={`text-lg font-extrabold tabular-nums ${
+                        profileRemainingBalance > 0 ? 'text-amber-300' : 'text-emerald-300'
+                      }`}
+                    >
+                      रु {profileRemainingBalance.toLocaleString()}
+                    </span>
+                  </div>
+
+                  {balanceBreakdown.advanceCredit > 0 && (
+                    <div className="flex items-center justify-between text-[11px] font-bold text-emerald-300 bg-emerald-500/15 border border-emerald-400/30 rounded-lg px-2.5 py-1.5 tabular-nums">
+                      <span>अग्रिम जमा (Advance Credit)</span>
+                      <span>रु {balanceBreakdown.advanceCredit.toLocaleString()}</span>
+                    </div>
+                  )}
+
+                  <div className="text-[10px] text-[#CBD8F5] bg-white/10 rounded-lg px-2.5 py-1.5 tabular-nums">
+                    हिसाब: रु {(grossRegularMilkAmount + balanceBreakdown.totalPriorBalance).toLocaleString()} − अकाज रु {noMilkDeductedAmount.toLocaleString()} − भुक्तानी रु {profileTotalPaid.toLocaleString()} = रु {profileRemainingBalance.toLocaleString()} बाँकी
+                    {balanceBreakdown.advanceCredit > 0 && (
+                      <span> (अग्रिम रु {balanceBreakdown.advanceCredit.toLocaleString()})</span>
+                    )}
+                  </div>
+                </div>
 
                 {/* Balance Breakdown View */}
                 <div className="rounded-xl border border-[#E4EAF2] dark:border-[#22314F] bg-[#F7F9FC] dark:bg-[#17243D] overflow-hidden">

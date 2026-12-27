@@ -57,6 +57,7 @@ import {
 import { userDriveCrypto } from '../security/userDriveCrypto';
 import { securityAuditLogger } from '../utils/securityAuditLogger';
 import { reportAppError } from '../utils/errorSystem';
+import { emitUnifiedNotification } from '../utils/unifiedNotifications';
 import {
   NoteItem,
   CalculationHistoryItem,
@@ -3007,13 +3008,46 @@ class SyncEngine {
         this.currentStatus = 'synced';
         this.recordUidSyncTimestamp(currentUid, 'synced', Date.now());
         this.lastErrorMessage = null;
+        if (pendingList.length > 0 && this.isOnline() && this.isAuthorizedFirebaseUser(currentUid)) {
+          emitUnifiedNotification({
+            ownerUid: currentUid,
+            title: 'Cloud Sync Completed',
+            message: `${pendingList.length} pending record${pendingList.length === 1 ? '' : 's'} synced securely to Firebase.`,
+            type: 'cloud_sync_completed',
+            relatedModule: 'sync_status',
+            dedupKey: `sync_ok_${currentUid}`,
+            dedupWindowMs: 300_000,
+            triggerOsPush: false,
+            triggerAlertCue: false,
+          });
+        }
       } else if (!this.isOnline()) {
         this.currentStatus = 'offline';
       } else if (permanentAuthFailure) {
         this.currentStatus = 'error';
+        emitUnifiedNotification({
+          ownerUid: currentUid,
+          title: 'Cloud Sync Failed',
+          message: this.lastErrorMessage || 'Cloud authentication expired. Sign in again to resume syncing.',
+          type: 'cloud_sync_failed',
+          relatedModule: 'sync_status',
+          dedupKey: `sync_err_${currentUid}`,
+          dedupWindowMs: 300_000,
+          triggerOsPush: false,
+        });
       } else if (anyFailed || afterCounts.failed > 0) {
         this.currentStatus = 'error';
         this.scheduleAutoRetry(currentUid, maxRetry);
+        emitUnifiedNotification({
+          ownerUid: currentUid,
+          title: 'Cloud Sync Failed',
+          message: this.lastErrorMessage || `${afterCounts.failed || 1} record(s) failed to sync and will retry automatically.`,
+          type: 'cloud_sync_failed',
+          relatedModule: 'sync_status',
+          dedupKey: `sync_err_${currentUid}`,
+          dedupWindowMs: 300_000,
+          triggerOsPush: false,
+        });
       } else {
         this.currentStatus = 'pending';
         this.scheduleAutoRetry(currentUid, 0);

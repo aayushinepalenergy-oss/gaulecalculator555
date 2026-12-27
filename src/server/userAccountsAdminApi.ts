@@ -19,6 +19,7 @@ import path from 'node:path';
 import { getApps, getApp, initializeApp, App } from 'firebase-admin/app';
 import { getAuth, UserRecord } from 'firebase-admin/auth';
 import { getFirestore, Firestore, CollectionReference } from 'firebase-admin/firestore';
+import { getMessaging } from 'firebase-admin/messaging';
 import { getStorage } from 'firebase-admin/storage';
 import {
   requireSuperAdmin,
@@ -310,16 +311,73 @@ const defaultFirebaseAdapter: GovernancePersistenceAdapter = {
   async createNotification(entry: UserNotificationRecord) {
     const db = getAdminFirestore();
     await db.collection('user_notifications').doc(entry.id).set(entry);
+
+    const recipientUids =
+      entry.targetType === 'single' && entry.targetUid && entry.targetUid !== 'ALL'
+        ? [entry.targetUid]
+        : entry.targetType === 'selected' && Array.isArray(entry.targetUids)
+          ? entry.targetUids.filter((u) => Boolean(u && !u.startsWith('guest_')))
+          : [];
+
+    const nowMs = Date.now();
+    const isScheduledForFuture = typeof entry.scheduledAt === 'number' && entry.scheduledAt > nowMs;
+    if (!isScheduledForFuture && recipientUids.length > 0) {
+      const tokenSet = new Set<string>();
+      for (const recipientUid of recipientUids.slice(0, 50)) {
+        try {
+          const tokenSnap = await db.collection('users').doc(recipientUid).collection('fcmTokens').get();
+          tokenSnap.docs.forEach((d) => {
+            const tok = String(d.data()?.token || d.id || '').trim();
+            if (tok) tokenSet.add(tok);
+          });
+        } catch {
+          // ignore per-user token lookup failure
+        }
+      }
+      const tokens = Array.from(tokenSet);
+      if (tokens.length > 0) {
+        try {
+          await getMessaging(getAdminApp()).sendEachForMulticast({
+            tokens: tokens.slice(0, 200),
+            notification: {
+              title: entry.title,
+              body: entry.message.slice(0, 180),
+            },
+            data: {
+              notificationId: entry.id,
+              type: entry.type,
+              relatedModule: 'home',
+            },
+          });
+        } catch {
+          // Non-fatal if FCM IAM is unavailable or tokens expired
+        }
+      }
+    }
   },
   async listNotifications(targetUid?: string) {
     const db = getAdminFirestore();
     const col = db.collection('user_notifications');
-    const snap = targetUid
-      ? await col.where('targetUid', 'in', ['ALL', targetUid]).get()
-      : await col.orderBy('createdAt', 'desc').limit(150).get();
-    return snap.docs
-      .map((d) => d.data() as UserNotificationRecord)
-      .sort((a, b) => b.createdAt - a.createdAt);
+    if (!targetUid) {
+      const snap = await col.orderBy('createdAt', 'desc').limit(150).get();
+      return snap.docs
+        .map((d) => d.data() as UserNotificationRecord)
+        .sort((a, b) => b.createdAt - a.createdAt);
+    }
+    const [directSnap, selectedSnap] = await Promise.all([
+      col.where('targetUid', 'in', ['ALL', targetUid]).get(),
+      col.where('targetUids', 'array-contains', targetUid).get().catch(() => null),
+    ]);
+    const byId = new Map<string, UserNotificationRecord>();
+    directSnap.docs.forEach((d) => {
+      const item = d.data() as UserNotificationRecord;
+      byId.set(item.id || d.id, item);
+    });
+    selectedSnap?.docs.forEach((d) => {
+      const item = d.data() as UserNotificationRecord;
+      byId.set(item.id || d.id, item);
+    });
+    return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
   },
   async appendAdminAuditLog(entry: AdminAuditLogRecord) {
     const db = getAdminFirestore();
@@ -948,18 +1006,41 @@ userAccountsAdminRouter.post('/users/:uid/verification', async (req: Request, re
   });
 });
 
+const ALLOWED_ADMIN_NOTIFICATION_TYPES = new Set<UserNotificationType>([
+  'announcement',
+  'maintenance',
+  'app_update',
+  'service_info',
+  'account_notice',
+  'new_version',
+  'new_feature',
+  'new_calculator',
+  'important_notice',
+]);
+
 /**
  * POST /api/v1/admin/notifications
- * Send targeted notification to 1 user OR broadcast announcement to ALL users.
+ * Send targeted notification to 1 user, selected users, OR broadcast announcement to ALL users.
  */
 userAccountsAdminRouter.post('/notifications', async (req: Request, res: Response) => {
   const title = String(req.body?.title || '').trim().slice(0, 160);
   const message = String(req.body?.message || '').trim().slice(0, 2000);
   const type = String(req.body?.type || 'announcement').trim() as UserNotificationType;
-  const targetType = String(req.body?.targetType || 'all').trim() as 'single' | 'all';
+  const targetType = String(req.body?.targetType || 'all').trim() as 'single' | 'selected' | 'all';
   const rawTargetUid = String(req.body?.targetUid || '').trim();
+  const rawTargetUids = Array.isArray(req.body?.targetUids) ? req.body.targetUids : [];
   const targetEmail = String(req.body?.targetEmail || '').trim().slice(0, 256);
   const targetName = String(req.body?.targetName || '').trim().slice(0, 160);
+  const rawScheduledAt = req.body?.scheduledAt;
+  const rawExpiresAt = req.body?.expiresAt;
+  const scheduledAt =
+    typeof rawScheduledAt === 'number' && Number.isFinite(rawScheduledAt) && rawScheduledAt > 0
+      ? rawScheduledAt
+      : null;
+  const expiresAt =
+    typeof rawExpiresAt === 'number' && Number.isFinite(rawExpiresAt) && rawExpiresAt > 0
+      ? rawExpiresAt
+      : null;
 
   if (title.length < 2 || message.length < 2) {
     return res.status(400).json({
@@ -967,14 +1048,36 @@ userAccountsAdminRouter.post('/notifications', async (req: Request, res: Respons
       error: 'Notification title and message are required.',
     });
   }
-  if (!['announcement', 'maintenance', 'app_update', 'service_info', 'account_notice'].includes(type)) {
+  if (!ALLOWED_ADMIN_NOTIFICATION_TYPES.has(type)) {
     return res.status(400).json({ success: false, error: 'Invalid notification type.' });
   }
-  if (!['single', 'all'].includes(targetType)) {
+  if (!['single', 'selected', 'all'].includes(targetType)) {
     return res.status(400).json({ success: false, error: 'Invalid targetType.' });
   }
+  if (scheduledAt && expiresAt && expiresAt <= scheduledAt) {
+    return res.status(400).json({
+      success: false,
+      error: 'Expiry time must be later than scheduled time.',
+    });
+  }
 
-  const targetUid = targetType === 'all' ? 'ALL' : rawTargetUid;
+  const cleanTargetUids = Array.from(
+    new Set<string>(
+      rawTargetUids
+        .map((u: unknown) => String(u || '').trim())
+        .filter((u: string) => isValidTargetUid(u))
+    )
+  ).slice(0, 200);
+
+  if (targetType === 'selected' && cleanTargetUids.length === 0) {
+    return res.status(400).json({
+      success: false,
+      error: 'Select at least one valid user for targeted notification.',
+    });
+  }
+
+  const targetUid =
+    targetType === 'all' ? 'ALL' : targetType === 'selected' ? 'SELECTED' : rawTargetUid;
   if (targetType === 'single' && !isValidTargetUid(targetUid)) {
     return res.status(400).json({ success: false, error: 'Valid targetUid is required for single-user notice.' });
   }
@@ -990,9 +1093,21 @@ userAccountsAdminRouter.post('/notifications', async (req: Request, res: Respons
     type,
     targetType,
     targetUid,
-    targetEmail: targetType === 'all' ? '' : targetEmail,
-    targetName: targetType === 'all' ? 'All Users' : targetName || targetEmail || targetUid,
-    deliveryStatus: 'delivered',
+    ...(targetType === 'selected'
+      ? { targetUids: cleanTargetUids }
+      : targetType === 'single'
+        ? { targetUids: [targetUid] }
+        : {}),
+    targetEmail: targetType === 'single' ? targetEmail : '',
+    targetName:
+      targetType === 'all'
+        ? 'All Users'
+        : targetType === 'selected'
+          ? `${cleanTargetUids.length} Selected Users`
+          : targetName || targetEmail || targetUid,
+    deliveryStatus: scheduledAt && scheduledAt > nowMs ? 'pending' : 'delivered',
+    scheduledAt,
+    expiresAt,
     createdByUid: superAdmin.uid,
     createdByEmail: superAdmin.email,
     createdAt: nowMs,
@@ -1002,8 +1117,14 @@ userAccountsAdminRouter.post('/notifications', async (req: Request, res: Respons
     id: `aud_${nowMs}_${Math.random().toString(36).slice(2, 8)}`,
     adminUid: superAdmin.uid,
     adminEmail: superAdmin.email,
-    targetUid,
-    actionType: targetType === 'all' ? 'NOTIFICATION_BROADCAST' : 'NOTIFICATION_SINGLE',
+    targetUid:
+      targetType === 'selected' ? `SELECTED:${cleanTargetUids.length}` : targetUid,
+    actionType:
+      targetType === 'all'
+        ? 'NOTIFICATION_BROADCAST'
+        : targetType === 'selected'
+          ? 'NOTIFICATION_SELECTED'
+          : 'NOTIFICATION_SINGLE',
     previousStatus: '',
     newStatus: `${type}:${notification.deliveryStatus}`,
     reason: title,

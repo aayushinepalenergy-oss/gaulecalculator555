@@ -11,6 +11,7 @@
 import { ownerSecurity } from './ownerSecurity';
 import { ActionRateLimiter } from './securityHardening';
 import { securityAuditLogger } from './securityAuditLogger';
+import { emitUnifiedNotification } from './unifiedNotifications';
 
 const APP_LOCK_ENABLED_KEY = 'ghaule_app_lock_enabled_v1';
 const SCREEN_SECURE_KEY = 'ghaule_flag_secure_enabled_v1';
@@ -51,6 +52,16 @@ export const appLockManager = {
       };
     }
     localStorage.setItem(APP_LOCK_ENABLED_KEY, enabled ? 'true' : 'false');
+    emitUnifiedNotification({
+      title: 'Security Settings Changed',
+      message: enabled ? 'App Lock protection has been enabled.' : 'App Lock protection has been turned off.',
+      type: 'security_settings_changed',
+      relatedModule: 'settings',
+      dedupKey: `applock_${enabled}`,
+      dedupWindowMs: 5000,
+      triggerOsPush: false,
+      triggerAlertCue: false,
+    });
     return { ok: true };
   },
 
@@ -65,6 +76,16 @@ export const appLockManager = {
     try {
       (window as any).AndroidApp?.setScreenSecurity?.(enabled);
     } catch {}
+    emitUnifiedNotification({
+      title: 'Security Settings Changed',
+      message: enabled ? 'Screen capture protection was enabled.' : 'Screen capture protection was disabled.',
+      type: 'security_settings_changed',
+      relatedModule: 'settings',
+      dedupKey: `screensec_${enabled}`,
+      dedupWindowMs: 5000,
+      triggerOsPush: false,
+      triggerAlertCue: false,
+    });
     return true;
   },
 

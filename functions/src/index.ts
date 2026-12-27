@@ -1178,6 +1178,69 @@ export const updateUserVerification = onCall(
   }
 );
 
+async function sendFcmPushToUids(
+  db: FirebaseFirestore.Firestore,
+  uids: string[],
+  payload: {
+    title: string;
+    body: string;
+    data: Record<string, string>;
+  }
+): Promise<void> {
+  if (!Array.isArray(uids) || uids.length === 0) return;
+  const tokenRefs = new Map<string, FirebaseFirestore.DocumentReference>();
+  const legacyUserTokens = new Set<string>();
+
+  for (const uid of uids.slice(0, 100)) {
+    if (!uid || uid.startsWith('guest_')) continue;
+    try {
+      const subSnap = await db.collection('users').doc(uid).collection('fcmTokens').get();
+      subSnap.docs.forEach((d) => {
+        const tok = String(d.data()?.token || d.id || '').trim();
+        if (tok) tokenRefs.set(tok, d.ref);
+      });
+      const userSnap = await db.collection('users').doc(uid).get();
+      const rawTokens = userSnap.exists ? userSnap.data()?.fcmTokens : null;
+      if (Array.isArray(rawTokens)) {
+        rawTokens.forEach((t) => {
+          const tok = String(t || '').trim();
+          if (tok) legacyUserTokens.add(tok);
+        });
+      }
+    } catch {
+      // ignore per-user token lookup failure
+    }
+  }
+
+  const allTokens = Array.from(new Set([...tokenRefs.keys(), ...legacyUserTokens]));
+  if (allTokens.length === 0) return;
+
+  for (let i = 0; i < allTokens.length; i += 200) {
+    const batchTokens = allTokens.slice(i, i + 200);
+    try {
+      const resp = await getMessaging().sendEachForMulticast({
+        tokens: batchTokens,
+        notification: {
+          title: payload.title,
+          body: payload.body.slice(0, 220),
+        },
+        data: payload.data,
+      });
+      resp.responses.forEach((r, idx) => {
+        if (!r.success && r.error?.code === 'messaging/registration-token-not-registered') {
+          const staleToken = batchTokens[idx];
+          const ref = tokenRefs.get(staleToken);
+          if (ref) {
+            void ref.delete().catch(() => {});
+          }
+        }
+      });
+    } catch {
+      // Non-fatal if FCM messaging is unavailable
+    }
+  }
+}
+
 export const sendUserNotification = onCall(
   { enforceAppCheck: true, region: 'asia-south1' },
   async (request) => {
@@ -1189,36 +1252,103 @@ export const sendUserNotification = onCall(
     const title = String(body.title || '').trim().slice(0, 160);
     const message = String(body.message || '').trim().slice(0, 2000);
     const type = String(body.type || 'announcement').trim();
-    const targetType = body.targetType === 'single' ? 'single' : 'all';
-    const targetUid = targetType === 'all' ? 'ALL' : String(body.targetUid || '').trim();
-    if (!title || !message || !targetUid) {
-      throw new HttpsError('invalid-argument', 'Title, message, and targetUid are required.');
+    const targetType =
+      body.targetType === 'single'
+        ? 'single'
+        : body.targetType === 'selected'
+          ? 'selected'
+          : 'all';
+    const rawTargetUids = Array.isArray(body.targetUids)
+      ? Array.from(
+          new Set(
+            body.targetUids
+              .map((u) => String(u || '').trim())
+              .filter((u) => Boolean(u && !u.startsWith('guest_')))
+          )
+        ).slice(0, 200)
+      : [];
+    const targetUid =
+      targetType === 'all'
+        ? 'ALL'
+        : targetType === 'selected'
+          ? 'SELECTED'
+          : String(body.targetUid || '').trim();
+    const scheduledAt =
+      typeof body.scheduledAt === 'number' && Number.isFinite(body.scheduledAt) && body.scheduledAt > 0
+        ? body.scheduledAt
+        : null;
+    const expiresAt =
+      typeof body.expiresAt === 'number' && Number.isFinite(body.expiresAt) && body.expiresAt > 0
+        ? body.expiresAt
+        : null;
+
+    if (!title || !message) {
+      throw new HttpsError('invalid-argument', 'Title and message are required.');
+    }
+    if (targetType === 'single' && !targetUid) {
+      throw new HttpsError('invalid-argument', 'targetUid is required for single-user notification.');
+    }
+    if (targetType === 'selected' && rawTargetUids.length === 0) {
+      throw new HttpsError('invalid-argument', 'At least one user UID is required for selected notification.');
     }
 
     const db = getProjectFirestore();
     const now = Date.now();
     const notifId = `ntf_fn_${now}_${Math.random().toString(36).slice(2, 8)}`;
-    await db.collection('user_notifications').doc(notifId).set({
-      id: notifId,
-      title,
-      message,
-      type,
-      targetType,
-      targetUid,
-      deliveryStatus: 'delivered',
-      createdByUid: authInspection.uid,
-      createdByEmail: authInspection.email,
-      createdAt: now,
-    });
+    const deliveryStatus = scheduledAt && scheduledAt > now ? 'pending' : 'delivered';
+
+    await db
+      .collection('user_notifications')
+      .doc(notifId)
+      .set({
+        id: notifId,
+        title,
+        message,
+        type,
+        targetType,
+        targetUid,
+        ...(targetType === 'selected'
+          ? { targetUids: rawTargetUids }
+          : targetType === 'single'
+            ? { targetUids: [targetUid] }
+            : {}),
+        deliveryStatus,
+        scheduledAt,
+        expiresAt,
+        createdByUid: authInspection.uid,
+        createdByEmail: authInspection.email,
+        createdAt: now,
+      });
+
+    if (!scheduledAt || scheduledAt <= now) {
+      const pushUids =
+        targetType === 'single' ? [targetUid] : targetType === 'selected' ? rawTargetUids : [];
+      if (pushUids.length > 0) {
+        await sendFcmPushToUids(db, pushUids, {
+          title,
+          body: message,
+          data: {
+            notificationId: notifId,
+            type,
+            relatedModule: 'home',
+          },
+        });
+      }
+    }
 
     const audId = `aud_fn_${now}_${Math.random().toString(36).slice(2, 8)}`;
     await db.collection('admin_audit_logs').doc(audId).set({
       id: audId,
       adminUid: authInspection.uid,
       adminEmail: authInspection.email,
-      targetUid,
-      actionType: targetType === 'all' ? 'NOTIFICATION_BROADCAST' : 'NOTIFICATION_SINGLE',
-      newStatus: `${type}:delivered`,
+      targetUid: targetType === 'selected' ? `SELECTED:${rawTargetUids.length}` : targetUid,
+      actionType:
+        targetType === 'all'
+          ? 'NOTIFICATION_BROADCAST'
+          : targetType === 'selected'
+            ? 'NOTIFICATION_SELECTED'
+            : 'NOTIFICATION_SINGLE',
+      newStatus: `${type}:${deliveryStatus}`,
       reason: title,
       timestamp: now,
     });
@@ -1392,7 +1522,7 @@ function createFirebaseWipeAdapter(db: FirebaseFirestore.Firestore): WipeBackend
           remainingPaths.push(`users/${uid}/${subCol.id}/${checkSnap.docs[0].id}`);
         }
       }
-      for (const mod of ['backups', 'versionHistory', 'recycle_bin', 'recycleBin', 'syncMetadata', 'devices', 'keyVault']) {
+      for (const mod of ['backups', 'versionHistory', 'recycle_bin', 'recycleBin', 'syncMetadata', 'devices', 'keyVault', 'notifications', 'fcmTokens']) {
         const s = await userDocRef.collection(mod).limit(1).get().catch(() => null);
         if (s && !s.empty) {
           remainingPaths.push(`users/${uid}/${mod}/${s.docs[0].id}`);
@@ -2067,7 +2197,7 @@ export const purgeExpiredRecycleBinRecords = onSchedule(
 /**
  * Cloud Function trigger on `/feedback_tickets/{ticketId}` writes:
  * Dispatches in-app notification + FCM push notification (if user FCM tokens are registered)
- * whenever the Super Admin replies or resolves a ticket.
+ * whenever the Super Admin replies or marks a ticket resolved.
  */
 export const onFeedbackTicketWritten = onDocumentWritten(
   {
@@ -2084,8 +2214,10 @@ export const onFeedbackTicketWritten = onDocumentWritten(
     const nextReplyAt = Number(after.adminRepliedAt || 0);
     const statusChangedToReply =
       after.status === 'admin_replied' && before?.status !== 'admin_replied';
+    const statusChangedToResolved =
+      after.status === 'resolved' && before?.status !== 'resolved';
 
-    if (!(nextReplyAt > prevReplyAt || statusChangedToReply)) {
+    if (!(nextReplyAt > prevReplyAt || statusChangedToReply || statusChangedToResolved)) {
       return;
     }
 
@@ -2093,55 +2225,82 @@ export const onFeedbackTicketWritten = onDocumentWritten(
     const ticketId = String(after.ticketId || event.params.ticketId);
     const ownerUid = String(after.ownerUid);
     const replyText = String(after.adminReply || '').trim();
-    if (!replyText) return;
+    const isResolvedOnly = statusChangedToResolved && !(nextReplyAt > prevReplyAt || statusChangedToReply);
+    if (!isResolvedOnly && !replyText) return;
 
-    const notifId = `fb_reply_${ticketId}_${nextReplyAt || Date.now()}`;
-    await db
-      .collection('user_notifications')
-      .doc(notifId)
-      .set(
-        {
-          id: notifId,
-          title: `Support Reply (${ticketId})`,
-          message: replyText.slice(0, 1800),
-          type: 'service_info',
-          targetType: 'single',
-          targetUid: ownerUid,
-          targetEmail: String(after.userEmail || ''),
-          targetName: String(after.userName || ''),
-          deliveryStatus: 'sent',
-          createdByUid: 'cloud_function',
-          createdByEmail: 'gaulecalculator@gmail.com',
-          createdAt: nextReplyAt || Timestamp.now().toMillis(),
-        },
-        { merge: true }
-      )
-      .catch(() => {});
+    const eventAt = nextReplyAt || Number(after.updatedAt || 0) || Timestamp.now().toMillis();
+    const notifId = isResolvedOnly
+      ? `fb_res_${ticketId}_${eventAt}`
+      : `fb_reply_${ticketId}_${eventAt}`;
+    const title = isResolvedOnly ? `Support Resolved (${ticketId})` : `Support Reply (${ticketId})`;
+    const bodyText = isResolvedOnly
+      ? 'Your support request has been marked as resolved by GAULE Support.'
+      : replyText.slice(0, 1800);
 
-    // Optional Firebase Cloud Messaging (FCM) push dispatch when device tokens exist
-    try {
-      const userSnap = await db.collection('users').doc(ownerUid).get();
-      const rawTokens = userSnap.exists ? userSnap.data()?.fcmTokens : null;
-      const tokens = Array.isArray(rawTokens)
-        ? rawTokens.map((t) => String(t || '').trim()).filter(Boolean)
-        : [];
-      if (tokens.length > 0) {
-        await getMessaging().sendEachForMulticast({
-          tokens: tokens.slice(0, 20),
-          notification: {
-            title: `GAULE Support Reply (${ticketId})`,
-            body: replyText.slice(0, 220),
+    await Promise.all([
+      db
+        .collection('user_notifications')
+        .doc(notifId)
+        .set(
+          {
+            id: notifId,
+            title,
+            message: bodyText,
+            type: 'service_info',
+            targetType: 'single',
+            targetUid: ownerUid,
+            targetUids: [ownerUid],
+            targetEmail: String(after.userEmail || ''),
+            targetName: String(after.userName || ''),
+            relatedModule: 'support_chat',
+            relatedRecordId: ticketId,
+            conversationId: ticketId,
+            deliveryStatus: 'sent',
+            createdByUid: 'cloud_function',
+            createdByEmail: 'gaulecalculator@gmail.com',
+            createdAt: eventAt,
           },
-          data: {
-            type: 'feedback_reply',
-            ticketId,
-            status: String(after.status || 'admin_replied'),
+          { merge: true }
+        )
+        .catch(() => {}),
+      db
+        .collection('users')
+        .doc(ownerUid)
+        .collection('notifications')
+        .doc(notifId)
+        .set(
+          {
+            notificationId: notifId,
+            ownerUid,
+            title,
+            message: bodyText,
+            type: isResolvedOnly ? 'support_resolved' : 'support_reply',
+            createdAt: eventAt,
+            readAt: null,
+            isRead: false,
+            relatedModule: 'support_chat',
+            relatedRecordId: ticketId,
+            conversationId: ticketId,
+            deliveryStatus: 'sent',
+            expiryAt: null,
           },
-        });
-      }
-    } catch {
-      // FCM token or messaging configuration optional
-    }
+          { merge: true }
+        )
+        .catch(() => {}),
+    ]);
+
+    await sendFcmPushToUids(db, [ownerUid], {
+      title,
+      body: bodyText,
+      data: {
+        type: isResolvedOnly ? 'support_resolved' : 'support_reply',
+        notificationId: notifId,
+        ticketId,
+        conversationId: ticketId,
+        relatedModule: 'support_chat',
+        status: String(after.status || 'admin_replied'),
+      },
+    });
   }
 );
 

@@ -488,10 +488,11 @@ test('MDM Part 1 Firestore & Storage Rules: Canonical Modules, Version History, 
     "'devices'",
     "'syncMetadata'",
     "'auditLogs'",
-    "'notifications'",
   ]) {
     assert.ok(rulesContent.includes(modName), `firestore.rules must permit MDM module ${modName}`);
   }
+  assert.match(rulesContent, /match \/notifications\/\{notificationId\}/);
+  assert.match(rulesContent, /match \/fcmTokens\/\{tokenId\}/);
 
   for (const fieldName of ["'recordId'", "'moduleName'", "'syncStatus'", "'deletionStatus'", "'operationId'", "'deletionGeneration'"]) {
     assert.ok(rulesContent.includes(fieldName), `firestore.rules must permit canonical MDM field ${fieldName}`);
@@ -651,6 +652,46 @@ test('User Feedback & Support Tickets Rules: Owner Isolation, Admin-Only Fields,
       storageRulesContent.includes("'image/webp'"),
     'storage.rules must restrict feedback screenshots to PNG/JPEG/WEBP'
   );
+});
+
+test('Unified Notification Inbox, Selected-User Broadcasts & FCM Token Isolation Rules', () => {
+  assert.ok(
+    blueprintContent.firestore['/users/{userId}/notifications/{notificationId}'],
+    'Blueprint must define /users/{userId}/notifications/{notificationId}'
+  );
+  assert.ok(
+    blueprintContent.firestore['/users/{userId}/fcmTokens/{tokenId}'],
+    'Blueprint must define /users/{userId}/fcmTokens/{tokenId}'
+  );
+
+  // Per-UID notifications block strictly isolates reads/updates/deletes to owner and restricts Admin creates to support/governance types
+  const userNotifBlock =
+    rulesContent.match(/match \/notifications\/\{notificationId\} \{[\s\S]*?\n      \}/)?.[0] || '';
+  assert.ok(userNotifBlock.includes('request.auth.uid == userId'), 'User notifications must isolate owner UID');
+  assert.ok(
+    userNotifBlock.includes('resource.data.ownerUid == request.auth.uid'),
+    'User notifications must enforce resource ownerUid match'
+  );
+  assert.ok(
+    userNotifBlock.includes("isAdmin()") && userNotifBlock.includes("'support_reply'"),
+    'User notifications must permit Super Admin support reply delivery'
+  );
+
+  // Per-UID fcmTokens block must be strictly owner-only (zero cross-user or non-owner access)
+  const fcmBlock =
+    rulesContent.match(/match \/fcmTokens\/\{tokenId\} \{[\s\S]*?\n      \}/)?.[0] || '';
+  assert.ok(fcmBlock.includes('request.auth.uid == userId'), 'FCM tokens must strictly enforce owner UID');
+  assert.ok(!fcmBlock.includes('isAdmin()'), 'FCM tokens subcollection must never bypass owner isolation');
+
+  // Admin broadcasts support selected targetUids while hiding non-targeted users and blocking non-admin writes
+  assert.ok(
+    rulesContent.includes("resource.data.targetUids is list && request.auth.uid in resource.data.targetUids"),
+    'user_notifications read rule must allow selected targetUids matching caller UID'
+  );
+  const globalNotifBlock =
+    rulesContent.match(/match \/user_notifications\/\{notificationId\} \{[\s\S]*?\n    \}/)?.[0] || '';
+  assert.ok(globalNotifBlock.includes('allow create: if isValidId(notificationId) &&\n        isAdmin()'), 'Only Super Admin may create global/targeted notifications');
+  assert.ok(globalNotifBlock.includes('allow delete: if false;'), 'Global admin notification history cannot be deleted by clients');
 });
 
 
