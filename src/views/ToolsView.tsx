@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Search, X, Store, ChevronRight } from 'lucide-react';
+import { Search, X } from 'lucide-react';
 import { Language, Currency, ToolCategory, ProtectedAppConfig } from '../types';
 import { translations } from '../data/translations';
 import { ALL_CALCULATORS, getToolName, getToolDesc } from '../data/calculatorList';
@@ -30,7 +30,6 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
   initialSearchQuery = '',
   onTogglePin,
   onSelectTool,
-  onOpenHamroPasal,
 }) => {
   const t = translations[language];
   const [activeCategory, setActiveCategory] = useState<ToolCategory>(initialCategory);
@@ -232,52 +231,6 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
           );
         })}
       </div>
-
-      {/* Business Suites Quick Access (when viewing All and no search query) */}
-      {activeCategory === 'all' &&
-        !q &&
-        !appConfig.features.disableHamroPasal &&
-        onOpenHamroPasal && (
-        <div className="grid grid-cols-1 gap-2.5 sm:gap-3">
-          {!appConfig.features.disableHamroPasal && onOpenHamroPasal && (
-            <button
-              type="button"
-              onClick={() => {
-                playTapSound();
-                onOpenHamroPasal();
-              }}
-              className="neu-pressable flex items-center justify-between gap-2 p-3.5 rounded-2xl text-left cursor-pointer"
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-10 h-10 rounded-xl neu-inset-sm text-[#2455C5] dark:text-[#7BA5FF] flex items-center justify-center shrink-0">
-                  <Store className="w-4.5 h-4.5" />
-                </div>
-                <div className="min-w-0">
-                  <p className="text-xs font-bold text-[#18243A] dark:text-[#EFF4FB] truncate">
-                    {pick5(language, {
-                      en: 'Hamro Pasal',
-                      hi: 'हमारी दुकान',
-                      bho: 'हमर दुकान',
-                      mai: 'हमर दोकान',
-                      ne: 'हाम्रो पसल',
-                    })}
-                  </p>
-                  <p className="text-[10px] text-[#68758A] dark:text-[#94A3B8] truncate">
-                    {pick5(language, {
-                      en: 'POS & Khata',
-                      ne: 'पसल र उधारो',
-                      hi: 'दुकान खाता',
-                      bho: 'दुकान खाता',
-                      mai: 'दोकान खाता',
-                    })}
-                  </p>
-                </div>
-              </div>
-              <ChevronRight className="w-3.5 h-3.5 text-[#68758A] shrink-0" />
-            </button>
-          )}
-        </div>
-      )}
 
       {/* Sub-header */}
       <div className="flex items-center justify-between px-1">

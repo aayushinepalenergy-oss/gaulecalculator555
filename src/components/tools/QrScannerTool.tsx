@@ -53,8 +53,11 @@ import {
   acquireBestCameraStream,
   copyTextSafe,
   downloadTextFile,
-  ensureNativeCameraPermission,
+  ensureNativeCameraPermissionDetailed,
+  hasNativeCameraPermission,
   isAndroidNativeApp,
+  isNativeCameraXAvailable,
+  launchNativeCameraXScanner,
   openExternalUrl,
   openNativeAppSettings,
   shareTextNative,
@@ -91,7 +94,9 @@ export const QrScannerTool: React.FC<QrScannerToolProps> = ({ language, showToas
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraStarting, setCameraStarting] = useState(false);
   const [cameraDenied, setCameraDenied] = useState(false);
+  const [cameraPermanentlyDenied, setCameraPermanentlyDenied] = useState(false);
   const [cameraUnavailable, setCameraUnavailable] = useState(false);
+  const cameraReqIdRef = useRef<number>(0);
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
 
@@ -170,40 +175,63 @@ export const QrScannerTool: React.FC<QrScannerToolProps> = ({ language, showToas
     }
   }, [activeTab, scanResult, stopCameraAndLoop]);
 
-  useEffect(() => {
-    const prevChanged = window.onAndroidCameraPermissionChanged;
-    window.onAndroidCameraPermissionChanged = (granted: boolean) => {
-      prevChanged?.(granted);
-      if (granted && activeTab === 'scan' && !scanResult && cameraDenied) {
-        setCameraDenied(false);
-      }
-    };
-    return () => {
-      window.onAndroidCameraPermissionChanged = prevChanged;
-    };
-  }, [activeTab, cameraDenied, scanResult]);
-
   const startLiveScanner = useCallback(async () => {
+    const reqId = ++cameraReqIdRef.current;
     stopCameraAndLoop();
     setCameraDenied(false);
+    setCameraPermanentlyDenied(false);
     setCameraUnavailable(false);
     setScanResult(null);
 
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       setCameraUnavailable(true);
+      showToast?.(
+        pick5(language, {
+          en: 'Live camera API is unavailable here. Use Phone Cam or Gallery to scan QR.',
+          ne: 'लाइभ क्यामेरा उपलब्ध छैन — Phone Cam वा Gallery प्रयोग गर्नुहोस्।',
+          hi: 'लाइव कैमरा उपलब्ध नहीं है — फ़ोन कैमरा या गैलरी से QR स्कैन करें।',
+          bho: 'लाइव कैमरा उपलब्ध नइखे — फोन कैमरा भा गैलरी से QR स्कैन करीं।',
+          mai: 'लाइव कैमरा उपलब्ध नहि अछि — फोन कैमरा वा गैलरी सँ QR स्कैन करू।',
+        })
+      );
       return;
     }
 
-    const nativeGranted = await ensureNativeCameraPermission();
-    if (!nativeGranted) {
-      setCameraDenied(true);
-      return;
+    if (isAndroidNativeApp()) {
+      const nativePerm = await ensureNativeCameraPermissionDetailed();
+      if (reqId !== cameraReqIdRef.current) return;
+      if (!nativePerm.granted) {
+        setCameraDenied(true);
+        setCameraPermanentlyDenied(nativePerm.permanentlyDenied);
+        if (nativePerm.permanentlyDenied) {
+          showToast?.(
+            pick5(language, {
+              en: 'Camera permission is blocked. Tap App Settings to allow Camera.',
+              ne: 'क्यामेरा अनुमति बन्द छ — App Settings खोलेर अनुमति दिनुहोस्।',
+              hi: 'कैमरा अनुमति बंद है — App Settings खोलकर कैमरा चालू करें।',
+              bho: 'कैमरा अनुमति बंद बा — App Settings खोल के कैमरा चालू करीं।',
+              mai: 'कैमरा अनुमति बंद अछि — App Settings खोलि कए कैमरा चालू करू।',
+            })
+          );
+        }
+        return;
+      }
     }
 
     setCameraStarting(true);
     try {
       const stream = await acquireBestCameraStream(false);
+      if (reqId !== cameraReqIdRef.current) {
+        stream.getTracks().forEach((t) => {
+          try {
+            t.stop();
+          } catch {}
+        });
+        return;
+      }
       streamRef.current = stream;
+      // Make <video> rendered before play() so Android WebView & mobile browsers never stall on display:none
+      setCameraActive(true);
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play().catch(() => {});
@@ -217,7 +245,6 @@ export const QrScannerTool: React.FC<QrScannerToolProps> = ({ language, showToas
           setTorchSupported(false);
         }
       }
-      setCameraActive(true);
 
       const canvas = scanCanvasRef.current || document.createElement('canvas');
       scanCanvasRef.current = canvas;
@@ -230,7 +257,7 @@ export const QrScannerTool: React.FC<QrScannerToolProps> = ({ language, showToas
 
       let lastTickMs = 0;
       const tick = async (ts: number) => {
-        if (!streamRef.current || !videoRef.current) return;
+        if (!streamRef.current || !videoRef.current || reqId !== cameraReqIdRef.current) return;
         const vid = videoRef.current;
 
         if (vid.readyState >= 2 && vid.videoWidth > 0 && ts - lastTickMs >= 90) {
@@ -276,16 +303,84 @@ export const QrScannerTool: React.FC<QrScannerToolProps> = ({ language, showToas
         void tick(nextTs);
       });
     } catch (err: any) {
+      if (reqId !== cameraReqIdRef.current) return;
+      setCameraActive(false);
       const name = String(err?.name || '').toLowerCase();
       if (name.includes('notallowed') || name.includes('permission') || name.includes('security')) {
         setCameraDenied(true);
+        const inIframe = (() => {
+          try {
+            return window.self !== window.top;
+          } catch {
+            return true;
+          }
+        })();
+        showToast?.(
+          inIframe && !isAndroidNativeApp()
+            ? pick5(language, {
+                en: 'Camera is blocked in preview frame or browser settings. Allow Camera in browser or use Phone Cam / Gallery.',
+                ne: 'ब्राउजर वा प्रिभ्यू फ्रेममा क्यामेरा बन्द छ — अनुमति दिनुहोस् वा Phone Cam / Gallery प्रयोग गर्नुहोस्।',
+                hi: 'ब्राउज़र या प्रीव्यू फ़्रेम में कैमरा बंद है — अनुमति दें या फ़ोन कैमरा / गैलरी चुनें।',
+                bho: 'ब्राउजर भा प्रीव्यू में कैमरा बंद बा — अनुमति दीं या फोन कैमरा / गैलरी चुनीं।',
+                mai: 'ब्राउज़र वा प्रीव्यू मे कैमरा बंद अछि — अनुमति दिअ वा फोन कैमरा / गैलरी चुनू।',
+              })
+            : pick5(language, {
+                en: 'Camera permission is blocked. Enable Camera in settings or use Phone Cam / Gallery.',
+                ne: 'क्यामेरा अनुमति बन्द छ — सेटिङबाट अनुमति दिनुहोस् वा Phone Cam / Gallery प्रयोग गर्नुहोस्।',
+                hi: 'कैमरा अनुमति बंद है — सेटिंग्स से कैमरा चालू करें या फ़ोन कैमरा / गैलरी चुनें।',
+                bho: 'कैमरा अनुमति बंद बा — सेटिंग्स से चालू करीं या फोन कैमरा / गैलरी चुनीं।',
+                mai: 'कैमरा अनुमति बंद अछि — सेटिंग्स सँ चालू करू वा फोन कैमरा / गैलरी चुनू।',
+              })
+        );
       } else {
         setCameraUnavailable(true);
+        showToast?.(
+          pick5(language, {
+            en: 'No live camera detected. Use Phone Cam or Gallery to scan QR.',
+            ne: 'लाइभ क्यामेरा भेटिएन — Phone Cam वा Gallery बाट QR स्क्यान गर्नुहोस्।',
+            hi: 'लाइव कैमरा नहीं मिला — फ़ोन कैमरा या गैलरी से QR स्कैन करें।',
+            bho: 'लाइव कैमरा ना मिलल — फोन कैमरा भा गैलरी से QR स्कैन करीं।',
+            mai: 'लाइव कैमरा नहि भेटल — फोन कैमरा वा गैलरी सँ QR स्कैन करू।',
+          })
+        );
       }
     } finally {
-      setCameraStarting(false);
+      if (reqId === cameraReqIdRef.current) {
+        setCameraStarting(false);
+      }
     }
-  }, [handleDetectedPayload, stopCameraAndLoop]);
+  }, [handleDetectedPayload, language, showToast, stopCameraAndLoop]);
+
+  useEffect(() => {
+    const prevChanged = window.onAndroidCameraPermissionChanged;
+    window.onAndroidCameraPermissionChanged = (granted: boolean) => {
+      prevChanged?.(granted);
+      if (granted && activeTab === 'scan' && !scanResult && cameraDenied) {
+        setCameraDenied(false);
+        setCameraPermanentlyDenied(false);
+        void startLiveScanner();
+      }
+    };
+    const onVisible = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        activeTab === 'scan' &&
+        !scanResult &&
+        cameraDenied &&
+        isAndroidNativeApp() &&
+        hasNativeCameraPermission() === true
+      ) {
+        setCameraDenied(false);
+        setCameraPermanentlyDenied(false);
+        void startLiveScanner();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.onAndroidCameraPermissionChanged = prevChanged;
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [activeTab, cameraDenied, scanResult, startLiveScanner]);
 
   const toggleTorch = async () => {
     const track = streamRef.current?.getVideoTracks()[0];
@@ -301,14 +396,8 @@ export const QrScannerTool: React.FC<QrScannerToolProps> = ({ language, showToas
     }
   };
 
-  const handleGalleryImageSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    playTapSound();
-
-    try {
-      const dataUrl = await readFileAsDataUrl(file);
+  const decodeQrFromDataUrl = useCallback(
+    async (dataUrl: string, source: 'camera' | 'gallery') => {
       const img = await loadImageElement(dataUrl);
       const natW = img.naturalWidth || img.width;
       const natH = img.naturalHeight || img.height;
@@ -319,7 +408,7 @@ export const QrScannerTool: React.FC<QrScannerToolProps> = ({ language, showToas
           const detector = new (window as any).BarcodeDetector({ formats: ['qr_code'] });
           const detected = await detector.detect(img);
           if (Array.isArray(detected) && detected[0]?.rawValue) {
-            handleDetectedPayload(String(detected[0].rawValue), 'gallery');
+            handleDetectedPayload(String(detected[0].rawValue), source);
             return;
           }
         } catch {
@@ -344,7 +433,7 @@ export const QrScannerTool: React.FC<QrScannerToolProps> = ({ language, showToas
         const imgData = ctx.getImageData(0, 0, w, h);
         const decoded = jsQR(imgData.data, w, h, { inversionAttempts: 'attemptBoth' });
         if (decoded?.data) {
-          handleDetectedPayload(decoded.data, 'gallery');
+          handleDetectedPayload(decoded.data, source);
           return;
         }
       }
@@ -358,6 +447,44 @@ export const QrScannerTool: React.FC<QrScannerToolProps> = ({ language, showToas
           mai: 'चुनल गेल फोटो मे कोनो QR कोड नहि भेटल।',
         })
       );
+    },
+    [handleDetectedPayload, language, showToast]
+  );
+
+  useEffect(() => {
+    const prevCaptured = window.onAndroidCameraXCaptured;
+    window.onAndroidCameraXCaptured = (dataUrl: string) => {
+      if (dataUrl && activeTab === 'scan') {
+        void decodeQrFromDataUrl(dataUrl, 'camera').catch(() => {
+          showToast?.('Could not read captured image.');
+        });
+      }
+      prevCaptured?.(dataUrl);
+    };
+    return () => {
+      window.onAndroidCameraXCaptured = prevCaptured;
+    };
+  }, [activeTab, decodeQrFromDataUrl, showToast]);
+
+  const openPhoneCameraCapture = () => {
+    playTapSound();
+    if (isNativeCameraXAvailable()) {
+      const launched = launchNativeCameraXScanner('environment');
+      if (launched) return;
+    }
+    nativeCameraInputRef.current?.click();
+  };
+
+  const handleGalleryImageSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    const isCameraCapture = e.target === nativeCameraInputRef.current;
+    e.target.value = '';
+    if (!file) return;
+    playTapSound();
+
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      await decodeQrFromDataUrl(dataUrl, isCameraCapture ? 'camera' : 'gallery');
     } catch {
       showToast?.('Could not read selected image.');
     }
@@ -517,7 +644,12 @@ export const QrScannerTool: React.FC<QrScannerToolProps> = ({ language, showToas
               playsInline
               muted
               autoPlay
-              className={`w-full h-full object-cover ${cameraActive ? 'block' : 'hidden'}`}
+              onLoadedMetadata={() => {
+                void videoRef.current?.play().catch(() => {});
+              }}
+              className={`block w-full h-full object-cover transition-opacity duration-150 ${
+                cameraActive ? 'opacity-100' : 'opacity-0 pointer-events-none'
+              }`}
             />
 
             {cameraActive && (
@@ -564,14 +696,22 @@ export const QrScannerTool: React.FC<QrScannerToolProps> = ({ language, showToas
                 <div className="flex flex-wrap items-center justify-center gap-2">
                   <button
                     type="button"
-                    onClick={() => void startLiveScanner()}
+                    onClick={() => {
+                      if (cameraPermanentlyDenied && isAndroidNativeApp()) {
+                        openNativeAppSettings();
+                        return;
+                      }
+                      void startLiveScanner();
+                    }}
                     className="neu-btn-blue px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer"
                   >
-                    {pick5(language, { en: 'Retry Camera', ne: 'फेरि प्रयास', hi: 'पुनः प्रयास', bho: 'फेर से प्रयास', mai: 'पुनः प्रयास' })}
+                    {cameraPermanentlyDenied && isAndroidNativeApp()
+                      ? 'Open Settings'
+                      : pick5(language, { en: 'Retry Camera', ne: 'फेरि प्रयास', hi: 'पुनः प्रयास', bho: 'फेर से प्रयास', mai: 'पुनः प्रयास' })}
                   </button>
                   <button
                     type="button"
-                    onClick={() => nativeCameraInputRef.current?.click()}
+                    onClick={openPhoneCameraCapture}
                     className="px-3.5 py-2 rounded-xl bg-white/15 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                   >
                     <Camera className="w-3.5 h-3.5" />
@@ -650,10 +790,7 @@ export const QrScannerTool: React.FC<QrScannerToolProps> = ({ language, showToas
             </button>
             <button
               type="button"
-              onClick={() => {
-                playTapSound();
-                nativeCameraInputRef.current?.click();
-              }}
+              onClick={openPhoneCameraCapture}
               className="neu-btn py-3 px-2 rounded-2xl text-[11px] font-extrabold flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <Camera className="w-4 h-4 text-[#2455C5]" />

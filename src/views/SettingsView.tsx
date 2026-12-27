@@ -9,19 +9,12 @@ import {
   Monitor,
   ChevronRight,
   ChevronDown,
-  HardDrive,
   Trash2,
   Megaphone,
   Calendar,
   AlertTriangle,
   CheckCircle2,
   X,
-  Database,
-  History,
-  Smartphone,
-  RefreshCw,
-  FileCheck2,
-  Cloud,
   LifeBuoy,
 } from 'lucide-react';
 import { Language, Currency, UserProfile } from '../types';
@@ -32,7 +25,6 @@ import { pick5 } from '../utils/i18nHelper';
 import { getStoredTheme, setStoredTheme, subscribeTheme, ThemeMode } from '../utils/theme';
 import { useCalendarSystem, CalendarSystem } from '../utils/calendarPreference';
 import { PWAInstallButton } from '../components/PWAInstallButton';
-import { getRecycleBinItems, subscribeRecycleBin } from '../utils/recycleBinEngine';
 import {
   ACCOUNT_DELETION_CONFIRMATION_WORD,
   ACCOUNT_DELETION_EVENT,
@@ -62,7 +54,6 @@ interface SettingsViewProps {
   onOpenRecycleBin?: () => void;
   onOpenSyncStatus?: () => void;
   onOpenReminders?: () => void;
-  onOpenPermissionSetup?: () => void;
   onNavigate?: (view: string) => void;
   onOpenAdminPanel?: () => void;
   showToast: (msg: string) => void;
@@ -78,10 +69,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onOpenFeedbackModal,
   feedbackBadgeCount = 0,
   onOpenDirectAdModal,
-  onOpenRecycleBin,
-  onOpenSyncStatus,
-  onOpenPermissionSetup,
-  onNavigate,
   onOpenAdminPanel,
   showToast,
 }) => {
@@ -95,20 +82,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   // Global Calendar System state (BS vs AD, permanently persisted in localStorage)
   const [calendarSystem, setCalendarSystem] = useCalendarSystem();
-
-  const [recycleCount, setRecycleCount] = useState<number>(() =>
-    getRecycleBinItems({ uid: user?.uid }).length
-  );
-
-  useEffect(() => {
-    const unsubBin = subscribeRecycleBin(() =>
-      setRecycleCount(getRecycleBinItems({ uid: user?.uid }).length)
-    );
-    setRecycleCount(getRecycleBinItems({ uid: user?.uid }).length);
-    return () => {
-      unsubBin();
-    };
-  }, [user?.uid]);
 
   // Account Data Deletion ("Delete All My Data") States
   const activeAccountUid = user && !user.isGuest ? user.uid : user?.uid || 'guest_local';
@@ -132,7 +105,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const onDelEvent = () => {
       setDeletionRequest(getStoredAccountDeletionState(activeAccountUid));
       setDeletionNotification(getLatestDataDeletionNotification(activeAccountUid));
-      setRecycleCount(getRecycleBinItems({ uid: activeAccountUid }).length);
     };
     window.addEventListener(ACCOUNT_DELETION_EVENT, onDelEvent);
     return () => window.removeEventListener(ACCOUNT_DELETION_EVENT, onDelEvent);
@@ -195,263 +167,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   return (
     <div className="space-y-4 pb-2 select-none">
-      {/* Data Manager Dashboard Summary Card */}
-      {onNavigate && (
-        <button
-          type="button"
-          data-testid="settings-data-manager-dashboard-btn"
-          onClick={() => {
-            playTapSound();
-            onNavigate('data_manager_dashboard');
-          }}
-          className="w-full p-4 rounded-2xl neu-blue-panel text-white flex items-center justify-between gap-3 text-left cursor-pointer hover:brightness-[1.03] transition-all"
-        >
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-white/15 border border-white/25 text-white flex items-center justify-center shrink-0">
-              <Database className="w-5 h-5" />
-            </div>
-            <div className="min-w-0">
-              <p className="text-sm font-extrabold truncate">
-                {pick5(language, {
-                  en: 'Data Manager Dashboard',
-                  hi: 'डेटा मैनेजर डैशबोर्ड',
-                  bho: 'डेटा मैनेजर डैशबोर्ड',
-                  mai: 'डेटा मैनेजर डैशबोर्ड',
-                  ne: 'डेटा प्रबन्धक ड्यासबोर्ड',
-                })}
-              </p>
-              <p className="text-[11px] text-[#DCE7FF] truncate">
-                {pick5(language, {
-                  en: 'Live sync health, devices, backups, storage & history',
-                  hi: 'सिंक, जुड़े फोन, बैकअप, स्टोरेज और इतिहास एक जगह देखें',
-                  bho: 'सिंक, फोन, बैकअप, स्टोरेज आ इतिहास एक जगह देखीं',
-                  mai: 'सिंक, फोन, बैकअप, स्टोरेज आ इतिहास एक ठाम देखू',
-                  ne: 'सिङ्क, फोन, ब्याकअप, भण्डारण र इतिहास एकै ठाउँमा हेर्नुहोस्',
-                })}
-              </p>
-            </div>
-          </div>
-          <ChevronRight className="w-4 h-4 text-white/85 shrink-0" />
-        </button>
-      )}
-
-      {/* Data Management Area (8 Actions) */}
-      <div
-        className="p-4 rounded-2xl neu-card space-y-2.5"
-        data-testid="settings-data-management-area"
-      >
-        <div className="flex items-center justify-between gap-2 pb-1">
-          <span className="text-xs font-extrabold text-[#18243A] dark:text-[#EFF4FB] flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF]" />
-            <span>
-              {pick5(language, {
-                en: 'Data Management',
-                hi: 'डेटा प्रबंधन',
-                bho: 'डेटा प्रबंधन',
-                mai: 'डेटा प्रबंधन',
-                ne: 'डेटा व्यवस्थापन',
-              })}
-            </span>
-          </span>
-        </div>
-
-        <div className="space-y-2">
-          {/* 1. Sync Status */}
-          {onOpenSyncStatus && (
-            <button
-              type="button"
-              data-testid="settings-dm-sync-status"
-              onClick={() => {
-                playTapSound();
-                onOpenSyncStatus();
-              }}
-              className="w-full min-h-[46px] p-3 rounded-xl neu-btn flex items-center justify-between gap-2 text-left cursor-pointer"
-            >
-              <span className="flex items-center gap-2.5 min-w-0">
-                <RefreshCw className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" />
-                <span className="text-xs font-extrabold text-[#18243A] dark:text-[#EFF4FB] truncate">
-                  {pick5(language, {
-                    en: 'Sync Status',
-                    hi: 'सिंक स्थिति',
-                    bho: 'सिंक स्थिति',
-                    mai: 'सिंक स्थिति',
-                    ne: 'सिङ्क स्थिति',
-                  })}
-                </span>
-              </span>
-              <ChevronRight className="w-4 h-4 text-[#68758A] dark:text-[#94A3B8] shrink-0" />
-            </button>
-          )}
-
-          {/* 2. Recycle Bin */}
-          {onOpenRecycleBin && (
-            <button
-              type="button"
-              data-testid="settings-dm-recycle-bin"
-              onClick={() => {
-                playTapSound();
-                onOpenRecycleBin();
-              }}
-              className="w-full min-h-[46px] p-3 rounded-xl neu-btn flex items-center justify-between gap-2 text-left cursor-pointer"
-            >
-              <span className="flex items-center gap-2.5 min-w-0">
-                <Trash2 className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
-                <span className="text-xs font-extrabold text-[#18243A] dark:text-[#EFF4FB] truncate">
-                  {pick5(language, {
-                    en: 'Recycle Bin',
-                    hi: 'रीसायकल बिन',
-                    bho: 'रीसायकल बिन',
-                    mai: 'रीसायकल बिन',
-                    ne: 'रिसाइकल बिन',
-                  })}
-                </span>
-              </span>
-              <span className="flex items-center gap-2 shrink-0">
-                <span className="text-xs font-extrabold tabular-nums px-2 py-0.5 rounded-lg neu-inset-sm text-rose-600 dark:text-rose-400">
-                  {localizeNumberString(recycleCount, language)}
-                </span>
-                <ChevronRight className="w-4 h-4 text-[#68758A] dark:text-[#94A3B8]" />
-              </span>
-            </button>
-          )}
-
-          {/* 3. Version History */}
-          {onNavigate && (
-            <button
-              type="button"
-              data-testid="settings-dm-version-history"
-              onClick={() => {
-                playTapSound();
-                onNavigate('version_history');
-              }}
-              className="w-full min-h-[46px] p-3 rounded-xl neu-btn flex items-center justify-between gap-2 text-left cursor-pointer"
-            >
-              <span className="flex items-center gap-2.5 min-w-0">
-                <History className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" />
-                <span className="text-xs font-extrabold text-[#18243A] dark:text-[#EFF4FB] truncate">
-                  {pick5(language, {
-                    en: 'Version History',
-                    hi: 'संस्करण इतिहास',
-                    bho: 'बदलाव इतिहास',
-                    mai: 'संस्करण इतिहास',
-                    ne: 'संस्करण इतिहास',
-                  })}
-                </span>
-              </span>
-              <ChevronRight className="w-4 h-4 text-[#68758A] dark:text-[#94A3B8] shrink-0" />
-            </button>
-          )}
-
-          {/* 4. Connected Devices */}
-          {onNavigate && (
-            <button
-              type="button"
-              data-testid="settings-dm-connected-devices"
-              onClick={() => {
-                playTapSound();
-                onNavigate('connected_devices');
-              }}
-              className="w-full min-h-[46px] p-3 rounded-xl neu-btn flex items-center justify-between gap-2 text-left cursor-pointer"
-            >
-              <span className="flex items-center gap-2.5 min-w-0">
-                <Smartphone className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" />
-                <span className="text-xs font-extrabold text-[#18243A] dark:text-[#EFF4FB] truncate">
-                  {pick5(language, {
-                    en: 'Connected Devices',
-                    hi: 'जुड़े हुए फोन',
-                    bho: 'जुड़ल फोन',
-                    mai: 'जुड़ल फोन',
-                    ne: 'जडान भएका फोन',
-                  })}
-                </span>
-              </span>
-              <ChevronRight className="w-4 h-4 text-[#68758A] dark:text-[#94A3B8] shrink-0" />
-            </button>
-          )}
-
-          {/* 5. Storage Monitor */}
-          {onNavigate && (
-            <button
-              type="button"
-              data-testid="settings-dm-storage-monitor"
-              onClick={() => {
-                playTapSound();
-                onNavigate('storage_monitor');
-              }}
-              className="w-full min-h-[46px] p-3 rounded-xl neu-btn flex items-center justify-between gap-2 text-left cursor-pointer"
-            >
-              <span className="flex items-center gap-2.5 min-w-0">
-                <HardDrive className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" />
-                <span className="text-xs font-extrabold text-[#18243A] dark:text-[#EFF4FB] truncate">
-                  {pick5(language, {
-                    en: 'Storage Monitor',
-                    hi: 'स्टोरेज मॉनिटर',
-                    bho: 'स्टोरेज मॉनिटर',
-                    mai: 'स्टोरेज मॉनिटर',
-                    ne: 'भण्डारण मनिटर',
-                  })}
-                </span>
-              </span>
-              <ChevronRight className="w-4 h-4 text-[#68758A] dark:text-[#94A3B8] shrink-0" />
-            </button>
-          )}
-
-          {/* 6. Backup & Restore */}
-          {onNavigate && (
-            <button
-              type="button"
-              data-testid="settings-dm-backup-restore"
-              onClick={() => {
-                playTapSound();
-                onNavigate('backup_restore');
-              }}
-              className="w-full min-h-[46px] p-3 rounded-xl neu-btn flex items-center justify-between gap-2 text-left cursor-pointer"
-            >
-              <span className="flex items-center gap-2.5 min-w-0">
-                <Cloud className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" />
-                <span className="text-xs font-extrabold text-[#18243A] dark:text-[#EFF4FB] truncate">
-                  {pick5(language, {
-                    en: 'Backup & Restore',
-                    hi: 'बैकअप और रीस्टोर',
-                    bho: 'बैकअप आ रीस्टोर',
-                    mai: 'बैकअप आ रीस्टोर',
-                    ne: 'ब्याकअप र पुनर्स्थापना',
-                  })}
-                </span>
-              </span>
-              <ChevronRight className="w-4 h-4 text-[#68758A] dark:text-[#94A3B8] shrink-0" />
-            </button>
-          )}
-
-          {/* 7. Data Migration Status */}
-          {onNavigate && (
-            <button
-              type="button"
-              data-testid="settings-dm-data-migration"
-              onClick={() => {
-                playTapSound();
-                onNavigate('data_migration');
-              }}
-              className="w-full min-h-[46px] p-3 rounded-xl neu-btn flex items-center justify-between gap-2 text-left cursor-pointer"
-            >
-              <span className="flex items-center gap-2.5 min-w-0">
-                <FileCheck2 className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" />
-                <span className="text-xs font-extrabold text-[#18243A] dark:text-[#EFF4FB] truncate">
-                  {pick5(language, {
-                    en: 'Data Migration Status',
-                    hi: 'डेटा माइग्रेशन स्थिति',
-                    bho: 'डेटा अपग्रेड स्थिति',
-                    mai: 'डेटा माइग्रेशन स्थिति',
-                    ne: 'डेटा माइग्रेसन स्थिति',
-                  })}
-                </span>
-              </span>
-              <ChevronRight className="w-4 h-4 text-[#68758A] dark:text-[#94A3B8] shrink-0" />
-            </button>
-          )}
-        </div>
-      </div>
-
       {/* Offline Web App Install Button (auto-hidden inside Android app or already installed) */}
       <PWAInstallButton language={language} />
 
@@ -786,33 +501,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
             <ChevronRight className="w-4 h-4 text-[#68758A] dark:text-[#94A3B8]" />
           </span>
-        </button>
-      )}
-
-      {/* App Permissions Management Link */}
-      {onOpenPermissionSetup && (
-        <button
-          type="button"
-          data-testid="settings-app-permissions-btn"
-          onClick={() => {
-            playTapSound();
-            onOpenPermissionSetup();
-          }}
-          className="w-full min-h-[52px] p-4 rounded-2xl neu-pressable flex items-center justify-between text-[#18243A] dark:text-[#EFF4FB] font-bold text-xs cursor-pointer"
-        >
-          <span className="flex items-center gap-2.5">
-            <ShieldCheck className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF]" />
-            <span>
-              {pick5(language, {
-                en: 'App Permissions (Camera, Mic, Alerts)',
-                hi: 'ऐप अनुमतियाँ (कैमरा, माइक, सूचना)',
-                bho: 'ऐप अनुमति (कैमरा, माइक, सूचना)',
-                mai: 'ऐप अनुमति (कैमरा, माइक, सूचना)',
-                ne: 'एप अनुमतिहरू (क्यामेरा, माइक, सूचना)',
-              })}
-            </span>
-          </span>
-          <ChevronRight className="w-4 h-4 text-[#68758A] dark:text-[#94A3B8]" />
         </button>
       )}
 

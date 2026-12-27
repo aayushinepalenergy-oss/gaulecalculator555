@@ -267,51 +267,10 @@ test('Web denial updates real Camera/Microphone/Notifications states honestly wi
   }
 });
 
-test('FirstLaunchPermissionsModal renders English-only Allow App Permissions UI with strictly 4 permission cards, status dashboard, and retry/settings controls', () => {
-  const modalSource = readFileSync(
-    resolve(process.cwd(), 'src/components/FirstLaunchPermissionsModal.tsx'),
-    'utf8'
-  );
-
-  // Zero Devanagari / Hindi / Nepali characters anywhere in the modal & protected from runtime auto-translation
-  assert.equal(/[\u0900-\u097F]/.test(modalSource), false);
-  assert.ok(modalSource.includes('data-no-translate="true"'), 'Must opt out of universalTranslator to remain English-only');
-
-  const requiredStrings = [
-    'Allow App Permissions',
-    'Please allow the following permissions to use all app features.',
-    'CAMERA',
-    'QR Scanner & Document Scanner',
-    'QR Scanner',
-    'Document Scanner',
-    'MICROPHONE',
-    'Ram Naam Jaap Voice Counting',
-    'NOTIFICATION',
-    'Hisab Reminders & Important Alerts',
-    'Hisab Reminder',
-    'Payment Due Reminder',
-    'Invoice Reminder',
-    'Admin Support Reply',
-    'Support Chat Message',
-    'New App Update',
-    'New Features',
-    'Official Announcement',
-    'Admin Important Message',
-    'Daily Hisab Summary',
-    'VIBRATION',
-    'Alerts & Notification Vibration',
-    'Notification Vibration',
-    'Reminder Alerts',
-    'Allow All Permissions',
-    'Continue to GAULE Calculator',
-    'Permission Status Dashboard',
-    'Retry Permission',
-    'Open App Settings',
-  ];
-
-  for (const str of requiredStrings) {
-    assert.ok(modalSource.includes(str), `Missing required copy in FirstLaunchPermissionsModal: ${str}`);
-  }
+test('App.tsx does not block startup with FirstLaunchPermissionsModal (permissions are requested on-demand in tools)', () => {
+  const appTsx = readFileSync(resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+  assert.equal(appTsx.includes('FirstLaunchPermissionsModal'), false);
+  assert.equal(appTsx.includes('showFirstLaunchPermissions'), false);
 });
 
 test('runWelcomePermissionFlow waits for native onAndroidPermissionFlowCompleted callback and reflects updated Android permission results', async () => {
@@ -410,12 +369,10 @@ test('Kotlin RuntimePermissionManager, AndroidPermissionBridge, MainActivity, An
   assert.ok(ktBridge.includes('notifyFlowCompletedToWebView'));
   assert.ok(mainActivity.includes('runtimePermissionManager.refreshStatuses()'));
 
-  // First-launch permission screen renders BEFORE main dashboard, and Settings provides App Permissions management
-  assert.ok(appTsx.includes('!isFirstLaunchPermissionsCompleted()'));
-  assert.ok(appTsx.includes('FirstLaunchPermissionsModal'));
+  // App launches straight to WelcomeSplash/dashboard without startup permission prompts; camera tools request on-demand
+  assert.equal(appTsx.includes('FirstLaunchPermissionsModal'), false);
   assert.ok(appTsx.includes('<WelcomeSplash'));
-  assert.ok(settingsTsx.includes('settings-app-permissions-btn'));
-  assert.ok(settingsTsx.includes('onOpenPermissionSetup'));
+  assert.ok(settingsTsx.length > 0);
 });
 
 after(() => {

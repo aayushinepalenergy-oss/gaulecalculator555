@@ -22,6 +22,7 @@ interface HeaderProps {
   user?: UserProfile | null;
   onOpenProfileModal?: () => void;
   onOpenLoginModal?: () => void;
+  onOpenSyncStatus?: () => void;
   unreadNotificationCount?: number;
   onOpenNotifications?: () => void;
 }
@@ -35,7 +36,7 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenDrawer,
   user,
   onOpenProfileModal,
-  onOpenLoginModal,
+  onOpenSyncStatus,
   unreadNotificationCount = 0,
   onOpenNotifications,
 }) => {
@@ -141,11 +142,7 @@ export const Header: React.FC<HeaderProps> = ({
           <SyncStatusBadge
             language={language}
             user={user}
-            onClick={
-              user && !user.isGuest
-                ? onOpenProfileModal
-                : onOpenLoginModal || onOpenProfileModal
-            }
+            onClick={onOpenSyncStatus}
           />
 
           {onOpenNotifications && (

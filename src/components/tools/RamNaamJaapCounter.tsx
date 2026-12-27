@@ -89,7 +89,13 @@ import {
   isAndroidJaapBridgeAvailable,
   NativeAndroidJaapCapabilities,
   NativeAndroidJaapStateSnapshot,
+  openNativeAppSettings,
 } from '../../utils/androidBridge';
+import {
+  getPermissionSnapshot,
+  openPermissionSystemSettings,
+  requestSinglePermission,
+} from '../../utils/permissionManager';
 import { syncEngine } from '../../firebase/syncEngine';
 
 interface RamNaamJaapCounterProps {
@@ -960,19 +966,8 @@ export const RamNaamJaapCounter: React.FC<RamNaamJaapCounterProps> = ({
       }
     }
 
-    // Web path: verify SpeechRecognition support first
-    if (!getBrowserSpeechRecognitionCtor()) {
-      setErrorCode('OFFLINE_HINDI_UNAVAILABLE');
-      setErrorMessage(
-        isHindiLike
-          ? 'इस ब्राउज़र में ऑफ़लाइन हिंदी वॉइस पहचान उपलब्ध नहीं है। पूर्ण ऑफ़लाइन और लॉक-स्क्रीन जाप के लिए Android APK उपयोग करें।'
-          : 'Offline Hindi speech recognition is unavailable in this browser. Use the Android APK with offline Hindi (hi-IN) installed.'
-      );
-      return;
-    }
-
-    // Request microphone permission ONLY when not already granted so we don't needlessly
-    // open and immediately close the mic stream (ON->OFF->ON blink) right before rec.start().
+    // Request microphone permission FIRST inside the user gesture (when not already granted)
+    // so browsers without SpeechRecognition also prompt for mic permission at Start Jaap.
     let micAlreadyGranted = false;
     try {
       if (navigator.permissions?.query) {
@@ -998,6 +993,7 @@ export const RamNaamJaapCounter: React.FC<RamNaamJaapCounterProps> = ({
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         // Immediately stop raw media stream tracks — never record or store raw audio
         stream.getTracks().forEach((track) => track.stop());
+        micAlreadyGranted = true;
       } catch {
         setErrorCode('MICROPHONE_PERMISSION_DENIED');
         setErrorMessage(
@@ -1007,6 +1003,17 @@ export const RamNaamJaapCounter: React.FC<RamNaamJaapCounterProps> = ({
         );
         return;
       }
+    }
+
+    // Web path: verify SpeechRecognition support after microphone permission check
+    if (!getBrowserSpeechRecognitionCtor()) {
+      setErrorCode('OFFLINE_HINDI_UNAVAILABLE');
+      setErrorMessage(
+        isHindiLike
+          ? 'इस ब्राउज़र में ऑफ़लाइन हिंदी वॉइस पहचान उपलब्ध नहीं है। पूर्ण ऑफ़लाइन और लॉक-स्क्रीन जाप के लिए Android APK उपयोग करें।'
+          : 'Offline Hindi speech recognition is unavailable in this browser. Use the Android APK with offline Hindi (hi-IN) installed.'
+      );
+      return;
     }
 
     const now = Date.now();
@@ -1037,6 +1044,76 @@ export const RamNaamJaapCounter: React.FC<RamNaamJaapCounterProps> = ({
       mode
     );
     startWebRecognizer();
+  };
+
+  const handleRequestMicrophonePermission = async () => {
+    if (isNativeAndroid) {
+      const micItem = getPermissionSnapshot().items.find((item) => item.id === 'microphone');
+      if (micItem?.requiresSettings) {
+        const opened = openPermissionSystemSettings('microphone') || openNativeAppSettings();
+        if (opened) {
+          showToast?.(
+            isHindiLike
+              ? 'App Settings में जाकर Microphone अनुमति चालू करें, फिर वापस आकर Start दबाएं।'
+              : 'Enable Microphone permission in App Settings, then return and tap Start.'
+          );
+        }
+        return;
+      }
+      const nextSnap = await requestSinglePermission('microphone');
+      const updated = nextSnap.items.find((item) => item.id === 'microphone');
+      if (updated?.status === 'Permission Granted') {
+        setErrorCode(null);
+        setErrorMessage(null);
+        void handleStart();
+      } else if (updated?.requiresSettings) {
+        openPermissionSystemSettings('microphone') || openNativeAppSettings();
+      } else {
+        showToast?.(
+          isHindiLike
+            ? 'कृपया माइक्रोफोन अनुमति Allow करें।'
+            : 'Please allow Microphone permission to start counting.'
+        );
+      }
+      return;
+    }
+
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      showToast?.(
+        isHindiLike
+          ? 'इस ब्राउज़र में माइक्रोफोन एक्सेस उपलब्ध नहीं है।'
+          : 'Microphone access is unavailable in this browser.'
+      );
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream.getTracks().forEach((track) => track.stop());
+      setErrorCode(null);
+      setErrorMessage(null);
+      if (getBrowserSpeechRecognitionCtor()) {
+        void handleStart();
+      } else {
+        showToast?.(
+          isHindiLike
+            ? 'माइक्रोफोन अनुमति मिल गई है।'
+            : 'Microphone permission granted.'
+        );
+      }
+    } catch {
+      setErrorCode('MICROPHONE_PERMISSION_DENIED');
+      setErrorMessage(
+        isHindiLike
+          ? 'ब्राउज़र सेटिंग्स में माइक्रोफोन अनुमति बंद है। कृपया साइट सेटिंग्स से माइक्रोफोन चालू करें।'
+          : 'Microphone permission is blocked in browser settings. Please allow Microphone in site settings.'
+      );
+      showToast?.(
+        isHindiLike
+          ? 'ब्राउज़र साइट सेटिंग्स में Microphone Allow करें।'
+          : 'Allow Microphone in your browser site settings.'
+      );
+    }
   };
 
   const handlePause = () => {
@@ -1605,6 +1682,31 @@ export const RamNaamJaapCounter: React.FC<RamNaamJaapCounterProps> = ({
                     {errorMessage}
                   </p>
                   <div className="mt-2.5 flex flex-wrap gap-2">
+                    {errorCode === 'MICROPHONE_PERMISSION_DENIED' && (
+                      <button
+                        type="button"
+                        data-testid="jaap-allow-mic-btn"
+                        onClick={() => void handleRequestMicrophonePermission()}
+                        className="h-9 px-3 rounded-lg bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Mic className="w-3.5 h-3.5" />
+                        <span>
+                          {isHindiLike ? 'माइक्रोफोन अनुमति दें (Allow Mic)' : 'Allow Microphone'}
+                        </span>
+                      </button>
+                    )}
+                    {isNativeAndroid && errorCode === 'MICROPHONE_PERMISSION_DENIED' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          openPermissionSystemSettings('microphone') || openNativeAppSettings();
+                        }}
+                        className="h-9 px-3 rounded-lg border border-[#FCA5A5] dark:border-[#7F1D1D] bg-white/70 dark:bg-[#1F1215] text-xs font-semibold text-[#991B1B] dark:text-[#FECACA] flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Settings className="w-3.5 h-3.5" />
+                        <span>{isHindiLike ? 'App Settings खोलें' : 'Open App Settings'}</span>
+                      </button>
+                    )}
                     {isNativeAndroid && errorCode === 'OFFLINE_HINDI_UNAVAILABLE' && (
                       <>
                         <button
@@ -1623,6 +1725,19 @@ export const RamNaamJaapCounter: React.FC<RamNaamJaapCounterProps> = ({
                           </span>
                         </button>
                       </>
+                    )}
+                    {!isNativeAndroid && errorCode === 'OFFLINE_HINDI_UNAVAILABLE' && (
+                      <button
+                        type="button"
+                        data-testid="jaap-allow-mic-btn"
+                        onClick={() => void handleRequestMicrophonePermission()}
+                        className="h-9 px-3 rounded-lg bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Mic className="w-3.5 h-3.5" />
+                        <span>
+                          {isHindiLike ? 'माइक्रोफोन अनुमति जांचें' : 'Allow Microphone'}
+                        </span>
+                      </button>
                     )}
                     <button
                       type="button"

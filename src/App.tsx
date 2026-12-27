@@ -105,12 +105,7 @@ import {
   subscribeMyAccountGovernance,
 } from './utils/userGovernanceClient';
 import { notificationEngine } from './utils/notificationEngine';
-import { FirstLaunchPermissionsModal } from './components/FirstLaunchPermissionsModal';
-import {
-  isFirstLaunchPermissionsCompleted,
-  markFirstLaunchPermissionsCompleted,
-  syncAllPermissions,
-} from './utils/permissionManager';
+import { syncAllPermissions } from './utils/permissionManager';
 import {
   attachAndroidFcmTokenRefreshHandler,
   registerFcmTokenForUser,
@@ -261,11 +256,6 @@ export default function App() {
     }
     return true;
   });
-  const [showFirstLaunchPermissions, setShowFirstLaunchPermissions] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    return !isFirstLaunchPermissionsCompleted();
-  });
-  const [isGuidedPermissionsOpen, setIsGuidedPermissionsOpen] = useState<boolean>(false);
   const [appConfig, setAppConfig] = useState<ProtectedAppConfig>(() => appConfigManager.getConfig());
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [isAppLocked, setIsAppLocked] = useState<boolean>(
@@ -758,9 +748,9 @@ export default function App() {
   // Global full-APK + saved-data language translation
   useGlobalLanguageTranslator(language);
 
-  // Idle-preload core bottom tabs and top Home calculators after splash/permissions disappear
+  // Idle-preload core bottom tabs and top Home calculators after splash disappears
   useEffect(() => {
-    if (showWelcomeSplash || showFirstLaunchPermissions || typeof window === 'undefined') return;
+    if (showWelcomeSplash || typeof window === 'undefined') return;
     let cancelled = false;
     const loaders = [
       loadToolsView,
@@ -806,7 +796,7 @@ export default function App() {
       if (timerId !== null) window.clearTimeout(timerId);
       if (idleId !== null && w.cancelIdleCallback) w.cancelIdleCallback(idleId);
     };
-  }, [showWelcomeSplash, showFirstLaunchPermissions]);
+  }, [showWelcomeSplash]);
 
   // Keep latest modal & navigation state accessible to Android hardware Back button
   const backContextRef = useRef<{
@@ -825,13 +815,6 @@ export default function App() {
     currentView,
     canCloseLogin: true,
     closeTopModalIfOpen: () => {
-      if (showFirstLaunchPermissions) {
-        markFirstLaunchPermissionsCompleted();
-        setShowFirstLaunchPermissions(false);
-        setShowWelcomeSplash(false);
-        return true;
-      }
-      if (isGuidedPermissionsOpen) { setIsGuidedPermissionsOpen(false); return true; }
       if (showWelcomeSplash) {
         try {
           sessionStorage.setItem(WELCOME_SHOWN_SESSION_KEY, '1');
@@ -1282,32 +1265,6 @@ export default function App() {
     ? ALL_CALCULATORS.find((c) => c.id === activeToolId)
     : null;
 
-  // First-Launch Permission Screen: shown once BEFORE opening the main GAULE Calculator dashboard
-  if (showFirstLaunchPermissions && !isAppLocked) {
-    return (
-      <>
-        <FirstLaunchPermissionsModal
-          isOpen={true}
-          language={language}
-          isReviewMode={false}
-          onClose={() => {
-            markFirstLaunchPermissionsCompleted();
-            setShowFirstLaunchPermissions(false);
-            setShowWelcomeSplash(false);
-            setIsGuidedPermissionsOpen(false);
-          }}
-          showToast={showToast}
-        />
-        <FriendlyErrorBanner language={language} />
-        {toastMessage && (
-          <div className="fixed top-[calc(4.75rem+env(safe-area-inset-top,0px))] left-1/2 -translate-x-1/2 z-[95] neu-blue-panel text-white text-xs font-bold py-2 px-4 rounded-2xl max-w-[calc(100vw-2rem)] text-center break-words shadow-xl pointer-events-none">
-            {toastMessage}
-          </div>
-        )}
-      </>
-    );
-  }
-
   // Complete separation for Hamro Pasal
   if (currentView === 'hamro_pasal' && !appConfig.features.disableHamroPasal) {
     return (
@@ -1320,7 +1277,7 @@ export default function App() {
             onReturnToCalculator={handleBack}
           />
         </Suspense>
-        {showWelcomeSplash && !showFirstLaunchPermissions && !isAppLocked && (
+        {showWelcomeSplash && !isAppLocked && (
           <WelcomeSplash
             language={language}
             onComplete={() => setShowWelcomeSplash(false)}
@@ -1429,6 +1386,7 @@ export default function App() {
             }
           }}
           onOpenLoginModal={() => setIsLoginModalOpen(true)}
+          onOpenSyncStatus={() => setIsSyncStatusOpen(true)}
           unreadNotificationCount={unreadNotificationCount}
           onOpenNotifications={() => setIsNotificationsOpen(true)}
           />
@@ -1717,7 +1675,6 @@ export default function App() {
                 onLogout={handleLogout}
                 onOpenRecycleBin={() => navigateTo('recycle_bin')}
                 onOpenSyncStatus={() => setIsSyncStatusOpen(true)}
-                onOpenPermissionSetup={() => setIsGuidedPermissionsOpen(true)}
                 onNavigate={navigateTo}
                 onOpenAdminPanel={isAuthorizedAdminUser ? openAdminPanel : undefined}
                 showToast={showToast}
@@ -2245,25 +2202,12 @@ export default function App() {
         <FriendlyErrorBanner language={language} />
 
         {/* Cold-Launch Welcome Splash Theme -> Directly reveals Dashboard */}
-        {showWelcomeSplash && !showFirstLaunchPermissions && !isAppLocked && (
+        {showWelcomeSplash && !isAppLocked && (
           <WelcomeSplash
             language={language}
             onComplete={() => {
               setShowWelcomeSplash(false);
             }}
-          />
-        )}
-
-        {/* Guided Permission Review (explicitly opened only) */}
-        {isGuidedPermissionsOpen && !isAppLocked && (
-          <FirstLaunchPermissionsModal
-            isOpen={true}
-            language={language}
-            isReviewMode={true}
-            onClose={() => {
-              setIsGuidedPermissionsOpen(false);
-            }}
-            showToast={showToast}
           />
         )}
 

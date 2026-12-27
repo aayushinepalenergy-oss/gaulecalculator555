@@ -775,21 +775,10 @@ test('Tests P, Q, S & T: UI Jargon/Clear-Cache Audit, Dashboard 13 Metrics, Pure
     assert.equal(bannedTextPattern.test(src), false, 'Part 2 UI must contain ZERO banned jargon or Clear Cache text');
   }
 
-  // SettingsView has Data Manager Dashboard + 8 Data Management actions
-  for (const tid of [
-    'settings-data-manager-dashboard-btn',
-    'settings-data-management-area',
-    'settings-dm-sync-status',
-    'settings-dm-recycle-bin',
-    'settings-dm-version-history',
-    'settings-dm-connected-devices',
-    'settings-dm-storage-monitor',
-    'settings-dm-backup-restore',
-    'settings-dm-data-migration',
-    'settings-delete-all-data-btn',
-  ]) {
-    assert.ok(settingsSrc.includes(tid), `SettingsView must expose ${tid}`);
-  }
+  // SettingsView retains Delete All My Data (Data Manager Dashboard & Data Management area removed per user request)
+  assert.ok(settingsSrc.includes('settings-delete-all-data-btn'), 'SettingsView must expose settings-delete-all-data-btn');
+  assert.equal(settingsSrc.includes('settings-data-manager-dashboard-btn'), false);
+  assert.equal(settingsSrc.includes('settings-data-management-area'), false);
 
   // App.tsx wires background recovery + auto backup + all modals/views
   assert.ok(appSrc.includes('DeviceLimitModal'));
