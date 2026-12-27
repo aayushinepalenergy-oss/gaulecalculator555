@@ -33,8 +33,13 @@ import {
   SuperAdminSecurityPolicy,
   BackupPolicyConfig,
   MaintenanceUpdateConfig,
+  PrivacyPolicyConfig,
   ToolCategory,
 } from '../types';
+import {
+  DEFAULT_PRIVACY_POLICY,
+  normalizePrivacyPolicyConfig,
+} from '../data/defaultPrivacyPolicy';
 
 const CONFIG_STORAGE_KEY = 'ghaule_protected_app_config_v1';
 export const DEFAULT_APP_LOGO = '/gaule-logo-192.webp';
@@ -93,6 +98,7 @@ export const DEFAULT_PROTECTED_CONFIG: ProtectedAppConfig = {
     updatedAt: 0,
     updatedBy: 'system',
   },
+  privacyPolicy: normalizePrivacyPolicyConfig(DEFAULT_PRIVACY_POLICY),
   configVersion: 1,
   updatedAt: 0,
   updatedBy: 'system',
@@ -156,6 +162,7 @@ class AppConfigManager {
       securityPolicy: { ...base.securityPolicy, ...(raw.securityPolicy || {}) },
       backupPolicy: { ...base.backupPolicy, ...(raw.backupPolicy || {}) },
       maintenance: { ...base.maintenance, ...(raw.maintenance || {}) },
+      privacyPolicy: normalizePrivacyPolicyConfig(raw.privacyPolicy),
       configVersion: Number(raw.configVersion) || 1,
       updatedAt: Number(raw.updatedAt) || Date.now(),
       updatedBy: raw.updatedBy || 'system',
@@ -324,6 +331,10 @@ class AppConfigManager {
 
   public getBranding(): AppBrandingConfig {
     return { ...this.config.branding };
+  }
+
+  public getPrivacyPolicy(): PrivacyPolicyConfig {
+    return normalizePrivacyPolicyConfig(this.config.privacyPolicy);
   }
 
   public isToolEnabled(toolId: string, category?: ToolCategory): boolean {
@@ -636,6 +647,37 @@ class AppConfigManager {
       next,
       `Updated maintenance/updates (maintenanceMode=${next.maintenance.maintenanceMode}, latestVersion=${next.maintenance.latestAppVersion})`
     );
+  }
+
+  public async updatePrivacyPolicy(
+    updates: Partial<PrivacyPolicyConfig>
+  ): Promise<{ success: boolean; error?: string }> {
+    const authCheck = this.assertSuperAdmin('updatePrivacyPolicy');
+    if (authCheck.ok === false) return { success: false, error: authCheck.error };
+
+    const now = Date.now();
+    const next = this.cloneConfig(this.config);
+    const mergedPolicy = normalizePrivacyPolicyConfig({
+      ...(next.privacyPolicy || DEFAULT_PRIVACY_POLICY),
+      ...updates,
+      updatedAt: now,
+      updatedBy: authCheck.actorEmail,
+    });
+    next.privacyPolicy = mergedPolicy;
+    next.configVersion += 1;
+    next.updatedAt = now;
+    next.updatedBy = authCheck.actorEmail;
+
+    return this.persistUpdate(
+      next,
+      `Updated Privacy Policy (${mergedPolicy.sections.length} sections, lastUpdated=${mergedPolicy.lastUpdatedEn})`
+    );
+  }
+
+  public async resetPrivacyPolicy(): Promise<{ success: boolean; error?: string }> {
+    return this.updatePrivacyPolicy({
+      ...normalizePrivacyPolicyConfig(DEFAULT_PRIVACY_POLICY),
+    });
   }
 }
 

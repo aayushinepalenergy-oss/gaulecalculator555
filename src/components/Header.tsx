@@ -7,6 +7,7 @@ import { pick5 } from '../utils/i18nHelper';
 import { getStoredTheme, resolveTheme, setStoredTheme, subscribeTheme } from '../utils/theme';
 import { appConfigManager, DEFAULT_APP_LOGO } from '../utils/appConfigManager';
 import { SyncStatusBadge } from './SyncStatusBadge';
+import { BlueTickBadge, hasOfficialBlueTick } from './common/BlueTickBadge';
 
 interface HeaderProps {
   currentView: string;
@@ -219,10 +220,19 @@ export const Header: React.FC<HeaderProps> = ({
                 )}
               </span>
               {user && !user.isGuest && (
-                <span
-                  aria-hidden="true"
-                  className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-400 border-2 border-[#12316B]"
-                />
+                hasOfficialBlueTick(user) ? (
+                  <span
+                    data-testid="header-blue-tick-badge"
+                    className="absolute -bottom-1 -right-1 rounded-full bg-[#12316B] p-0.5 flex items-center justify-center shadow-xs"
+                  >
+                    <BlueTickBadge size="xs" />
+                  </span>
+                ) : (
+                  <span
+                    aria-hidden="true"
+                    className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-400 border-2 border-[#12316B]"
+                  />
+                )
               )}
             </button>
           )}

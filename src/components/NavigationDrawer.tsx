@@ -30,6 +30,7 @@ import { getStoredTheme, setStoredTheme, subscribeTheme, ThemeMode } from '../ut
 import { appConfigManager, DEFAULT_APP_LOGO } from '../utils/appConfigManager';
 import { getRecycleBinItems, subscribeRecycleBin } from '../utils/recycleBinEngine';
 import { PWAInstallButton } from './PWAInstallButton';
+import { BlueTickBadge, hasOfficialBlueTick } from './common/BlueTickBadge';
 
 interface NavigationDrawerProps {
   isOpen: boolean;
@@ -438,10 +439,13 @@ export const NavigationDrawer: React.FC<NavigationDrawerProps> = ({
                         <UserCircle2 className="w-5 h-5 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" />
                       )}
                       <span className="flex flex-col min-w-0 text-left">
-                        <span className="truncate leading-tight" data-no-translate="true">
-                          {user.name && !/^guest/i.test(user.name)
-                            ? user.name
-                            : pick5(language, { en: 'My Profile', hi: 'मेरा प्रोफ़ाइल', bho: 'हमार प्रोफाइल', mai: 'हमर प्रोफाइल', ne: 'मेरो प्रोफाइल' })}
+                        <span className="flex items-center gap-1 min-w-0">
+                          <span className="truncate leading-tight" data-no-translate="true">
+                            {user.name && !/^guest/i.test(user.name)
+                              ? user.name
+                              : pick5(language, { en: 'My Profile', hi: 'मेरा प्रोफ़ाइल', bho: 'हमार प्रोफाइल', mai: 'हमर प्रोफाइल', ne: 'मेरो प्रोफाइल' })}
+                          </span>
+                          {hasOfficialBlueTick(user) && <BlueTickBadge size="xs" />}
                         </span>
                         {user.email && (
                           <span className="text-[10px] font-medium text-[#68758A] dark:text-[#94A3B8] truncate" data-no-translate="true">

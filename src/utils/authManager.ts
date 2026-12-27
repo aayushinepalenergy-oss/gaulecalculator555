@@ -53,7 +53,10 @@ import { uidMigrationAuditor } from './uidMigrationAuditor';
 import { securityAuditLogger } from './securityAuditLogger';
 import { userDriveCrypto } from '../security/userDriveCrypto';
 import { clearNavigationSession } from './navigationSession';
-import { syncUserOperationalHeartbeat } from './userGovernanceClient';
+import {
+  subscribeMyAccountGovernance,
+  syncUserOperationalHeartbeat,
+} from './userGovernanceClient';
 import { UserNotificationRecord, UserProfile } from '../types';
 
 const ACTIVE_ACCOUNT_KEY = 'ghaule_active_account';
@@ -246,6 +249,8 @@ class AuthManager {
     errorInfo?: AuthErrorInfo;
   }> | null = null;
   private migratedAuditUids = new Set<string>();
+  private governanceUnsub: (() => void) | null = null;
+  private governanceSubscribedUid: string | null = null;
 
   constructor() {
     this.loadRateLimitState();
@@ -549,6 +554,11 @@ class AuthManager {
         phoneLocked: Boolean(user.phoneLocked || (user.phoneNumber && user.phoneNumber.trim().length >= 7)),
         profileLocked: Boolean(user.profileLocked),
         verifiedAt: user.verifiedAt,
+        accountStatus: user.accountStatus,
+        accountStatusReason: user.accountStatusReason,
+        verificationStatus: user.verificationStatus,
+        blueTick: Boolean(user.blueTick === true && user.verificationStatus === 'approved'),
+        verificationReason: user.verificationReason,
       };
       localStorage.setItem(this.getIdentityStorageKey(user.uid), JSON.stringify(payload));
       preloadUserPhotoForCanvas(user.photoURL);
@@ -599,15 +609,18 @@ class AuthManager {
       phoneLocked: wasPhoneLocked || Boolean(finalPhone && finalPhone.length >= 7),
       profileLocked,
       verifiedAt,
-      accountStatus: activeSame?.accountStatus || base.accountStatus,
-      accountStatusReason: activeSame?.accountStatusReason ?? base.accountStatusReason,
+      accountStatus: activeSame?.accountStatus || base.accountStatus || saved?.accountStatus,
+      accountStatusReason:
+        activeSame?.accountStatusReason ?? base.accountStatusReason ?? saved?.accountStatusReason,
       accountStatusUpdatedAt: activeSame?.accountStatusUpdatedAt ?? base.accountStatusUpdatedAt,
-      verificationStatus: activeSame?.verificationStatus ?? base.verificationStatus,
+      verificationStatus:
+        activeSame?.verificationStatus ?? base.verificationStatus ?? saved?.verificationStatus,
       blueTick: Boolean(
-        (activeSame?.blueTick ?? base.blueTick) === true &&
-          (activeSame?.verificationStatus ?? base.verificationStatus) === 'approved'
+        (activeSame?.blueTick ?? base.blueTick ?? saved?.blueTick) === true &&
+          (activeSame?.verificationStatus ?? base.verificationStatus ?? saved?.verificationStatus) === 'approved'
       ),
-      verificationReason: activeSame?.verificationReason ?? base.verificationReason,
+      verificationReason:
+        activeSame?.verificationReason ?? base.verificationReason ?? saved?.verificationReason,
       verifiedBy: activeSame?.verifiedBy ?? base.verifiedBy,
     };
   }
@@ -798,6 +811,7 @@ class AuthManager {
             return;
           }
           await this.applyOperationalHeartbeat(this.activeUser || activeRef);
+          this.startGovernanceSubscription(activeRef.uid);
           await this.syncUserDataFromCloud(activeRef.uid);
           syncEngine.startLiveMultiDeviceSync(activeRef.uid);
         }
@@ -827,6 +841,81 @@ class AuthManager {
     this.notificationListeners.forEach((l) => l(this.latestNotifications));
   }
 
+  private stopGovernanceSubscription(): void {
+    if (this.governanceUnsub) {
+      try {
+        this.governanceUnsub();
+      } catch {
+        // ignore unsubscribe error
+      }
+      this.governanceUnsub = null;
+    }
+    this.governanceSubscribedUid = null;
+  }
+
+  private startGovernanceSubscription(uid: string): void {
+    if (!uid || uid.startsWith('guest_')) {
+      this.stopGovernanceSubscription();
+      return;
+    }
+    if (this.governanceSubscribedUid === uid && this.governanceUnsub) {
+      return;
+    }
+    this.stopGovernanceSubscription();
+    this.governanceSubscribedUid = uid;
+    this.governanceUnsub = subscribeMyAccountGovernance(uid, (gov) => {
+      this.applyGovernanceSnapshotToActiveUser(uid, gov);
+    });
+  }
+
+  public applyGovernanceSnapshotToActiveUser(
+    uid: string,
+    gov: {
+      accountStatus?: UserProfile['accountStatus'];
+      accountStatusReason?: string;
+      verificationStatus?: UserProfile['verificationStatus'];
+      blueTick?: boolean;
+      verificationReason?: string;
+      verifiedAt?: number | null;
+    }
+  ): boolean {
+    if (!this.activeUser || this.activeUser.uid !== uid || this.activeUser.isGuest) {
+      return false;
+    }
+    const nextStatus = gov.accountStatus || this.activeUser.accountStatus || 'active';
+    const nextVerification = gov.verificationStatus || 'not_verified';
+    const nextBlueTick = Boolean(gov.blueTick === true && nextVerification === 'approved');
+    const nextVerifiedAt =
+      typeof gov.verifiedAt === 'number' ? gov.verifiedAt : this.activeUser.verifiedAt;
+    const changed =
+      this.activeUser.accountStatus !== nextStatus ||
+      (this.activeUser.accountStatusReason || '') !== (gov.accountStatusReason || '') ||
+      (this.activeUser.verificationStatus || 'not_verified') !== nextVerification ||
+      Boolean(this.activeUser.blueTick) !== nextBlueTick ||
+      (this.activeUser.verificationReason || '') !== (gov.verificationReason || '') ||
+      this.activeUser.verifiedAt !== nextVerifiedAt;
+
+    if (!changed) return false;
+
+    const updatedProfile: UserProfile = {
+      ...this.activeUser,
+      accountStatus: nextStatus,
+      accountStatusReason: gov.accountStatusReason || undefined,
+      verificationStatus: nextVerification,
+      blueTick: nextBlueTick,
+      verificationReason: gov.verificationReason || undefined,
+      verifiedAt: nextVerifiedAt,
+    };
+    this.activeUser = updatedProfile;
+    this.saveIdentityRecord(updatedProfile);
+    this.rememberAccount(updatedProfile);
+    if (typeof window !== 'undefined') {
+      localStorage.setItem(ACTIVE_ACCOUNT_KEY, JSON.stringify(updatedProfile));
+    }
+    this.notifyListeners();
+    return true;
+  }
+
   public async applyOperationalHeartbeat(
     targetUser?: UserProfile | null
   ): Promise<UserNotificationRecord[]> {
@@ -838,33 +927,14 @@ class AuthManager {
     const res = await syncUserOperationalHeartbeat(candidate).catch(() => null);
     if (!res) return this.latestNotifications;
 
-    if (this.activeUser && this.activeUser.uid === candidate.uid) {
-      const nextStatus = res.accountStatus || this.activeUser.accountStatus || 'active';
-      const nextVerification = res.verificationStatus || 'not_verified';
-      const nextBlueTick = Boolean(res.blueTick === true && nextVerification === 'approved');
-      const changed =
-        this.activeUser.accountStatus !== nextStatus ||
-        (this.activeUser.accountStatusReason || '') !== (res.accountStatusReason || '') ||
-        (this.activeUser.verificationStatus || 'not_verified') !== nextVerification ||
-        Boolean(this.activeUser.blueTick) !== nextBlueTick ||
-        (this.activeUser.verificationReason || '') !== (res.verificationReason || '');
-
-      if (changed) {
-        const updatedProfile: UserProfile = {
-          ...this.activeUser,
-          accountStatus: nextStatus,
-          accountStatusReason: res.accountStatusReason || undefined,
-          verificationStatus: nextVerification,
-          blueTick: nextBlueTick,
-          verificationReason: res.verificationReason || undefined,
-        };
-        this.activeUser = updatedProfile;
-        if (typeof window !== 'undefined') {
-          localStorage.setItem(ACTIVE_ACCOUNT_KEY, JSON.stringify(updatedProfile));
-        }
-        this.notifyListeners();
-      }
-    }
+    this.applyGovernanceSnapshotToActiveUser(candidate.uid, {
+      accountStatus: res.accountStatus,
+      accountStatusReason: res.accountStatusReason,
+      verificationStatus: res.verificationStatus,
+      blueTick: res.blueTick,
+      verificationReason: res.verificationReason,
+      verifiedAt: res.verifiedAt,
+    });
 
     this.setNotifications(res.notifications || []);
     return res.notifications || [];
@@ -956,6 +1026,7 @@ class AuthManager {
     }
 
     if (isSwitchingAccounts) {
+      this.stopGovernanceSubscription();
       syncEngine.cancelAndIsolateForAccountSwitch(prevUid);
       if (nextUid) {
         void securityAuditLogger.record(
@@ -3949,6 +4020,7 @@ class AuthManager {
     }
 
     // Clear active UI account & admin privileges synchronously so user sees instant logout
+    this.stopGovernanceSubscription();
     this.backgroundSyncedUid = null;
     this.lastAuthError = null;
     this.setNotifications([]);

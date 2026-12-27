@@ -13,8 +13,10 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
   setDoc,
@@ -321,7 +323,12 @@ export async function syncUserOperationalHeartbeat(
   const govRef = doc(db, 'account_governance', user.uid);
   let existingGov: Record<string, any> | null = null;
   try {
-    const snap = await getDoc(govRef);
+    let snap;
+    try {
+      snap = await getDocFromServer(govRef);
+    } catch {
+      snap = await getDoc(govRef);
+    }
     if (snap.exists()) {
       existingGov = snap.data();
     }
@@ -443,6 +450,64 @@ export async function syncUserOperationalHeartbeat(
     dauDateKey: dateKey,
     notifications,
   };
+}
+
+export interface LiveGovernanceUpdate {
+  accountStatus: AccountStatusValue;
+  accountStatusReason: string;
+  verificationStatus: UserVerificationStatus;
+  blueTick: boolean;
+  verificationReason: string;
+  verifiedAt: number | null;
+}
+
+/**
+ * Real-time listener on `account_governance/{uid}` so Admin-granted Blue Tick
+ * or status changes appear immediately on the signed-in user's account.
+ */
+export function subscribeMyAccountGovernance(
+  uid: string,
+  onUpdate: (update: LiveGovernanceUpdate) => void
+): () => void {
+  if (
+    typeof window === 'undefined' ||
+    !uid ||
+    uid.startsWith('guest_') ||
+    !isOnlineAndNotOfflineTest()
+  ) {
+    return () => {};
+  }
+  const fbUser = auth?.currentUser;
+  if (!fbUser || fbUser.uid !== uid) {
+    return () => {};
+  }
+  try {
+    const govRef = doc(db, 'account_governance', uid);
+    return onSnapshot(
+      govRef,
+      (snap) => {
+        if (!snap.exists()) return;
+        const data = snap.data() || {};
+        const accountStatus = (data.accountStatus || 'active') as AccountStatusValue;
+        const verificationStatus = (data.verificationStatus ||
+          'not_verified') as UserVerificationStatus;
+        const blueTick = Boolean(data.blueTick === true && verificationStatus === 'approved');
+        onUpdate({
+          accountStatus,
+          accountStatusReason: String(data.accountStatusReason || ''),
+          verificationStatus,
+          blueTick,
+          verificationReason: String(data.verificationReason || ''),
+          verifiedAt: typeof data.verifiedAt === 'number' ? data.verifiedAt : null,
+        });
+      },
+      () => {
+        // Ignore transient permission/offline listener errors safely
+      }
+    );
+  } catch {
+    return () => {};
+  }
 }
 
 /**
@@ -682,7 +747,21 @@ export async function applyAdminAccountStatusAction(input: {
 
   if (!payload.firestorePersisted) {
     try {
-      await setDoc(doc(db, 'account_governance', input.targetUid), payload.govPatch, { merge: true });
+      const govRef = doc(db, 'account_governance', input.targetUid);
+      const existingSnap = await getDoc(govRef).catch(() => null);
+      const existing = existingSnap?.exists() ? existingSnap.data() : {};
+      const mergedGovPatch = {
+        ...payload.govPatch,
+        displayLabel:
+          existing?.displayLabel && existing.displayLabel !== 'Gaule User'
+            ? existing.displayLabel
+            : payload.govPatch.displayLabel,
+        email: existing?.email || payload.govPatch.email,
+        phoneNumber: existing?.phoneNumber || payload.govPatch.phoneNumber,
+        photoURL: existing?.photoURL || payload.govPatch.photoURL,
+        provider: existing?.provider || payload.govPatch.provider,
+      };
+      await setDoc(govRef, mergedGovPatch, { merge: true });
       await setDoc(doc(db, 'account_action_history', payload.historyEntry.id), payload.historyEntry);
       await setDoc(doc(db, 'admin_audit_logs', payload.auditEntry.id), payload.auditEntry);
     } catch (err) {
@@ -741,7 +820,21 @@ export async function applyAdminVerificationAction(input: {
 
   if (!payload.firestorePersisted) {
     try {
-      await setDoc(doc(db, 'account_governance', input.targetUid), payload.govPatch, { merge: true });
+      const govRef = doc(db, 'account_governance', input.targetUid);
+      const existingSnap = await getDoc(govRef).catch(() => null);
+      const existing = existingSnap?.exists() ? existingSnap.data() : {};
+      const mergedGovPatch = {
+        ...payload.govPatch,
+        displayLabel:
+          existing?.displayLabel && existing.displayLabel !== 'Gaule User'
+            ? existing.displayLabel
+            : payload.govPatch.displayLabel,
+        email: existing?.email || payload.govPatch.email,
+        phoneNumber: existing?.phoneNumber || payload.govPatch.phoneNumber,
+        photoURL: existing?.photoURL || payload.govPatch.photoURL,
+        provider: existing?.provider || payload.govPatch.provider,
+      };
+      await setDoc(govRef, mergedGovPatch, { merge: true });
       await setDoc(doc(db, 'verification_history', payload.historyEntry.id), payload.historyEntry);
       await setDoc(doc(db, 'admin_audit_logs', payload.auditEntry.id), payload.auditEntry);
     } catch (err) {

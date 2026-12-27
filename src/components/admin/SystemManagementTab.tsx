@@ -37,7 +37,6 @@ import {
   Store,
   Users,
   Calculator,
-  HardDrive,
   ArrowLeft,
   Activity,
   ChevronRight,
@@ -48,7 +47,13 @@ import {
   Zap,
   Plug,
   Link2,
-  Bot,
+  FileCode2,
+  Wrench,
+  ShieldAlert,
+  Copy,
+  ChevronDown,
+  ChevronUp,
+  Terminal,
 } from 'lucide-react';
 import { Language, ProtectedAppConfig, SecurityLogEntry, ToolCategory } from '../../types';
 import { adminRoleManager } from '../../utils/adminRoleManager';
@@ -69,6 +74,16 @@ import {
   formatRelativeActivityTime,
   mergeRecentAdminActivities,
 } from '../../utils/adminDashboardMetrics';
+import {
+  analyzeSystemError,
+  type ErrorDiagnosticReport,
+} from '../../utils/errorDiagnosticCatalog';
+import {
+  ClientFirebaseUsageResult,
+  computeFirebaseQuotaStats,
+  FIREBASE_STORAGE_LIMIT_BYTES,
+  measureClientFirebaseStorageUsage,
+} from '../../utils/firebaseUsageEstimator';
 import { ServiceConnectionKey } from '../../utils/serviceConnectionHelpers';
 import { ActiveServiceSummary, ServiceConnectionModal } from './ServiceConnectionModal';
 import { playTapSound } from '../../utils/audio';
@@ -101,7 +116,6 @@ interface SystemManagementTabProps {
   onSelectSubTab?: (id: SystemModuleId) => void;
   onNavigateAdminTab?: (
     tab:
-      | 'ai_repair'
       | 'branding'
       | 'accounts'
       | 'feedback'
@@ -218,7 +232,11 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
   const [healthData, setHealthData] = useState<any>(null);
   const [errorsData, setErrorsData] = useState<any>(null);
   const [errorCatFilter, setErrorCatFilter] = useState('all');
+  const [errorSeverityFilter, setErrorSeverityFilter] = useState('all');
   const [errorStatusFilter, setErrorStatusFilter] = useState('all');
+  const [errorToolFilter, setErrorToolFilter] = useState('all');
+  const [errorSearchQuery, setErrorSearchQuery] = useState('');
+  const [expandedErrorIds, setExpandedErrorIds] = useState<Record<string, boolean>>({});
   const [cdnData, setCdnData] = useState<any>(null);
   const [indexesData, setIndexesData] = useState<any>(null);
   const [packagesData, setPackagesData] = useState<any>(null);
@@ -235,6 +253,20 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
   const [savingFlags, setSavingFlags] = useState(false);
   const [toolSearchQuery, setToolSearchQuery] = useState('');
   const [toolCategoryFilter, setToolCategoryFilter] = useState<ToolCategory>('all');
+  const [firebaseUsage, setFirebaseUsage] = useState<ClientFirebaseUsageResult | null>(null);
+  const [measuringFirebase, setMeasuringFirebase] = useState(false);
+
+  const refreshFirebaseUsage = useCallback(async () => {
+    setMeasuringFirebase(true);
+    try {
+      const result = await measureClientFirebaseStorageUsage();
+      if (result) {
+        setFirebaseUsage(result);
+      }
+    } finally {
+      setMeasuringFirebase(false);
+    }
+  }, []);
 
   const onOverviewSyncRef = React.useRef(onOverviewSync);
   onOverviewSyncRef.current = onOverviewSync;
@@ -249,6 +281,7 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
       setAuthError(null);
       try {
         if (target === 'overview') {
+          void refreshFirebaseUsage();
           const res = await fetchAdminSystemJson('/overview');
           if (!res.ok) setAuthError(typeof res.error === 'string' ? res.error : 'Failed to load overview');
           else {
@@ -276,7 +309,9 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
         } else if (target === 'errors') {
           const qs = new URLSearchParams({
             category: errorCatFilter,
+            severity: errorSeverityFilter,
             status: errorStatusFilter,
+            tool: errorToolFilter,
           }).toString();
           const res = await fetchAdminSystemJson(`/errors?${qs}`);
           if (!res.ok) setAuthError(res.error || 'Failed to load error reports');
@@ -318,7 +353,7 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
         setLoading(false);
       }
     },
-    [errorCatFilter, errorStatusFilter]
+    [errorCatFilter, errorSeverityFilter, errorStatusFilter, errorToolFilter]
   );
 
   useEffect(() => {
@@ -497,13 +532,22 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
     });
   };
 
-  const handleResolveError = async (id: string, status: 'resolved' | 'open') => {
+  const handleResolveError = async (
+    id: string,
+    status: 'resolved' | 'open' | 'investigating'
+  ) => {
     const res = await fetchAdminSystemJson(`/errors/${encodeURIComponent(id)}/resolve`, {
       method: 'PATCH',
       body: JSON.stringify({ status }),
     });
     if (res.ok) {
-      showToast(status === 'resolved' ? 'Error marked resolved' : 'Error reopened');
+      const label =
+        status === 'resolved'
+          ? 'Error marked resolved'
+          : status === 'investigating'
+          ? 'Marked under investigation'
+          : 'Error reopened';
+      showToast(label);
       void loadModuleData('errors');
     } else {
       showToast(res.error || 'Unable to update error status');
@@ -515,6 +559,112 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
     if (res.ok) {
       showToast(`Cleared ${res.data?.removed ?? 0} resolved report(s)`);
       void loadModuleData('errors');
+    }
+  };
+
+  const getReportDiagnostic = useCallback((rep: any): ErrorDiagnosticReport => {
+    if (rep?.diagnostic && typeof rep.diagnostic.affectedTool === 'string') {
+      return rep.diagnostic as ErrorDiagnosticReport;
+    }
+    return analyzeSystemError({
+      category: rep?.category,
+      appCategory: rep?.appCategory,
+      severity: rep?.severity,
+      code: rep?.code,
+      message: rep?.message,
+      source: rep?.source,
+      platform: rep?.platform,
+      endpointPath: rep?.endpointPath,
+      method: rep?.method,
+      httpStatus: rep?.httpStatus,
+      moduleHint: rep?.moduleHint,
+      toolHint: rep?.toolHint,
+      stackSnippet: rep?.stackSnippet,
+    });
+  }, []);
+
+  const filteredErrorReports = useMemo(() => {
+    const rawList: any[] = Array.isArray(errorsData?.reports) ? errorsData.reports : [];
+    const q = errorSearchQuery.trim().toLowerCase();
+    return rawList.filter((rep) => {
+      const diag = getReportDiagnostic(rep);
+      if (
+        errorToolFilter !== 'all' &&
+        diag.toolId.toLowerCase() !== errorToolFilter.toLowerCase()
+      ) {
+        return false;
+      }
+      if (
+        errorSeverityFilter !== 'all' &&
+        String(rep.severity || '').toLowerCase() !== errorSeverityFilter
+      ) {
+        return false;
+      }
+      if (q) {
+        const haystack = [
+          rep.code,
+          rep.message,
+          rep.source,
+          rep.endpointPath,
+          diag.affectedTool,
+          diag.codeLocation,
+          diag.plainProblem,
+          diag.riskIfUnfixed,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [
+    errorsData?.reports,
+    errorSearchQuery,
+    errorToolFilter,
+    errorSeverityFilter,
+    getReportDiagnostic,
+  ]);
+
+  const toggleExpandedError = (id: string) => {
+    setExpandedErrorIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const handleCopyErrorDiagnostic = async (rep: any) => {
+    const diag = getReportDiagnostic(rep);
+    const lines = [
+      `GAULE CALCULATOR — ERROR DIAGNOSTIC REPORT`,
+      `Affected Tool / Module: ${diag.affectedTool}`,
+      `Code / File Location: ${diag.codeLocation}`,
+      `Error Code: ${rep.code || 'UNKNOWN'} (${String(rep.severity || 'medium').toUpperCase()})`,
+      `Endpoint / Source: ${rep.endpointPath || rep.source || 'app'}`,
+      ``,
+      `1. PROBLEM (Kya Problem Hai):`,
+      diag.plainProblem,
+      `Raw Message: ${rep.message || 'N/A'}`,
+      ``,
+      `2. HOW TO FIX IN CODE (Code Me Kaise Thik Karein):`,
+      ...diag.howToFixInCode.map((step, idx) => `  ${idx + 1}. ${step}`),
+      ``,
+      `3. RISK IF LEFT UNFIXED (Nahi Fix Kiya To Kya Problem Aayega):`,
+      diag.riskIfUnfixed,
+      ``,
+      `4. QUICK VERIFICATION CHECKLIST:`,
+      ...diag.quickCheckSteps.map((step) => `  - ${step}`),
+      rep.stackSnippet ? `\nStack Snippet:\n${rep.stackSnippet}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(lines);
+        showToast('Diagnostic fix report copied to clipboard');
+      } else {
+        showToast('Clipboard unavailable in this browser');
+      }
+    } catch {
+      showToast('Unable to copy diagnostic report');
     }
   };
 
@@ -720,12 +870,26 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
     [overview?.recentActivities, securityLogs, appConfig.features.auditHistory]
   );
 
-  const heapUsedMb = overview?.performanceSummary?.heapUsedMb ?? perfData?.server?.heapUsedMb ?? null;
-  const heapTotalMb = overview?.performanceSummary?.heapTotalMb ?? perfData?.server?.heapTotalMb ?? null;
-  const heapUsagePercent =
-    heapUsedMb !== null && heapTotalMb && heapTotalMb > 0
-      ? Math.min(100, Math.round((heapUsedMb / heapTotalMb) * 100))
+  const serverFbBytes =
+    overview?.firebaseStorageSummary?.serverMeasured &&
+    typeof overview?.firebaseStorageSummary?.usedBytes === 'number'
+      ? overview.firebaseStorageSummary.usedBytes
       : null;
+  const clientFbBytes = firebaseUsage ? firebaseUsage.usedBytes : null;
+  const measuredFirebaseBytes =
+    serverFbBytes !== null || clientFbBytes !== null
+      ? Math.max(serverFbBytes ?? 0, clientFbBytes ?? 0)
+      : null;
+  const firebaseQuotaStats = useMemo(
+    () =>
+      measuredFirebaseBytes !== null
+        ? computeFirebaseQuotaStats(
+            measuredFirebaseBytes,
+            overview?.firebaseStorageSummary?.limitBytes || FIREBASE_STORAGE_LIMIT_BYTES
+          )
+        : null,
+    [measuredFirebaseBytes, overview?.firebaseStorageSummary?.limitBytes]
+  );
 
   const isControlledFromSidebar = activeSubTab !== undefined;
 
@@ -988,41 +1152,59 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
               </p>
             </button>
 
-            {/* 4. Server Memory & Errors Card */}
+            {/* 4. Firebase Data Used (1 GB Limit Only) */}
             <button
               type="button"
-              onClick={() => setSubTab('errors')}
+              onClick={() => {
+                playTapSound();
+                void refreshFirebaseUsage();
+              }}
               className="group relative overflow-hidden rounded-2xl p-3.5 sm:p-4 text-left border border-amber-400/25 bg-gradient-to-br from-amber-600/20 via-orange-950/35 to-slate-900/80 hover:border-amber-400/50 transition cursor-pointer"
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-400/30 flex items-center justify-center text-amber-300 shrink-0">
-                  <HardDrive className="w-5 h-5" />
+                  <Database className="w-5 h-5" />
                 </div>
-                <span
-                  className={`text-[10px] font-extrabold px-2 py-0.5 rounded-lg border ${
-                    (overview?.errorSummary?.open ?? 0) > 0
-                      ? 'bg-rose-500/20 text-rose-300 border-rose-500/35'
-                      : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/35'
-                  }`}
-                >
-                  {(overview?.errorSummary?.open ?? 0)} Open Errors
+                <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-lg border bg-amber-500/15 text-amber-200 border-amber-400/35">
+                  Limit: 1 GB
                 </span>
               </div>
               <p className="mt-3 text-xl sm:text-2xl font-extrabold text-white tabular-nums">
-                {heapUsedMb !== null ? `${heapUsedMb} MB` : '—'}
+                {firebaseQuotaStats
+                  ? `${firebaseQuotaStats.usedFormatted} / 1 GB`
+                  : measuringFirebase
+                  ? 'Checking…'
+                  : '— / 1 GB'}
               </p>
-              <p className="text-xs font-bold text-slate-300">Server Heap &amp; Alerts</p>
+              <p className="text-xs font-bold text-slate-300">Firebase Storage Full</p>
               <div className="mt-2 flex items-center gap-2">
                 <div className="h-1.5 flex-1 rounded-full bg-slate-800 overflow-hidden">
                   <div
-                    className="h-full rounded-full bg-gradient-to-r from-amber-400 to-orange-500 transition-all"
-                    style={{ width: `${heapUsagePercent ?? 0}%` }}
+                    className={`h-full rounded-full transition-all ${
+                      (firebaseQuotaStats?.usedPercent ?? 0) >= 85
+                        ? 'bg-gradient-to-r from-rose-500 to-red-500'
+                        : 'bg-gradient-to-r from-amber-400 to-orange-500'
+                    }`}
+                    style={{
+                      width: `${
+                        firebaseQuotaStats
+                          ? firebaseQuotaStats.usedBytes > 0
+                            ? Math.max(2, firebaseQuotaStats.usedPercent)
+                            : 0
+                          : 0
+                      }%`,
+                    }}
                   />
                 </div>
                 <span className="text-[10px] font-bold text-amber-300 tabular-nums">
-                  {heapUsagePercent !== null ? `${heapUsagePercent}%` : '—'}
+                  {firebaseQuotaStats ? firebaseQuotaStats.usedPercentText : '—'}
                 </span>
               </div>
+              <p className="mt-1 text-[10px] font-semibold text-slate-400 tabular-nums">
+                {firebaseQuotaStats
+                  ? `${firebaseQuotaStats.remainingFormatted} bacha hai (1 GB me se)`
+                  : 'Firebase usage measure ho raha hai'}
+              </p>
             </button>
           </div>
 
@@ -1405,83 +1587,103 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
               {overview?.errorSummary?.latestOpenError ||
               (overview?.httpStatusCounts?.['503'] ?? 0) > 0 ||
               (overview?.performanceSummary?.total5xx ?? 0) > 0 ? (
-                <div className="h-full rounded-2xl p-4 sm:p-5 border border-rose-500/50 bg-gradient-to-br from-rose-950/60 via-[#150B16] to-[#080E1E] space-y-3 flex flex-col justify-between">
-                  <div className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <h3 className="text-sm font-extrabold text-white flex items-center gap-2">
-                        <AlertTriangle className="w-4 h-4 text-rose-400" />
-                        <span>API Error Details</span>
-                      </h3>
-                      <span className="px-2.5 py-0.5 rounded-lg bg-rose-600 text-white text-[10px] font-extrabold uppercase">
-                        {overview?.errorSummary?.latestOpenError?.severity || 'Critical'}
-                      </span>
-                    </div>
+                (() => {
+                  const latestErr = overview?.errorSummary?.latestOpenError;
+                  const latestDiag = latestErr
+                    ? getReportDiagnostic(latestErr)
+                    : analyzeSystemError({
+                        category: 'api',
+                        severity: 'critical',
+                        code: 'HTTP_503',
+                        message:
+                          'HTTP 503 observed on backend route requiring Firebase Admin IAM credentials.',
+                        source: 'express_api',
+                        httpStatus: 503,
+                      });
+                  return (
+                    <div className="h-full rounded-2xl p-4 sm:p-5 border border-rose-500/50 bg-gradient-to-br from-rose-950/60 via-[#150B16] to-[#080E1E] space-y-3 flex flex-col justify-between">
+                      <div className="space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="text-sm font-extrabold text-white flex items-center gap-2">
+                            <AlertTriangle className="w-4 h-4 text-rose-400" />
+                            <span>API &amp; Tool Error Diagnosis</span>
+                          </h3>
+                          <span className="px-2.5 py-0.5 rounded-lg bg-rose-600 text-white text-[10px] font-extrabold uppercase">
+                            {latestErr?.severity || 'Critical'}
+                          </span>
+                        </div>
 
-                    <div className="rounded-xl p-3 bg-black/35 border border-rose-500/30 space-y-1.5">
-                      <p className="text-base font-extrabold font-mono text-white">
-                        {overview?.errorSummary?.latestOpenError?.code || 'HTTP_503'}
-                      </p>
-                      <p className="text-xs text-rose-200 leading-relaxed">
-                        {overview?.errorSummary?.latestOpenError?.message ||
-                          'HTTP 503 observed on backend route requiring Firebase Admin IAM credentials.'}
-                      </p>
-                      <div className="grid grid-cols-2 gap-1.5 pt-1 text-[11px] text-slate-300">
-                        <p className="truncate">
-                          <span className="text-slate-400">Source:</span>{' '}
-                          <span className="font-mono text-sky-300">
-                            {overview?.errorSummary?.latestOpenError?.source || 'express_api'}
-                          </span>
-                        </p>
-                        <p className="truncate">
-                          <span className="text-slate-400">Time:</span>{' '}
-                          <span className="tabular-nums">
-                            {overview?.errorSummary?.latestOpenError?.lastSeenAt
-                              ? formatRelativeActivityTime(
-                                  overview.errorSummary.latestOpenError.lastSeenAt
-                                )
-                              : 'Just now'}
-                          </span>
-                        </p>
+                        <div className="rounded-xl p-3 bg-black/40 border border-rose-500/30 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="px-2 py-0.5 rounded-md bg-rose-500/20 border border-rose-400/35 text-[10px] font-extrabold text-rose-200">
+                              Tool: {latestDiag.affectedTool}
+                            </span>
+                            <span className="text-[11px] font-mono font-bold text-slate-300">
+                              {latestErr?.code || 'HTTP_503'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] font-mono text-sky-300 break-words">
+                            Code: {latestDiag.codeLocation}
+                          </p>
+                          <p className="text-xs text-rose-100 leading-relaxed">
+                            {latestDiag.plainProblem}
+                          </p>
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[10px] text-slate-400">
+                            <span>Source: {latestErr?.source || 'express_api'}</span>
+                            <span className="tabular-nums">
+                              {latestErr?.lastSeenAt
+                                ? formatRelativeActivityTime(latestErr.lastSeenAt)
+                                : 'Just now'}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="rounded-xl p-2.5 bg-emerald-950/30 border border-emerald-500/30 text-[11px] text-emerald-100 space-y-1">
+                          <p className="font-bold text-emerald-300 flex items-center gap-1.5">
+                            <Wrench className="w-3.5 h-3.5" />
+                            <span>Fix in Code:</span>
+                          </p>
+                          <p className="leading-snug">{latestDiag.howToFixInCode[0]}</p>
+                        </div>
+
+                        <div className="rounded-xl p-2.5 bg-amber-950/30 border border-amber-500/30 text-[11px] text-amber-100 space-y-1">
+                          <p className="font-bold text-amber-300 flex items-center gap-1.5">
+                            <ShieldAlert className="w-3.5 h-3.5" />
+                            <span>If Not Fixed:</span>
+                          </p>
+                          <p className="leading-snug">{latestDiag.riskIfUnfixed}</p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setSubTab('errors')}
+                          className="px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold cursor-pointer"
+                        >
+                          View Full Fix Guide
+                        </button>
+                        {latestErr && (
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyErrorDiagnostic(latestErr)}
+                            className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>Copy Fix</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void loadModuleData('overview')}
+                          className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
+                        >
+                          Check Again
+                        </button>
                       </div>
                     </div>
-
-                    <div className="text-[11px] text-slate-300 space-y-1">
-                      <p className="font-bold text-amber-300">Checked Causes &amp; Boundaries:</p>
-                      <ul className="list-disc pl-4 space-y-0.5 text-slate-300">
-                        <li>Missing Admin SDK IAM credentials in preview runtime (`ADMIN_IAM_UNAVAILABLE`).</li>
-                        <li>Optional service not provisioned (e.g., Cloud Storage pending Spark upgrade).</li>
-                        <li>Temporary network timeout or upstream rate limit.</li>
-                      </ul>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => setSubTab('errors')}
-                      className="px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold cursor-pointer"
-                    >
-                      View Full Logs
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void loadModuleData('overview')}
-                      className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
-                    >
-                      Check Again
-                    </button>
-                    {onNavigateAdminTab && (
-                      <button
-                        type="button"
-                        onClick={() => onNavigateAdminTab('ai_repair')}
-                        className="px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold flex items-center gap-1 cursor-pointer"
-                      >
-                        <Bot className="w-3.5 h-3.5" />
-                        <span>AI Repair &amp; Fix</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
+                  );
+                })()
               ) : (
                 <div className="h-full rounded-2xl p-4 sm:p-5 border border-emerald-500/35 bg-gradient-to-br from-emerald-950/35 via-[#091823] to-[#080E1E] space-y-3 flex flex-col justify-between">
                   <div className="space-y-2">
@@ -1495,7 +1697,7 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
                       </span>
                     </div>
                     <p className="text-xs text-slate-300 leading-relaxed">
-                      Zero unresolved API 5xx or critical errors observed in this server session. Express endpoints and health checks are operating cleanly.
+                      Zero unresolved API 5xx or critical tool errors observed in this server session. Express endpoints, calculators, and health checks are operating cleanly.
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-2">
@@ -1504,18 +1706,8 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
                       onClick={() => setSubTab('errors')}
                       className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold cursor-pointer"
                     >
-                      View Error Logs
+                      View Error Logs &amp; Fix Guides
                     </button>
-                    {onNavigateAdminTab && (
-                      <button
-                        type="button"
-                        onClick={() => onNavigateAdminTab('ai_repair')}
-                        className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Bot className="w-3.5 h-3.5" />
-                        <span>Open AI Repair Assistant</span>
-                      </button>
-                    )}
                   </div>
                 </div>
               )}
@@ -1528,16 +1720,9 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
                   <Rocket className="w-4 h-4 text-sky-400" />
                   <h3 className="text-sm font-extrabold text-white">Quick Actions</h3>
                 </div>
-                {onNavigateAdminTab && (
-                  <button
-                    type="button"
-                    onClick={() => onNavigateAdminTab('ai_repair')}
-                    className="px-2.5 py-1 rounded-lg bg-indigo-600/30 border border-indigo-400/35 text-[11px] font-bold text-indigo-200 hover:text-white flex items-center gap-1 cursor-pointer"
-                  >
-                    <Bot className="w-3.5 h-3.5 text-amber-300" />
-                    <span>AI Repair Assistant</span>
-                  </button>
-                )}
+                <span className="text-[11px] font-semibold text-slate-400">
+                  Direct Admin Modules
+                </span>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -2187,8 +2372,8 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
             </button>
           </div>
 
-          {/* 3 Error Summary Cards */}
-          <div className="grid grid-cols-3 gap-2.5">
+          {/* 4 Error Summary Cards */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
             <div className="rounded-xl p-3 bg-gradient-to-br from-rose-600/20 to-slate-900/70 border border-rose-500/30">
               <p className="text-[11px] font-semibold text-rose-200">Total Unique</p>
               <p className="text-xl font-extrabold text-white tabular-nums mt-0.5">
@@ -2201,25 +2386,115 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
                 {errorsData?.openCount ?? 0}
               </p>
             </div>
-            <div className="rounded-xl p-3 bg-gradient-to-br from-emerald-600/20 to-slate-900/70 border border-emerald-500/30">
-              <p className="text-[11px] font-semibold text-emerald-200">Critical Open</p>
+            <div className="rounded-xl p-3 bg-gradient-to-br from-red-600/25 to-slate-900/70 border border-red-500/35">
+              <p className="text-[11px] font-semibold text-red-200">Critical Open</p>
               <p className="text-xl font-extrabold text-white tabular-nums mt-0.5">
                 {errorsData?.criticalOpenCount ?? 0}
               </p>
             </div>
+            <div className="rounded-xl p-3 bg-gradient-to-br from-sky-600/20 to-slate-900/70 border border-sky-500/30">
+              <p className="text-[11px] font-semibold text-sky-200">Affected Tools</p>
+              <p className="text-xl font-extrabold text-white tabular-nums mt-0.5">
+                {(errorsData?.byTool || []).filter((t: any) => t.openCount > 0).length}
+              </p>
+            </div>
           </div>
 
-          {/* Filters */}
+          {/* Clickable Affected Tools Breakdown Strip */}
+          {Array.isArray(errorsData?.byTool) && errorsData.byTool.length > 0 && (
+            <div className="rounded-xl bg-[#070E1D] border border-slate-800 p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-300">
+                  Errors by Tool / Module (Click to Filter)
+                </p>
+                {errorToolFilter !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => setErrorToolFilter('all')}
+                    className="text-[11px] font-bold text-sky-400 hover:text-sky-300 cursor-pointer"
+                  >
+                    Show All Tools
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {errorsData.byTool.map((toolItem: any) => {
+                  const isActive = errorToolFilter === toolItem.toolId;
+                  return (
+                    <button
+                      key={toolItem.toolId}
+                      type="button"
+                      onClick={() =>
+                        setErrorToolFilter(isActive ? 'all' : String(toolItem.toolId))
+                      }
+                      className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center gap-1.5 transition cursor-pointer ${
+                        isActive
+                          ? 'bg-sky-600 border-sky-400 text-white'
+                          : toolItem.criticalCount > 0
+                          ? 'bg-rose-950/40 border-rose-500/35 text-rose-200 hover:border-rose-400'
+                          : toolItem.openCount > 0
+                          ? 'bg-amber-950/40 border-amber-500/35 text-amber-200 hover:border-amber-400'
+                          : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500'
+                      }`}
+                    >
+                      <span>{toolItem.toolName}</span>
+                      <span className="px-1.5 py-0.5 rounded bg-black/40 text-[10px] tabular-nums">
+                        {toolItem.openCount} open · ×{toolItem.totalHits}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Advanced Search & Filters */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
+              <div className="relative flex-1 min-w-[200px] max-w-xs">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={errorSearchQuery}
+                  onChange={(e) => setErrorSearchQuery(e.target.value)}
+                  placeholder="Search tool, file, error code, fix..."
+                  aria-label="Search error diagnostics"
+                  className="w-full bg-[#070E1D] border border-slate-700 text-slate-200 rounded-xl pl-8 pr-7 py-2 text-xs font-semibold outline-none focus:border-sky-500"
+                />
+                {errorSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setErrorSearchQuery('')}
+                    aria-label="Clear error search"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <select
+                value={errorToolFilter}
+                onChange={(e) => setErrorToolFilter(e.target.value)}
+                aria-label="Filter errors by tool"
+                className="bg-[#070E1D] border border-slate-700 text-slate-200 rounded-xl px-3 py-2 text-xs font-bold outline-none"
+              >
+                <option value="all">All Tools</option>
+                {(errorsData?.byTool || []).map((t: any) => (
+                  <option key={t.toolId} value={t.toolId}>
+                    {t.toolName} ({t.openCount})
+                  </option>
+                ))}
+              </select>
+
               <select
                 value={errorCatFilter}
                 onChange={(e) => setErrorCatFilter(e.target.value)}
                 aria-label="Filter errors by category"
                 className="bg-[#070E1D] border border-slate-700 text-slate-200 rounded-xl px-3 py-2 text-xs font-bold outline-none"
               >
-                <option value="all">All Modules</option>
-                <option value="app">App</option>
+                <option value="all">All Categories</option>
+                <option value="app">App UI</option>
                 <option value="firebase">Firebase</option>
                 <option value="auth">Auth</option>
                 <option value="database">Database</option>
@@ -2227,6 +2502,20 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
                 <option value="api">API</option>
                 <option value="network">Network</option>
               </select>
+
+              <select
+                value={errorSeverityFilter}
+                onChange={(e) => setErrorSeverityFilter(e.target.value)}
+                aria-label="Filter errors by severity"
+                className="bg-[#070E1D] border border-slate-700 text-slate-200 rounded-xl px-3 py-2 text-xs font-bold outline-none"
+              >
+                <option value="all">All Severities</option>
+                <option value="critical">Critical</option>
+                <option value="high">High</option>
+                <option value="medium">Medium</option>
+                <option value="low">Low</option>
+              </select>
+
               <select
                 value={errorStatusFilter}
                 onChange={(e) => setErrorStatusFilter(e.target.value)}
@@ -2235,6 +2524,7 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
               >
                 <option value="all">All Status</option>
                 <option value="open">Open</option>
+                <option value="investigating">Investigating</option>
                 <option value="resolved">Resolved</option>
               </select>
             </div>
@@ -2249,74 +2539,219 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
             </button>
           </div>
 
-          {!errorsData?.reports?.length ? (
+          {!filteredErrorReports.length ? (
             <div className="rounded-xl bg-[#070E1D] border border-slate-800 p-8 text-center">
               <p className="text-xs font-semibold text-slate-400">
-                No matching redacted error reports recorded. Passwords, tokens, and private calculations are strictly stripped.
+                No matching error reports recorded. Whenever any tool or API fails, this panel identifies the exact tool, code file, step-by-step fix, and risk if ignored.
               </p>
             </div>
           ) : (
-            <div className="divide-y divide-slate-800/80 rounded-xl bg-[#070E1D] border border-slate-800 max-h-[28rem] overflow-y-auto">
-              {errorsData.reports.map((rep: any) => (
-                <div
-                  key={rep.id}
-                  className="p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs"
-                >
-                  <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                    <span
-                      className={`mt-0.5 w-6 h-6 rounded-full flex items-center justify-center shrink-0 ${
-                        rep.status === 'resolved'
-                          ? 'bg-emerald-500/20 text-emerald-300'
-                          : rep.severity === 'critical' || rep.severity === 'high'
-                          ? 'bg-rose-500/20 text-rose-300'
-                          : 'bg-amber-500/20 text-amber-300'
-                      }`}
-                    >
-                      {rep.status === 'resolved' ? (
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                      ) : (
-                        <XCircle className="w-3.5 h-3.5" />
+            <div className="space-y-3 max-h-[42rem] overflow-y-auto pr-1">
+              {filteredErrorReports.map((rep: any) => {
+                const diag = getReportDiagnostic(rep);
+                const isExpanded = Boolean(expandedErrorIds[rep.id]);
+                const isResolved = rep.status === 'resolved';
+                const isInvestigating = rep.status === 'investigating';
+                return (
+                  <div
+                    key={rep.id}
+                    className={`rounded-2xl border p-4 space-y-3 text-xs ${
+                      isResolved
+                        ? 'bg-[#071117] border-emerald-500/30'
+                        : rep.severity === 'critical' || rep.severity === 'high'
+                        ? 'bg-[#120A12] border-rose-500/40'
+                        : 'bg-[#0B101E] border-amber-500/35'
+                    }`}
+                  >
+                    {/* Header Row: Tool Badge, Error Code, Severity, Status, Actions */}
+                    <div className="flex flex-wrap items-start justify-between gap-2.5">
+                      <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                        <span
+                          className={`mt-0.5 w-7 h-7 rounded-xl flex items-center justify-center shrink-0 ${
+                            isResolved
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : rep.severity === 'critical' || rep.severity === 'high'
+                              ? 'bg-rose-500/20 text-rose-300'
+                              : 'bg-amber-500/20 text-amber-300'
+                          }`}
+                        >
+                          {isResolved ? (
+                            <CheckCircle2 className="w-4 h-4" />
+                          ) : (
+                            <XCircle className="w-4 h-4" />
+                          )}
+                        </span>
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="px-2 py-0.5 rounded-md bg-sky-500/20 border border-sky-400/35 text-sky-200 text-[10px] font-extrabold">
+                              {diag.affectedTool}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-slate-200 font-mono text-[10px] font-bold">
+                              {rep.code}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase border ${
+                                rep.severity === 'critical' || rep.severity === 'high'
+                                  ? 'bg-rose-500/20 text-rose-200 border-rose-500/40'
+                                  : rep.severity === 'medium'
+                                  ? 'bg-amber-500/20 text-amber-200 border-amber-500/40'
+                                  : 'bg-slate-700/40 text-slate-300 border-slate-600'
+                              }`}
+                            >
+                              {rep.severity}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-300">
+                            <span className="inline-flex items-center gap-1 font-mono text-sky-300 break-all">
+                              <FileCode2 className="w-3.5 h-3.5 shrink-0" />
+                              <span>{diag.codeLocation}</span>
+                            </span>
+                          </div>
+                          <p className="text-[10px] text-slate-400 tabular-nums">
+                            Source: {rep.endpointPath || rep.source} · {rep.platform} · ×{rep.frequency} ·{' '}
+                            {formatRelativeActivityTime(rep.lastSeenAt)}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <span
+                          className={`px-2 py-1 rounded-lg text-[10px] font-extrabold uppercase border ${
+                            isResolved
+                              ? 'bg-emerald-600/25 text-emerald-300 border-emerald-500/35'
+                              : isInvestigating
+                              ? 'bg-sky-600/25 text-sky-200 border-sky-500/35'
+                              : 'bg-rose-600/25 text-rose-300 border-rose-500/35'
+                          }`}
+                        >
+                          {isResolved ? 'Fixed' : isInvestigating ? 'Investigating' : 'Open'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyErrorDiagnostic(rep)}
+                          title="Copy Diagnostic & Fix Steps"
+                          className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-[11px] font-bold text-slate-200 hover:text-white flex items-center gap-1 cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>Copy</span>
+                        </button>
+                        {!isResolved && !isInvestigating && (
+                          <button
+                            type="button"
+                            onClick={() => void handleResolveError(rep.id, 'investigating')}
+                            className="px-2.5 py-1 rounded-lg bg-sky-700/40 border border-sky-500/40 text-[11px] font-bold text-sky-200 hover:text-white cursor-pointer"
+                          >
+                            Investigate
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleResolveError(rep.id, isResolved ? 'open' : 'resolved')
+                          }
+                          className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                            isResolved
+                              ? 'bg-slate-800 border-slate-700 text-slate-200 hover:text-white'
+                              : 'bg-emerald-600/30 border-emerald-500/45 text-emerald-200 hover:text-white'
+                          }`}
+                        >
+                          {isResolved ? 'Reopen' : 'Resolve'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Clear 3-Box Diagnostic Grid: Problem, Fix in Code, Consequence If Unfixed */}
+                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-2.5">
+                      {/* 1. Problem */}
+                      <div className="rounded-xl p-3 bg-slate-950/75 border border-slate-800 space-y-1.5">
+                        <p className="text-[11px] font-extrabold text-rose-300 flex items-center gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                          <span>1. Kya Problem Hai (Root Cause)</span>
+                        </p>
+                        <p className="text-[11px] text-slate-200 leading-relaxed">
+                          {diag.plainProblem}
+                        </p>
+                        <p className="text-[10px] font-mono text-slate-400 break-words pt-1 border-t border-slate-800/80">
+                          Raw: {rep.message}
+                        </p>
+                      </div>
+
+                      {/* 2. Code Fix Steps */}
+                      <div className="rounded-xl p-3 bg-emerald-950/25 border border-emerald-500/30 space-y-1.5">
+                        <p className="text-[11px] font-extrabold text-emerald-300 flex items-center gap-1.5">
+                          <Wrench className="w-3.5 h-3.5" />
+                          <span>2. Code Me Kaise Thik Karein</span>
+                        </p>
+                        <ol className="list-decimal pl-4 space-y-1 text-[11px] text-emerald-100 leading-snug">
+                          {diag.howToFixInCode.map((step, i) => (
+                            <li key={i}>{step}</li>
+                          ))}
+                        </ol>
+                      </div>
+
+                      {/* 3. Problem If Left Unfixed */}
+                      <div className="rounded-xl p-3 bg-amber-950/25 border border-amber-500/35 space-y-1.5">
+                        <p className="text-[11px] font-extrabold text-amber-300 flex items-center gap-1.5">
+                          <ShieldAlert className="w-3.5 h-3.5" />
+                          <span>3. Nahi Fix Kiya To Kya Problem Aayega</span>
+                        </p>
+                        <p className="text-[11px] text-amber-100 leading-relaxed">
+                          {diag.riskIfUnfixed}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Expandable Technical Stack & Verification Checklist */}
+                    <div className="pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => toggleExpandedError(rep.id)}
+                        className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-400 hover:text-sky-300 cursor-pointer"
+                      >
+                        <Terminal className="w-3.5 h-3.5" />
+                        <span>
+                          {isExpanded
+                            ? 'Hide Technical Stack & Checklist'
+                            : 'Show Technical Stack & Verification Checklist'}
+                        </span>
+                        {isExpanded ? (
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+
+                      {isExpanded && (
+                        <div className="mt-2 rounded-xl bg-black/50 border border-slate-800 p-3 space-y-2 text-[11px]">
+                          <div>
+                            <p className="font-bold text-sky-300 mb-1">
+                              Verification Checklist Before Marking Fixed:
+                            </p>
+                            <ul className="list-disc pl-4 space-y-0.5 text-slate-300">
+                              {diag.quickCheckSteps.map((chk, idx) => (
+                                <li key={idx}>{chk}</li>
+                              ))}
+                            </ul>
+                          </div>
+                          {rep.httpStatus && (
+                            <p className="text-slate-400 font-mono">
+                              HTTP Status: {rep.httpStatus} · Method: {rep.method || 'GET'}
+                            </p>
+                          )}
+                          {rep.stackSnippet && (
+                            <div>
+                              <p className="font-bold text-slate-400 mb-1">Redacted Stack Trace:</p>
+                              <pre className="p-2 rounded-lg bg-[#050811] border border-slate-800 text-[10px] font-mono text-rose-200 overflow-x-auto whitespace-pre-wrap break-all">
+                                {rep.stackSnippet}
+                              </pre>
+                            </div>
+                          )}
+                        </div>
                       )}
-                    </span>
-                    <div className="min-w-0">
-                      <p className="font-bold text-white truncate">
-                        {rep.category.toUpperCase()} · {rep.code}
-                      </p>
-                      <p className="text-[11px] text-slate-300 break-words mt-0.5">
-                        {rep.message}
-                      </p>
-                      <p className="text-[10px] text-slate-400 tabular-nums mt-0.5">
-                        {rep.source} · {rep.platform} · ×{rep.frequency} ·{' '}
-                        {formatRelativeActivityTime(rep.lastSeenAt)}
-                      </p>
                     </div>
                   </div>
-
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span
-                      className={`px-2 py-0.5 rounded-lg text-[10px] font-bold uppercase ${
-                        rep.status === 'resolved'
-                          ? 'bg-emerald-600/25 text-emerald-300 border border-emerald-500/35'
-                          : 'bg-rose-600/25 text-rose-300 border border-rose-500/35'
-                      }`}
-                    >
-                      {rep.status === 'resolved' ? 'Fixed' : 'Open'}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void handleResolveError(
-                          rep.id,
-                          rep.status === 'resolved' ? 'open' : 'resolved'
-                        )
-                      }
-                      className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-[11px] font-bold text-slate-200 hover:text-white cursor-pointer"
-                    >
-                      {rep.status === 'resolved' ? 'Reopen' : 'Resolve'}
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

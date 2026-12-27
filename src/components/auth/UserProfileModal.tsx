@@ -27,6 +27,7 @@ import {
 import { compressAvatarImage, getProfileVerificationState } from '../../utils/userIdentityHelper';
 import { playSuccessSound, playTapSound } from '../../utils/audio';
 import { pick5 } from '../../utils/i18nHelper';
+import { BlueTickBadge, hasOfficialBlueTick } from '../common/BlueTickBadge';
 
 interface UserProfileModalProps {
   isOpen: boolean;
@@ -83,9 +84,16 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     }
   }, [user?.uid, user?.photoURL, user?.name, user?.phoneNumber, user?.address, user?.profileLocked]);
 
+  useEffect(() => {
+    if (isOpen && user && !user.isGuest) {
+      void authManager.applyOperationalHeartbeat(user);
+    }
+  }, [isOpen, user?.uid, user?.isGuest]);
+
   if (!isOpen || !user) return null;
 
   const isSignedIn = !user.isGuest;
+  const hasBlueTick = hasOfficialBlueTick(user);
   const ver = getProfileVerificationState(user);
   const activePhotoPreview = draftPhoto || user.photoURL || '';
   const displayName =
@@ -369,6 +377,18 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                 <h3 className="text-base font-bold text-[#172B4D] dark:text-[#EFF4FB]">
                   {displayName}
                 </h3>
+                {hasBlueTick && (
+                  <BlueTickBadge
+                    size="sm"
+                    label={p(
+                      'Verified Official Account',
+                      'आधिकारिक ब्लू टिक सत्यापित',
+                      'ब्लू टिक से सत्यापित खाता',
+                      'ब्लू टिक सँ सत्यापित खाता',
+                      'आधिकारिक ब्लू टिक प्रमाणित'
+                    )}
+                  />
+                )}
                 {!ver.isProfileLocked && (
                   <button
                     type="button"
@@ -433,12 +453,36 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
               )}
 
               {isSignedIn && (
-                <div className="flex items-center justify-center">
+                <div className="flex items-center justify-center flex-wrap gap-1.5">
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
                     <BadgeCheck className="w-3.5 h-3.5" />
                     <span>{p('Google Connected', 'गूगल से जुड़ा है', 'गूगल से जुड़ल बा', 'गूगल सँ जुड़ल अछि', 'गुगल जोडिएको छ')}</span>
                   </span>
+                  {hasBlueTick && (
+                    <span
+                      data-testid="profile-blue-tick-badge"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800/60"
+                    >
+                      <BlueTickBadge
+                        size="xs"
+                        showLabel
+                        label={p(
+                          'Official Blue Tick',
+                          'ब्लू टिक सत्यापित',
+                          'ब्लू टिक सत्यापित',
+                          'ब्लू टिक सत्यापित',
+                          'आधिकारिक ब्लू टिक'
+                        )}
+                      />
+                    </span>
+                  )}
                 </div>
+              )}
+
+              {isSignedIn && hasBlueTick && user.verificationReason && (
+                <p className="text-[11px] font-medium text-sky-700 dark:text-sky-300 bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200/70 dark:border-sky-800/50 rounded-lg px-2.5 py-1">
+                  {user.verificationReason}
+                </p>
               )}
 
               <button
@@ -627,6 +671,25 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                   : p('Saved safely on this device only', 'केवल आपके इसी फोन में सुरक्षित', 'केवल एही फोन में सुरक्षित', 'केवल एहि फोन मे सुरक्षित', 'तपाईंको यसै फोनमा मात्र सुरक्षित')}
               </span>
             </div>
+
+            {isSignedIn && (
+              <div className="p-3.5 flex items-center justify-between gap-3">
+                <span className="font-semibold text-[#667085] dark:text-[#94A3B8]">
+                  {p('Account Verification', 'खाता सत्यापन', 'खाता सत्यापन', 'खाता सत्यापन', 'खाता प्रमाणीकरण')}
+                </span>
+                {hasBlueTick ? (
+                  <BlueTickBadge
+                    size="xs"
+                    showLabel
+                    label={p('Blue Tick Verified', 'ब्लू टिक सत्यापित', 'ब्लू टिक सत्यापित', 'ब्लू टिक सत्यापित', 'ब्लू टिक प्रमाणित')}
+                  />
+                ) : (
+                  <span className="text-[11px] font-semibold text-[#667085] dark:text-[#94A3B8]">
+                    {p('Standard Account', 'सामान्य खाता', 'सामान्य खाता', 'सामान्य खाता', 'सामान्य खाता')}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
           {onOpenFeedbackModal && (

@@ -24,10 +24,7 @@ import {
   apiTelemetryMiddleware,
   telemetryApiRouter,
   systemManagementAdminRouter,
-  registerRepairErrorSink,
 } from './src/server/systemManagementApi';
-import { repairAssistantAdminRouter } from './src/server/repairAssistantApi';
-import { ingestRepairError } from './src/server/repairAssistantEngine';
 import {
   classifyFirestoreProbeResponse,
   FirestoreAvailabilityInfo,
@@ -170,8 +167,6 @@ app.use('/api/v1/calendar', calendarApiRouter);
 app.use('/api/v1/admin', adminApiRouter);
 app.use('/api/v1/admin', userAccountsAdminRouter);
 app.use('/api/v1/admin/system', systemManagementAdminRouter);
-app.use('/api/v1/admin/repair', repairAssistantAdminRouter);
-registerRepairErrorSink(ingestRepairError);
 
 // Mount Client Redacted Error & Performance Telemetry API v1
 app.use('/api/v1/telemetry', telemetryApiRouter);

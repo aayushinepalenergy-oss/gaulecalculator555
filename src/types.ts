@@ -260,12 +260,53 @@ export interface FeatureAvailabilityConfig {
   updatedBy: string;
 }
 
+export interface PrivacyPolicySubsectionConfig {
+  id: string;
+  headingEn: string;
+  headingHi: string;
+  bulletsEn: string[];
+  bulletsHi: string[];
+}
+
+export interface PrivacyPolicySectionConfig {
+  id: string;
+  titleEn: string;
+  titleHi: string;
+  introEn?: string;
+  introHi?: string;
+  subsections?: PrivacyPolicySubsectionConfig[];
+  paragraphsEn?: string[];
+  paragraphsHi?: string[];
+  bulletsEn?: string[];
+  bulletsHi?: string[];
+  footerNoteEn?: string[];
+  footerNoteHi?: string[];
+}
+
+export interface PrivacyPolicyConfig {
+  titleEn: string;
+  titleHi: string;
+  appName: string;
+  developerName: string;
+  officialWebsite: string;
+  contactEmail: string;
+  contactPhone?: string;
+  lastUpdatedEn: string;
+  lastUpdatedHi: string;
+  brandTagline: string;
+  brandSubtitle: string;
+  sections: PrivacyPolicySectionConfig[];
+  updatedAt: number;
+  updatedBy: string;
+}
+
 export interface ProtectedAppConfig {
   branding: AppBrandingConfig;
   features: FeatureAvailabilityConfig;
   securityPolicy: SuperAdminSecurityPolicy;
   backupPolicy: BackupPolicyConfig;
   maintenance: MaintenanceUpdateConfig;
+  privacyPolicy?: PrivacyPolicyConfig;
   configVersion: number;
   updatedAt: number;
   updatedBy: string;

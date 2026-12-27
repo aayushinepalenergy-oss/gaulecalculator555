@@ -428,6 +428,7 @@ export default function App() {
           void flushOfflineFeedbackQueue().catch(() => {});
         }
         if (current && !current.isGuest && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+          void authManager.applyOperationalHeartbeat(current).catch(() => {});
           void resumePendingAccountDeletionIfAny(current.uid).catch(() => {});
           void syncEngine.flushPendingQueue(current.uid).catch(() => {});
           void cloudBackupManager.maybeRunAutomaticBackup(current.uid, 'auto_24h').catch(() => {});
@@ -1732,6 +1733,7 @@ export default function App() {
               isOpen={isPrivacyModalOpen}
               onClose={() => setIsPrivacyModalOpen(false)}
               language={language}
+              showToast={showToast}
             />
           )}
 

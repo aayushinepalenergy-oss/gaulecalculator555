@@ -13,14 +13,12 @@
  * - Supports English, Nepali, Hindi + Light/Dark Neomorphism Soft UI.
  */
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   X,
   MessageSquarePlus,
   History,
   Send,
-  ImagePlus,
-  Trash2,
   CheckCircle2,
   WifiOff,
   AlertCircle,
@@ -43,7 +41,6 @@ import {
 } from '../../types';
 import { pick5 } from '../../utils/i18nHelper';
 import { playSuccessSound, playTapSound } from '../../utils/audio';
-import { CURRENT_APP_VERSION } from '../../utils/appConfigManager';
 import {
   FEEDBACK_CATEGORIES,
   formatFeedbackDateTime,
@@ -52,7 +49,6 @@ import {
   getFeedbackStatusLabel,
 } from '../../utils/feedbackI18n';
 import {
-  collectMinimalDeviceInfo,
   flushOfflineFeedbackQueue,
   getOfflineFeedbackQueue,
   getOfflineFollowUpQueue,
@@ -63,7 +59,6 @@ import {
   submitUserFeedback,
   subscribeFeedbackLocalState,
   subscribeMyFeedbackTickets,
-  validateScreenshotFile,
 } from '../../utils/feedbackService';
 
 interface HelpFeedbackModalProps {
@@ -90,8 +85,6 @@ export const HelpFeedbackModal: React.FC<HelpFeedbackModalProps> = ({
   const [category, setCategory] = useState<FeedbackProblemCategory>('app_not_working');
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
-  const [attachmentFile, setAttachmentFile] = useState<File | null>(null);
-  const [attachmentPreviewUrl, setAttachmentPreviewUrl] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState('');
   const [submissionOutcome, setSubmissionOutcome] = useState<{
@@ -116,8 +109,6 @@ export const HelpFeedbackModal: React.FC<HelpFeedbackModalProps> = ({
   const [notifPermission, setNotifPermission] = useState<string>(() =>
     typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
   );
-
-  const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -147,14 +138,6 @@ export const HelpFeedbackModal: React.FC<HelpFeedbackModalProps> = ({
     };
   }, [isOpen, user?.uid]);
 
-  useEffect(() => {
-    return () => {
-      if (attachmentPreviewUrl) {
-        URL.revokeObjectURL(attachmentPreviewUrl);
-      }
-    };
-  }, [attachmentPreviewUrl]);
-
   const selectedTicket = useMemo(
     () => tickets.find((t) => t.ticketId === selectedTicketId) || null,
     [tickets, selectedTicketId]
@@ -170,36 +153,6 @@ export const HelpFeedbackModal: React.FC<HelpFeedbackModalProps> = ({
 
   const unreadReplyCount = tickets.filter((t) => t.unreadByUser).length;
   const pendingOfflineCount = queuedTickets.length + queuedFollowUps.length;
-  const deviceSummary = collectMinimalDeviceInfo();
-
-  const handleSelectScreenshot = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    const check = validateScreenshotFile(file);
-    if (!check.valid) {
-      setFormError(
-        p(
-          check.error || 'Invalid screenshot file.',
-          'केवल PNG, JPG या WEBP इमेज (5 MB तक) चुनें।',
-          'सिर्फ PNG, JPG या WEBP फोटो (5 MB तक) चुनीं।',
-          'केवल PNG, JPG वा WEBP चित्र (5 MB धरि) चुनू।',
-          'PNG, JPG वा WEBP स्क्रिनसट (५ MB सम्म) मात्र छान्नुहोस्।'
-        )
-      );
-      return;
-    }
-    setFormError('');
-    if (attachmentPreviewUrl) URL.revokeObjectURL(attachmentPreviewUrl);
-    setAttachmentFile(file);
-    setAttachmentPreviewUrl(URL.createObjectURL(file));
-  };
-
-  const handleClearScreenshot = () => {
-    if (attachmentPreviewUrl) URL.revokeObjectURL(attachmentPreviewUrl);
-    setAttachmentFile(null);
-    setAttachmentPreviewUrl('');
-  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -215,7 +168,7 @@ export const HelpFeedbackModal: React.FC<HelpFeedbackModalProps> = ({
           category,
           title,
           description,
-          attachmentFile,
+          attachmentFile: null,
         },
         user
       );
@@ -228,7 +181,6 @@ export const HelpFeedbackModal: React.FC<HelpFeedbackModalProps> = ({
       playSuccessSound();
       setTitle('');
       setDescription('');
-      handleClearScreenshot();
 
       if (res.queuedOffline && res.queuedItem) {
         setSubmissionOutcome({
@@ -645,108 +597,6 @@ export const HelpFeedbackModal: React.FC<HelpFeedbackModalProps> = ({
                 </div>
               </div>
 
-              {/* Optional Screenshot Attachment */}
-              <div className="neu-card rounded-2xl p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-extrabold text-[#18243A] dark:text-[#EFF4FB]">
-                    {p(
-                      'Optional Screenshot (PNG/JPG/WEBP, max 5 MB)',
-                      'स्क्रीनशॉट जोड़ें (वैकल्पिक, अधिकतम 5 MB)',
-                      'स्क्रीनशॉट जोड़ीं (वैकल्पिक, 5 MB तक)',
-                      'स्क्रीनशॉट जोड़ू (वैकल्पिक, 5 MB धरि)',
-                      'स्क्रिनसट राख्नुहोस् (वैकल्पिक, अधिकतम ५ MB)'
-                    )}
-                  </span>
-                  {attachmentFile && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        playTapSound();
-                        handleClearScreenshot();
-                      }}
-                      className="text-[11px] font-bold text-rose-600 dark:text-rose-400 flex items-center gap-1 cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>{p('Remove', 'हटाएँ', 'हटाईं', 'हटाऊ', 'हटाउनुहोस्')}</span>
-                    </button>
-                  )}
-                </div>
-
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp"
-                  onChange={handleSelectScreenshot}
-                  className="hidden"
-                />
-
-                {attachmentPreviewUrl ? (
-                  <div className="neu-inset-sm p-2 rounded-2xl flex items-center gap-3">
-                    <img
-                      src={attachmentPreviewUrl}
-                      alt="Screenshot preview"
-                      className="w-16 h-16 rounded-xl object-cover border border-white/40 shrink-0 cursor-pointer"
-                      onClick={() => setLightboxUrl(attachmentPreviewUrl)}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <p className="text-xs font-bold text-[#18243A] dark:text-[#EFF4FB] truncate">
-                        {attachmentFile?.name}
-                      </p>
-                      <p className="text-[10px] text-[#68758A] dark:text-[#94A3B8]">
-                        {attachmentFile ? `${(attachmentFile.size / 1024).toFixed(1)} KB` : ''}
-                      </p>
-                    </div>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    data-testid="feedback-attach-screenshot-btn"
-                    onClick={() => {
-                      playTapSound();
-                      fileInputRef.current?.click();
-                    }}
-                    className="w-full min-h-[44px] px-3 rounded-xl neu-btn text-xs font-bold text-[#2455C5] dark:text-[#7BA5FF] flex items-center justify-center gap-2 cursor-pointer"
-                  >
-                    <ImagePlus className="w-4 h-4" />
-                    <span>
-                      {p(
-                        'Attach Screenshot',
-                        'स्क्रीनशॉट चुनें',
-                        'स्क्रीनशॉट चुनीं',
-                        'स्क्रीनशॉट चुनू',
-                        'स्क्रिनसट छान्नुहोस्'
-                      )}
-                    </span>
-                  </button>
-                )}
-              </div>
-
-              {/* Auto-attached diagnostics summary */}
-              <div className="neu-inset-sm rounded-2xl p-3 space-y-1 text-[11px] text-[#68758A] dark:text-[#94A3B8]">
-                <p className="font-extrabold text-[#18243A] dark:text-[#EFF4FB] flex items-center gap-1.5">
-                  <ShieldCheck className="w-3.5 h-3.5 text-[#2455C5] dark:text-[#7BA5FF]" />
-                  <span>
-                    {p(
-                      'Automatically attached with ticket:',
-                      'रिपोर्ट के साथ स्वतः जुड़ने वाली जानकारी:',
-                      'रिपोर्ट के साथ अपने आप जुड़े वाला जानकारी:',
-                      'रिपोर्टक संग अपनहि जुड़य वला जानकारी:',
-                      'रिपोर्टसँग स्वतः संलग्न हुने विवरण:'
-                    )}
-                  </span>
-                </p>
-                <p className="truncate">
-                  Account:{' '}
-                  <span className="font-bold text-[#18243A] dark:text-[#EFF4FB]">
-                    {user && !user.isGuest && user.email ? user.email : 'Guest Mode (Anonymous Support ID)'}
-                  </span>
-                </p>
-                <p className="truncate">
-                  App: <span className="font-bold">v{CURRENT_APP_VERSION}</span> • Device:{' '}
-                  <span className="font-bold">{deviceSummary}</span>
-                </p>
-              </div>
-
               {/* Submit Button */}
               <button
                 type="submit"
@@ -1068,11 +918,6 @@ export const HelpFeedbackModal: React.FC<HelpFeedbackModalProps> = ({
             </div>
           )}
         </div>
-
-        {/* Footer Attribution */}
-        <footer className="px-4 py-2.5 border-t border-black/5 dark:border-white/10 text-center text-[10px] font-bold text-[#68758A] dark:text-[#94A3B8] shrink-0">
-          GAULE Calculator v{CURRENT_APP_VERSION} • Developer: <span className="text-[#18243A] dark:text-[#EFF4FB]">RAJAN KUMAR THAKUR</span>
-        </footer>
       </div>
 
       {/* Screenshot Lightbox */}

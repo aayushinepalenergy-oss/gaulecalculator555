@@ -20,6 +20,8 @@ import tls from 'node:tls';
 import os from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { getApps, getApp, initializeApp } from 'firebase-admin/app';
+import { getFirestore } from 'firebase-admin/firestore';
 import {
   requireSuperAdmin,
   getFirebaseRuntimeInfo,
@@ -29,6 +31,7 @@ import {
   getServerSecurityLogs,
 } from './api';
 import { optionalRedisCache, TruthfulStatus } from './redisCache';
+import { isValidFirestoreDatabaseId } from './firebaseConfigResolver';
 import { classifyFirestoreProbeResponse } from '../firebase/databaseStatus';
 import {
   ServiceConnectionKey,
@@ -40,8 +43,105 @@ import {
   parseRedisConnectionUrl,
   parseStorageBucketFromLink,
 } from '../utils/serviceConnectionHelpers';
+import {
+  analyzeSystemError,
+  ErrorDiagnosticReport,
+} from '../utils/errorDiagnosticCatalog';
 
 const execFileAsync = promisify(execFile);
+
+const FIREBASE_LIMIT_BYTES = 1024 * 1024 * 1024; // 1 GB limit
+let cachedServerFirebaseStorage: {
+  limitBytes: number;
+  usedBytes: number | null;
+  totalDocuments: number | null;
+  serverMeasured: boolean;
+  measuredAt: number;
+} | null = null;
+
+async function measureServerFirebaseStorageSummary(): Promise<{
+  limitBytes: number;
+  usedBytes: number | null;
+  totalDocuments: number | null;
+  serverMeasured: boolean;
+  measuredAt: number;
+}> {
+  const now = Date.now();
+  if (cachedServerFirebaseStorage && now - cachedServerFirebaseStorage.measuredAt < 60_000) {
+    return cachedServerFirebaseStorage;
+  }
+
+  const fb = getFirebaseRuntimeInfo();
+  if (!fb.projectId) {
+    return {
+      limitBytes: FIREBASE_LIMIT_BYTES,
+      usedBytes: null,
+      totalDocuments: null,
+      serverMeasured: false,
+      measuredAt: now,
+    };
+  }
+
+  try {
+    if (!process.env.GOOGLE_APPLICATION_CREDENTIALS) {
+      process.env.GOOGLE_CLOUD_QUOTA_PROJECT = fb.projectId;
+    }
+    const adminApp = getApps().length > 0 ? getApp() : initializeApp({ projectId: fb.projectId });
+    const adminDb =
+      isValidFirestoreDatabaseId(fb.databaseId) && fb.databaseId !== '(default)'
+        ? getFirestore(adminApp, fb.databaseId)
+        : getFirestore(adminApp);
+
+    const rootCols = await Promise.race([
+      adminDb.listCollections(),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('timeout')), 2500)
+      ),
+    ]);
+
+    let usedBytes = 0;
+    let totalDocuments = 0;
+
+    for (const col of rootCols.slice(0, 25)) {
+      const snap = await col.limit(500).get();
+      for (const docSnap of snap.docs) {
+        totalDocuments += 1;
+        const jsonLen = Buffer.byteLength(JSON.stringify(docSnap.data() || {}), 'utf8');
+        usedBytes += jsonLen + Buffer.byteLength(docSnap.id, 'utf8') + 96;
+
+        if (col.id === 'users') {
+          const subCols = await docSnap.ref.listCollections();
+          for (const sub of subCols.slice(0, 20)) {
+            const subSnap = await sub.limit(300).get();
+            for (const subDoc of subSnap.docs) {
+              totalDocuments += 1;
+              const subLen = Buffer.byteLength(JSON.stringify(subDoc.data() || {}), 'utf8');
+              usedBytes += subLen + Buffer.byteLength(subDoc.id, 'utf8') + 96;
+            }
+          }
+        }
+      }
+    }
+
+    cachedServerFirebaseStorage = {
+      limitBytes: FIREBASE_LIMIT_BYTES,
+      usedBytes,
+      totalDocuments,
+      serverMeasured: true,
+      measuredAt: now,
+    };
+    return cachedServerFirebaseStorage;
+  } catch {
+    cachedServerFirebaseStorage = {
+      limitBytes: FIREBASE_LIMIT_BYTES,
+      usedBytes: null,
+      totalDocuments: null,
+      serverMeasured: false,
+      measuredAt: now,
+    };
+    return cachedServerFirebaseStorage;
+  }
+}
 
 export type SystemErrorCategory =
   | 'app'
@@ -72,6 +172,14 @@ export interface SystemErrorReport {
   status: ErrorResolutionStatus;
   resolvedAt?: number | null;
   resolvedBy?: string | null;
+  appCategory?: string;
+  moduleHint?: string;
+  toolHint?: string;
+  endpointPath?: string;
+  method?: string;
+  httpStatus?: number | null;
+  stackSnippet?: string;
+  diagnostic?: ErrorDiagnosticReport;
 }
 
 export interface ApiLatencySample {
@@ -157,32 +265,6 @@ export function redactTelemetryText(input: unknown, maxLen = 280): string {
 const MAX_ERROR_REPORTS = 200;
 const MAX_API_LATENCY_SAMPLES = 400;
 const MAX_PERF_SNAPSHOTS = 100;
-
-export interface RepairTelemetryIngestInput {
-  category: string;
-  appCategory?: string;
-  severity: string;
-  code: string;
-  message: string;
-  source: string;
-  platform: 'web' | 'android' | 'server';
-  appVersion: string;
-  httpStatus?: number | null;
-  endpointPath?: string;
-  method?: string;
-  moduleHint?: string;
-  toolHint?: string;
-  stackSnippet?: string;
-  syncPendingCount?: number | null;
-  syncFailedCount?: number | null;
-}
-
-type RepairErrorSink = (input: RepairTelemetryIngestInput) => void;
-let repairErrorSink: RepairErrorSink | null = null;
-
-export function registerRepairErrorSink(sink: RepairErrorSink | null): void {
-  repairErrorSink = sink;
-}
 
 const errorReports: SystemErrorReport[] = [];
 const apiLatencySamples: ApiLatencySample[] = [];
@@ -375,30 +457,29 @@ export function recordSystemErrorInternal(input: {
     if (missingIndexDetails.length > 25) missingIndexDetails.length = 25;
   }
 
-  if (repairErrorSink) {
-    try {
-      repairErrorSink({
-        category,
-        appCategory: input.appCategory,
-        severity,
-        code,
-        message,
-        source,
-        platform,
-        appVersion,
-        httpStatus: input.httpStatus ?? null,
-        endpointPath: input.endpointPath,
-        method: input.method,
-        moduleHint: input.moduleHint,
-        toolHint: input.toolHint,
-        stackSnippet: input.stackSnippet ? redactTelemetryText(input.stackSnippet, 280) : undefined,
-        syncPendingCount: input.syncPendingCount ?? null,
-        syncFailedCount: input.syncFailedCount ?? null,
-      });
-    } catch {
-      // Never let repair sink interfere with telemetry response
-    }
-  }
+  const appCategory = input.appCategory ? redactTelemetryText(input.appCategory, 48) : undefined;
+  const moduleHint = input.moduleHint ? redactTelemetryText(input.moduleHint, 48) : undefined;
+  const toolHint = input.toolHint ? redactTelemetryText(input.toolHint, 80) : undefined;
+  const endpointPath = input.endpointPath ? redactTelemetryText(input.endpointPath, 120) : undefined;
+  const method = input.method ? redactTelemetryText(input.method, 16) : undefined;
+  const httpStatus = typeof input.httpStatus === 'number' ? input.httpStatus : null;
+  const stackSnippet = input.stackSnippet ? redactTelemetryText(input.stackSnippet, 280) : undefined;
+
+  const diagnostic = analyzeSystemError({
+    category,
+    appCategory,
+    severity,
+    code,
+    message,
+    source,
+    platform,
+    endpointPath,
+    method,
+    httpStatus,
+    moduleHint,
+    toolHint,
+    stackSnippet,
+  });
 
   const fingerprint = `${category}::${code}::${source}::${message.slice(0, 90)}`;
   const existing = errorReports.find((r) => r.fingerprint === fingerprint && r.status !== 'resolved');
@@ -408,6 +489,11 @@ export function recordSystemErrorInternal(input: {
     if (severity === 'critical' || (severity === 'high' && existing.severity !== 'critical')) {
       existing.severity = severity;
     }
+    if (stackSnippet && !existing.stackSnippet) existing.stackSnippet = stackSnippet;
+    if (toolHint && !existing.toolHint) existing.toolHint = toolHint;
+    if (moduleHint && !existing.moduleHint) existing.moduleHint = moduleHint;
+    if (endpointPath && !existing.endpointPath) existing.endpointPath = endpointPath;
+    existing.diagnostic = diagnostic;
     return existing;
   }
 
@@ -427,6 +513,14 @@ export function recordSystemErrorInternal(input: {
     status: 'open',
     resolvedAt: null,
     resolvedBy: null,
+    appCategory,
+    moduleHint,
+    toolHint,
+    endpointPath,
+    method,
+    httpStatus,
+    stackSnippet,
+    diagnostic,
   };
   errorReports.unshift(created);
   if (errorReports.length > MAX_ERROR_REPORTS) {
@@ -1243,10 +1337,11 @@ export const systemManagementAdminRouter = Router();
 systemManagementAdminRouter.use(requireSuperAdmin);
 
 systemManagementAdminRouter.get('/overview', async (req: Request, res: Response) => {
-  const [health, cdn, redis] = await Promise.all([
+  const [health, cdn, redis, firebaseStorageSummary] = await Promise.all([
     runRealHealthCheck(),
     inspectCdnAndSsl(req),
     optionalRedisCache.getStatusReport(false),
+    measureServerFirebaseStorageSummary(),
   ]);
   const indexes = inspectDatabaseIndexes();
   const openErrors = errorReports.filter((e) => e.status !== 'resolved').length;
@@ -1345,6 +1440,7 @@ systemManagementAdminRouter.get('/overview', async (req: Request, res: Response)
       latestStoragePercent: latestClient?.storageUsagePercent ?? null,
       recentLatencySeries: apiLatencySamples.slice(-16),
     },
+    firebaseStorageSummary,
     recentActivities,
   });
 });
@@ -1430,26 +1526,90 @@ systemManagementAdminRouter.get('/errors', (req: Request, res: Response) => {
   const categoryFilter = String(req.query.category || 'all').toLowerCase();
   const severityFilter = String(req.query.severity || 'all').toLowerCase();
   const statusFilter = String(req.query.status || 'all').toLowerCase();
+  const toolFilter = String(req.query.tool || 'all').toLowerCase();
+  const searchQuery = String(req.query.q || '').trim().toLowerCase();
 
-  const filtered = errorReports.filter((item) => {
+  const enrichedReports = errorReports.map((item) => {
+    const diagnostic =
+      item.diagnostic ||
+      analyzeSystemError({
+        category: item.category,
+        appCategory: item.appCategory,
+        severity: item.severity,
+        code: item.code,
+        message: item.message,
+        source: item.source,
+        platform: item.platform,
+        endpointPath: item.endpointPath,
+        method: item.method,
+        httpStatus: item.httpStatus,
+        moduleHint: item.moduleHint,
+        toolHint: item.toolHint,
+        stackSnippet: item.stackSnippet,
+      });
+    return { ...item, diagnostic };
+  });
+
+  const filtered = enrichedReports.filter((item) => {
     if (categoryFilter !== 'all' && item.category !== categoryFilter) return false;
     if (severityFilter !== 'all' && item.severity !== severityFilter) return false;
     if (statusFilter !== 'all' && item.status !== statusFilter) return false;
+    if (toolFilter !== 'all' && item.diagnostic.toolId.toLowerCase() !== toolFilter) return false;
+    if (searchQuery) {
+      const haystack = [
+        item.code,
+        item.message,
+        item.source,
+        item.endpointPath,
+        item.diagnostic.affectedTool,
+        item.diagnostic.codeLocation,
+        item.diagnostic.plainProblem,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      if (!haystack.includes(searchQuery)) return false;
+    }
     return true;
   });
 
   const byCategory: Record<string, number> = {};
-  for (const r of errorReports) {
+  const byToolMap = new Map<
+    string,
+    { toolId: string; toolName: string; totalHits: number; openCount: number; criticalCount: number }
+  >();
+
+  for (const r of enrichedReports) {
     byCategory[r.category] = (byCategory[r.category] || 0) + r.frequency;
+    const tid = r.diagnostic.toolId;
+    const prev = byToolMap.get(tid) || {
+      toolId: tid,
+      toolName: r.diagnostic.affectedTool,
+      totalHits: 0,
+      openCount: 0,
+      criticalCount: 0,
+    };
+    prev.totalHits += r.frequency;
+    if (r.status !== 'resolved') prev.openCount += 1;
+    if (r.status !== 'resolved' && (r.severity === 'critical' || r.severity === 'high')) {
+      prev.criticalCount += 1;
+    }
+    byToolMap.set(tid, prev);
   }
+
+  const byTool = Array.from(byToolMap.values()).sort((a, b) => {
+    if (b.openCount !== a.openCount) return b.openCount - a.openCount;
+    return b.totalHits - a.totalHits;
+  });
 
   res.json({
     success: true,
-    totalUnique: errorReports.length,
-    openCount: errorReports.filter((e) => e.status !== 'resolved').length,
-    criticalOpenCount: errorReports.filter((e) => e.status !== 'resolved' && e.severity === 'critical')
+    totalUnique: enrichedReports.length,
+    openCount: enrichedReports.filter((e) => e.status !== 'resolved').length,
+    criticalOpenCount: enrichedReports.filter((e) => e.status !== 'resolved' && e.severity === 'critical')
       .length,
     byCategory,
+    byTool,
     reports: filtered,
   });
 });

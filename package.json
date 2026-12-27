@@ -14,7 +14,6 @@
     "build:android": "VITE_ANDROID_APK=true VITE_DISABLE_ADMIN=true npm run build && rm -rf android/app/src/main/assets/www && mkdir -p android/app/src/main/assets/www && cp -r dist/. android/app/src/main/assets/www/ && rm -rf android/app/src/main/assets/www/assets/aistudio/Screenshot_* android/app/src/main/assets/www/assets/aistudio/screenshot_* android/app/src/main/assets/www/assets/aistudio/file_* android/app/src/main/assets/www/assets/aistudio/IMG_20261113_104800_d465bc78.png android/app/src/main/assets/www/assets/aistudio/IMG_20261111_* android/app/src/main/assets/www/assets/aistudio/IMG_20261119_* android/app/src/main/assets/www/downloads"
   },
   "dependencies": {
-    "@google/genai": "^2.4.0",
     "@sonill/nepali-dates": "^1.0.7",
     "@tailwindcss/vite": "^4.3.3",
     "@types/canvas-confetti": "^1.9.0",

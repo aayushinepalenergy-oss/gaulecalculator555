@@ -1,7 +1,9 @@
-import React, { useState } from 'react';
-import { ShieldCheck, Lock, Home, Languages } from 'lucide-react';
-import { Language } from '../types';
+import React, { useEffect, useState } from 'react';
+import { ShieldCheck, Lock, Home, Languages, Mail, Phone, Globe } from 'lucide-react';
+import { Language, PrivacyPolicyConfig } from '../types';
 import { playTapSound } from '../utils/audio';
+import { appConfigManager } from '../utils/appConfigManager';
+import { normalizePrivacyPolicyConfig } from '../data/defaultPrivacyPolicy';
 
 interface PrivacyPolicyViewProps {
   language: Language;
@@ -13,7 +15,19 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({
   onNavigateHome,
 }) => {
   const [policyLang, setPolicyLang] = useState<'en' | 'hi'>(language === 'en' ? 'en' : 'hi');
+  const [policy, setPolicy] = useState<PrivacyPolicyConfig>(() =>
+    normalizePrivacyPolicyConfig(appConfigManager.getPrivacyPolicy())
+  );
+
+  useEffect(() => {
+    const unsub = appConfigManager.subscribe((cfg) => {
+      setPolicy(normalizePrivacyPolicyConfig(cfg.privacyPolicy));
+    });
+    return () => unsub();
+  }, []);
+
   const isHi = policyLang === 'hi';
+  const lastUpdatedText = isHi ? policy.lastUpdatedHi : policy.lastUpdatedEn;
 
   return (
     <article className="space-y-4 pb-4">
@@ -25,11 +39,13 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({
             </div>
             <div className="min-w-0">
               <h2 className="text-sm font-extrabold text-[#18243A] dark:text-[#EFF4FB] truncate">
-                {isHi ? 'गोपनीयता नीति और शर्तें' : 'Privacy Policy & Data Control'}
+                {isHi ? policy.titleHi : policy.titleEn}
               </h2>
-              <p className="text-[11px] text-[#68758A] dark:text-[#94A3B8] inline-flex items-center gap-1">
-                <Languages className="w-3 h-3" aria-hidden="true" />
-                <span>GAULE Calculator • https://gaulecalculator.com</span>
+              <p className="text-[11px] text-[#68758A] dark:text-[#94A3B8] inline-flex items-center gap-1 truncate max-w-full">
+                <Languages className="w-3 h-3 shrink-0" aria-hidden="true" />
+                <span className="truncate">
+                  {policy.appName} • {policy.officialWebsite}
+                </span>
               </p>
             </div>
           </div>
@@ -66,55 +82,126 @@ export const PrivacyPolicyView: React.FC<PrivacyPolicyViewProps> = ({
           </div>
         </div>
 
-        <div className="neu-inset-sm rounded-xl p-3 text-xs text-[#68758A] dark:text-[#94A3B8] space-y-1">
+        <div className="neu-inset-sm rounded-xl p-3 text-xs text-[#68758A] dark:text-[#94A3B8] space-y-1.5">
           <div className="flex items-center justify-between gap-2">
-            <span>{isHi ? 'वेबसाइट:' : 'Website:'}</span>
-            <strong className="text-[#18243A] dark:text-[#EFF4FB]">GAULE Calculator</strong>
+            <span>{isHi ? 'ऐप नाम:' : 'Application:'}</span>
+            <strong className="text-[#18243A] dark:text-[#EFF4FB]">{policy.appName}</strong>
           </div>
           <div className="flex items-center justify-between gap-2">
-            <span>{isHi ? 'आर्किटेक्चर:' : 'Architecture:'}</span>
-            <strong className="text-emerald-700 dark:text-emerald-400">
-              {isHi ? 'ऑफलाइन-फर्स्ट स्थानीय स्टोरेज' : 'Offline-First Local Storage'}
+            <span>{isHi ? 'डेवलपर:' : 'Developer:'}</span>
+            <strong className="text-[#18243A] dark:text-[#EFF4FB]">
+              {policy.developerName || 'RAJAN KUMAR THAKUR'}
             </strong>
           </div>
+          <div className="flex items-center justify-between gap-2">
+            <span>{isHi ? 'अंतिम अपडेट:' : 'Last Updated:'}</span>
+            <strong className="text-emerald-700 dark:text-emerald-400">
+              {lastUpdatedText}
+            </strong>
+          </div>
+          {(policy.contactEmail || policy.contactPhone || policy.officialWebsite) && (
+            <div className="pt-1.5 mt-1.5 border-t border-slate-200/70 dark:border-slate-700/60 flex flex-wrap gap-x-3 gap-y-1 text-[11px]">
+              {policy.officialWebsite && (
+                <span className="inline-flex items-center gap-1">
+                  <Globe className="w-3 h-3 text-[#2455C5] dark:text-[#7BA5FF]" aria-hidden="true" />
+                  <span>{policy.officialWebsite}</span>
+                </span>
+              )}
+              {policy.contactEmail && (
+                <span className="inline-flex items-center gap-1">
+                  <Mail className="w-3 h-3 text-[#2455C5] dark:text-[#7BA5FF]" aria-hidden="true" />
+                  <span>{policy.contactEmail}</span>
+                </span>
+              )}
+              {policy.contactPhone && (
+                <span className="inline-flex items-center gap-1">
+                  <Phone className="w-3 h-3 text-[#2455C5] dark:text-[#7BA5FF]" aria-hidden="true" />
+                  <span>{policy.contactPhone}</span>
+                </span>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
-      <section className="neu-card rounded-2xl p-4 space-y-3 text-xs text-[#68758A] dark:text-[#94A3B8] leading-relaxed">
-        <h3 className="text-sm font-extrabold text-[#18243A] dark:text-[#EFF4FB]">
-          {isHi ? '1. ऑफलाइन प्राइवेसी और स्थानीय डेटा' : '1. Offline-First Storage & Privacy'}
-        </h3>
-        <p>
-          {isHi
-            ? 'GAULE Calculator बिना अनिवार्य लॉगिन के 100% ऑफलाइन काम करता है। आपके दूध का हिसाब, ब्याज कैलकुलेशन, दुकान का उधार खाता, रसीदें और नोट्स आपके अपने डिवाइस में सुरक्षित रहते हैं।'
-            : 'GAULE Calculator works offline without requiring mandatory registration. Your daily calculations, milk ledgers, village interest records, shop ledgers, and notes are stored locally on your own device.'}
-        </p>
+      <section className="neu-card rounded-2xl p-4 space-y-4 text-xs text-[#68758A] dark:text-[#94A3B8] leading-relaxed">
+        {policy.sections.map((section) => {
+          const title = isHi ? section.titleHi : section.titleEn;
+          const intro = isHi ? section.introHi : section.introEn;
+          const paragraphs = isHi ? section.paragraphsHi : section.paragraphsEn;
+          const bullets = isHi ? section.bulletsHi : section.bulletsEn;
+          const footerNotes = isHi ? section.footerNoteHi : section.footerNoteEn;
+          const subsections = section.subsections || [];
 
-        <h3 className="text-sm font-extrabold text-[#18243A] dark:text-[#EFF4FB] pt-1">
-          {isHi ? '2. वैकल्पिक Google साइन-इन और डेटा अलगाव' : '2. Optional Sign-In & Strict Isolation'}
-        </h3>
-        <p>
-          {isHi
-            ? 'यदि आप वैकल्पिक क्लाउड सिंक के लिए Google से साइन-इन करते हैं, तो आपके रिकॉर्ड केवल आपके निजी खाते से जुड़े रहते हैं। हम कभी भी आपका व्यक्तिगत या व्यापारिक डेटा किसी तीसरे पक्ष को नहीं बेचते।'
-            : 'If you optionally sign in with Google for multi-device backup, your cloud records remain strictly isolated to your authenticated account. GAULE Calculator never sells, rents, or publicly exposes user calculations or Firebase user records.'}
-        </p>
+          return (
+            <div key={section.id} className="space-y-1.5">
+              <h3 className="text-sm font-extrabold text-[#18243A] dark:text-[#EFF4FB]">
+                {title}
+              </h3>
 
-        <h3 className="text-sm font-extrabold text-[#18243A] dark:text-[#EFF4FB] pt-1">
-          {isHi ? '3. रीसायकल बिन और डिवाइस सुरक्षा' : '3. Recycle Bin & On-Device Lock'}
-        </h3>
-        <p>
-          {isHi
-            ? 'हटाए गए रिकॉर्ड 30 दिनों तक आपके स्थानीय Recycle Bin में रहते हैं। आप सेटिंग्स से पिन या बायोमेट्रिक लॉक चालू रख सकते हैं और कभी भी बैकअप एक्सपोर्ट या डेटा साफ़ कर सकते हैं।'
-            : 'Deleted entries move to your local Recycle Bin for 30 days before automatic cleanup. You can enable App Lock PIN or biometric protection in Settings and export or clear your local data anytime.'}
-        </p>
+              {intro && <p>{intro}</p>}
+
+              {paragraphs &&
+                paragraphs.map((p, idx) => (
+                  <p key={`${section.id}-p-${idx}`}>{p}</p>
+                ))}
+
+              {bullets && bullets.length > 0 && (
+                <ul className="list-disc pl-5 space-y-1">
+                  {bullets.map((b, idx) => (
+                    <li key={`${section.id}-b-${idx}`}>{b}</li>
+                  ))}
+                </ul>
+              )}
+
+              {subsections.map((sub, subIdx) => {
+                const subHeading = isHi ? sub.headingHi : sub.headingEn;
+                const subBullets = isHi ? sub.bulletsHi : sub.bulletsEn;
+                return (
+                  <div
+                    key={sub.id || `${section.id}-sub-${subIdx}`}
+                    className="pt-1 pl-2 border-l-2 border-[#2455C5]/25 dark:border-[#7BA5FF]/25 space-y-1"
+                  >
+                    {subHeading && (
+                      <h4 className="text-xs font-bold text-[#18243A] dark:text-[#EFF4FB]">
+                        {subHeading}
+                      </h4>
+                    )}
+                    {subBullets && subBullets.length > 0 && (
+                      <ul className="list-disc pl-5 space-y-1">
+                        {subBullets.map((sb, sbIdx) => (
+                          <li key={`${section.id}-sub-${subIdx}-b-${sbIdx}`}>{sb}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                );
+              })}
+
+              {footerNotes &&
+                footerNotes.length > 0 &&
+                footerNotes.map((fn, fnIdx) => (
+                  <p
+                    key={`${section.id}-fn-${fnIdx}`}
+                    className="font-semibold text-[#18243A] dark:text-[#EFF4FB]"
+                  >
+                    {fn}
+                  </p>
+                ))}
+            </div>
+          );
+        })}
 
         <div className="p-3 rounded-xl neu-inset-sm flex items-center gap-2 text-xs font-bold text-[#18243A] dark:text-[#EFF4FB]">
           <Lock className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" aria-hidden="true" />
-          <span>
-            {isHi
-              ? 'आपका निजी खाता, इतिहास और एडमिन पैनल सर्च इंजन इंडेक्सिंग से पूरी तरह बाहर रखे जाते हैं।'
-              : 'Private user notebooks, calculation history, shared tokens, and admin routes are excluded from search engine indexing.'}
-          </span>
+          <div className="min-w-0">
+            <p>{policy.brandTagline}</p>
+            {policy.brandSubtitle && (
+              <p className="text-[11px] font-medium text-[#68758A] dark:text-[#94A3B8]">
+                {policy.brandSubtitle}
+              </p>
+            )}
+          </div>
         </div>
       </section>
 
