@@ -64,6 +64,7 @@ export interface BillLineItem {
   subtotal: number;
   details?: string;
   isInfo?: boolean;
+  displayValue?: string;
 }
 
 export interface UniversalBill {
@@ -93,6 +94,7 @@ export interface UniversalBill {
   totalAmount: number;
   paidAmount: number;
   remainingDue: number; // totalAmount - paidAmount
+  advanceAmount?: number; // max(0, paidAmount - totalAmount)
   paymentStatus: PaymentStatusType;
   paymentMethod?: 'cash' | 'esewa' | 'khalti' | 'bank' | 'udhar';
 
@@ -495,7 +497,8 @@ export function formatWhatsAppBillText(bill: UniversalBill, language: Language =
   bill.items.forEach((item, i) => {
     t += `${i + 1}. *${item.description}*\n`;
     if (item.isInfo) {
-      if (item.details) t += `   ${item.details}\n`;
+      if (item.displayValue) t += `   ${item.displayValue}\n`;
+      if (item.details) t += `   (${item.details})\n`;
       return;
     }
     const qtyStr = item.quantity ? `${item.quantity} ${item.unit || ''}` : '';
@@ -508,6 +511,8 @@ export function formatWhatsAppBillText(bill: UniversalBill, language: Language =
     if (item.details) t += `   (${item.details})\n`;
   });
 
+  const billAdvance = bill.advanceAmount ?? Math.max(0, (bill.paidAmount || 0) - (bill.totalAmount || 0));
+
   t += `--------------------------------\n`;
   if (bill.discount > 0) {
     t += `${p('Subtotal', 'उप-कुल (Subtotal)', 'उप-कुल (Subtotal)', 'उप-कुल (Subtotal)', 'उप-कुल (Subtotal)')}: ${rs} ${bill.subtotal.toLocaleString()}\n`;
@@ -516,6 +521,7 @@ export function formatWhatsAppBillText(bill: UniversalBill, language: Language =
   t += `*💰 ${p('GRAND TOTAL', 'कुल योग (GRAND TOTAL)', 'कुल जोड़ (GRAND TOTAL)', 'कुल जोड़ (GRAND TOTAL)', 'कुल जम्मा (GRAND TOTAL)')}: ${rs} ${bill.totalAmount.toLocaleString()}*\n`;
   t += `💵 ${p('PAID', 'भुगतान किया (PAID)', 'दिहल रकम (PAID)', 'देने रकम (PAID)', 'बुझाएको रकम (PAID)')}: ${rs} ${bill.paidAmount.toLocaleString()}\n`;
   t += `⚠️ ${p('REMAINING DUE', 'बाकी राशि (REMAINING DUE)', 'बाकी रकम (REMAINING DUE)', 'बाकी रकम (REMAINING DUE)', 'बाँकी रकम (REMAINING DUE)')}: *${rs} ${bill.remainingDue.toLocaleString()}*\n`;
+  t += `💠 ${p('ADVANCE', 'एडवांस (ADVANCE)', 'एडवांस (ADVANCE)', 'एडवांस (ADVANCE)', 'एडभान्स (ADVANCE)')}: ${rs} ${billAdvance.toLocaleString()}\n`;
   t += `📌 ${p('Status', 'स्थिति', 'स्थिति', 'स्थिति', 'स्थिति')}: ${statusEmoji}\n`;
   if (bill.paymentMethod) t += `💳 ${p('Payment Method', 'भुगतान माध्यम', 'भुगतान माध्यम', 'भुगतान माध्यम', 'भुक्तानी माध्यम')}: ${bill.paymentMethod.toUpperCase()}\n`;
   if (bill.notes) t += `📝 ${p('Note', 'नोट', 'नोट', 'नोट', 'नोट')}: ${bill.notes}\n`;
@@ -638,7 +644,8 @@ export function generateUniversalBillPDF(bill: UniversalBill): void {
 
   // Table Rows
   const tableRows = bill.items.map((it, idx) => {
-    const qtyStr = it.quantity ? `${it.quantity} ${it.unit || ''}` : '-';
+    const qtyStr =
+      it.quantity !== undefined && it.quantity !== '' ? `${it.quantity} ${it.unit || ''}`.trim() : '-';
     const rateStr = it.rate ? `Rs. ${it.rate.toLocaleString()}` : '-';
     const descWithDetails = it.details ? `${it.description}\n(${it.details})` : it.description;
     return [
@@ -646,7 +653,7 @@ export function generateUniversalBillPDF(bill: UniversalBill): void {
       descWithDetails,
       qtyStr,
       rateStr,
-      it.isInfo ? '-' : `Rs. ${it.subtotal.toLocaleString()}`,
+      it.isInfo ? it.displayValue || '-' : `Rs. ${it.subtotal.toLocaleString()}`,
     ];
   });
 
@@ -677,9 +684,11 @@ export function generateUniversalBillPDF(bill: UniversalBill): void {
   const finalY = (doc as any).lastAutoTable?.finalY || 110;
   const summaryY = finalY + 8;
 
+  const pdfAdvance = bill.advanceAmount ?? Math.max(0, (bill.paidAmount || 0) - (bill.totalAmount || 0));
+
   // Bottom Summary Box
   doc.setFillColor(248, 250, 252);
-  doc.roundedRect(110, summaryY, 86, 46, 3, 3, 'FD');
+  doc.roundedRect(110, summaryY, 86, 53, 3, 3, 'FD');
   doc.setDrawColor(203, 213, 225);
 
   doc.setFontSize(9);
@@ -715,6 +724,13 @@ export function generateUniversalBillPDF(bill: UniversalBill): void {
   doc.setFont('helvetica', 'bold');
   doc.setTextColor(bill.remainingDue > 0 ? 220 : 22, bill.remainingDue > 0 ? 38 : 163, bill.remainingDue > 0 ? 38 : 74);
   doc.text(`Rs. ${bill.remainingDue.toLocaleString()}`, 192, summaryY + 41, { align: 'right' });
+
+  doc.setFont('helvetica', 'normal');
+  doc.setTextColor(30, 41, 59);
+  doc.text('Advance Balance:', 114, summaryY + 49);
+  doc.setFont('helvetica', 'bold');
+  doc.setTextColor(pdfAdvance > 0 ? 21 : 100, pdfAdvance > 0 ? 94 : 116, pdfAdvance > 0 ? 239 : 139);
+  doc.text(`Rs. ${pdfAdvance.toLocaleString()}`, 192, summaryY + 49, { align: 'right' });
 
   // Status Badge on left
   doc.setFillColor(

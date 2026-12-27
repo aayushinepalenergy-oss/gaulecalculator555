@@ -21,6 +21,10 @@ import { generateOperationId } from './mdmTypes';
 import { syncEngine, DataUpdateCategory } from '../firebase/syncEngine';
 import { securityAuditLogger } from './securityAuditLogger';
 import {
+  invalidateAllClientStorageCaches,
+  notifyBackendStorageCacheInvalidation,
+} from './firebaseUsageEstimator';
+import {
   RecycleBinCascadeChild,
   RecycleBinDeletionStatus,
   RecycleBinItem,
@@ -353,6 +357,10 @@ export async function retryPendingStorageCleanup(explicitUid?: string): Promise<
   }
 
   writePendingStorageCleanupPaths(remaining, uid);
+  if (deleted.length > 0) {
+    invalidateAllClientStorageCaches(uid);
+    void notifyBackendStorageCacheInvalidation();
+  }
   return { deleted, preserved, remaining };
 }
 
@@ -1266,6 +1274,31 @@ export async function deleteForeverFromRecycleBin(
     ) {
       try {
         await syncEngine.flushPendingQueue(uid);
+        const stillPendingDelete = offlineRoomDb
+          .getSyncQueue(uid)
+          .some(
+            (op) =>
+              op.operationType === 'PERMANENT_DELETE' &&
+              (op.recordId === target.originalDocumentId || op.recordId === recordId) &&
+              op.status !== 'completed' &&
+              op.status !== 'cancelled'
+          );
+        if (!stillPendingDelete && failedStoragePaths.length === 0) {
+          offlineRoomDb.upsertTombstone({
+            recordId: target.originalDocumentId,
+            ownerUid: uid,
+            moduleName: target.originalCollection,
+            originalCollection: target.originalCollection,
+            originalDocumentId: target.originalDocumentId,
+            deletionGeneration: nextDeletionGen,
+            deletedAt: now,
+            operationId: permDeleteOpId,
+            storagePathsDeleted: deletedStoragePaths,
+            serverConfirmed: true,
+          });
+          invalidateAllClientStorageCaches(uid);
+          void notifyBackendStorageCacheInvalidation();
+        }
       } catch {
         // Offline / transient network errors stay durably queued in offlineRoomDb for retry
       }

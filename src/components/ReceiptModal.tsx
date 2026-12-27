@@ -286,6 +286,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
   );
 
   const remainingDue = liveFinancials.remainingDue;
+  const advanceAmount = liveFinancials.advanceAmount;
   const paymentStatus: PaymentStatusType = liveFinancials.paymentStatus;
 
   // Build the live UniversalBill Object
@@ -308,6 +309,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
       totalAmount,
       paidAmount,
       remainingDue,
+      advanceAmount,
       paymentStatus,
       paymentMethod,
       branding,
@@ -340,12 +342,42 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
     totalAmount,
     paidAmount,
     remainingDue,
+    advanceAmount,
     paymentStatus,
     paymentMethod,
     branding,
     userIdentity,
     billNotes,
   ]);
+
+  const milkSummary = React.useMemo(() => {
+    if (moduleType !== 'milk') return null;
+    const primaryMilkItem = lineItems.find(
+      (it) =>
+        !it.isInfo &&
+        typeof it.quantity === 'number' &&
+        Number.isFinite(it.quantity) &&
+        /lit|ltr|l\b/i.test(it.unit || '')
+    );
+    if (!primaryMilkItem) return null;
+    const totalMilkL = Number(primaryMilkItem.quantity) || 0;
+    const milkRate = Number(primaryMilkItem.rate) || 0;
+    const remainingMilkL =
+      milkRate > 0 && remainingDue > 0 ? +(remainingDue / milkRate).toFixed(2) : 0;
+    const advanceMilkL =
+      milkRate > 0 && advanceAmount > 0 ? +(advanceAmount / milkRate).toFixed(2) : 0;
+    const paidMilkL =
+      milkRate > 0 && paidAmount > 0
+        ? +(Math.min(paidAmount, totalAmount) / milkRate).toFixed(2)
+        : 0;
+    return {
+      totalMilkL,
+      milkRate,
+      remainingMilkL,
+      advanceMilkL,
+      paidMilkL,
+    };
+  }, [moduleType, lineItems, remainingDue, advanceAmount, paidAmount, totalAmount]);
 
   // Customer previous history ledger summary
   const customerHistory = React.useMemo(() => {
@@ -714,18 +746,77 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
                           {it.details && <div className="text-[10px] text-slate-500 font-normal leading-snug">{trData(it.details)}</div>}
                         </td>
                         <td className="py-2 px-2 text-center text-slate-700 font-medium whitespace-nowrap tabular-nums">
-                          {it.quantity ? `${trNum(it.quantity)} ${it.unit ? trData(it.unit) : ''}` : '-'}
+                          {typeof it.quantity === 'number' || (typeof it.quantity === 'string' && it.quantity.trim() !== '')
+                            ? `${trNum(it.quantity)} ${it.unit ? trData(it.unit) : ''}`.trim()
+                            : '-'}
                         </td>
                         <td className="py-2 px-2 text-right text-slate-700 font-medium whitespace-nowrap tabular-nums">
                           {it.rate ? fmtCur(it.rate) : '-'}
                         </td>
                         <td className="py-2 px-2 text-right font-black text-slate-900 whitespace-nowrap tabular-nums">
-                          {it.isInfo ? '-' : fmtCur(it.subtotal)}
+                          {it.isInfo ? (it.displayValue ? trData(it.displayValue) : '-') : fmtCur(it.subtotal)}
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
+
+                {/* Paid / Remaining Due / Advance / Milk Balance Breakdown Inside Items Table */}
+                <div className="border-t border-slate-200 bg-[#F7F9FC] p-2.5 grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] tabular-nums">
+                  <div className="rounded-lg bg-white border border-emerald-200 px-2.5 py-1.5">
+                    <span className="block text-[10px] font-semibold text-emerald-700">
+                      {p('Paid Amount', 'दिया गया पैसा', 'दिहल पैसा', 'देल गेल पैसा', 'बुझाएको पैसा')}
+                    </span>
+                    <span className="block font-black text-emerald-800 text-xs mt-0.5">
+                      {fmtCur(currentBill.paidAmount)}
+                    </span>
+                  </div>
+
+                  <div className={`rounded-lg bg-white border px-2.5 py-1.5 ${currentBill.remainingDue > 0 ? 'border-rose-200' : 'border-slate-200'}`}>
+                    <span className={`block text-[10px] font-semibold ${currentBill.remainingDue > 0 ? 'text-rose-700' : 'text-slate-600'}`}>
+                      {p('Remaining Due', 'बाकी पैसा', 'बाकी पैसा', 'बाकी पैसा', 'बाँकी पैसा')}
+                    </span>
+                    <span className={`block font-black text-xs mt-0.5 ${currentBill.remainingDue > 0 ? 'text-rose-700' : 'text-slate-800'}`}>
+                      {fmtCur(currentBill.remainingDue)}
+                    </span>
+                  </div>
+
+                  <div className={`rounded-lg bg-white border px-2.5 py-1.5 ${advanceAmount > 0 ? 'border-blue-200' : 'border-slate-200'}`}>
+                    <span className={`block text-[10px] font-semibold ${advanceAmount > 0 ? 'text-[#155EEF]' : 'text-slate-600'}`}>
+                      {p('Advance', 'एडवांस', 'एडवांस', 'एडवांस', 'एडभान्स')}
+                    </span>
+                    <span className={`block font-black text-xs mt-0.5 ${advanceAmount > 0 ? 'text-[#155EEF]' : 'text-slate-800'}`}>
+                      {fmtCur(advanceAmount)}
+                    </span>
+                  </div>
+
+                  {milkSummary ? (
+                    <div className="rounded-lg bg-white border border-amber-200 px-2.5 py-1.5">
+                      <span className="block text-[10px] font-semibold text-amber-800">
+                        {advanceAmount > 0
+                          ? p('Total / Adv. Milk', 'कुल / एडवांस दूध', 'कुल / एडवांस दूध', 'कुल / एडवांस दूध', 'कुल / एडभान्स दुध')
+                          : p('Total / Due Milk', 'कुल / बाकी दूध', 'कुल / बाकी दूध', 'कुल / बाकी दूध', 'कुल / बाँकी दुध')}
+                      </span>
+                      <span className="block font-black text-slate-900 text-xs mt-0.5">
+                        {trNum(milkSummary.totalMilkL)} L /{' '}
+                        <span className={advanceAmount > 0 ? 'text-[#155EEF]' : milkSummary.remainingMilkL > 0 ? 'text-rose-700' : 'text-emerald-700'}>
+                          {advanceAmount > 0
+                            ? `+${trNum(milkSummary.advanceMilkL)} L`
+                            : `${trNum(milkSummary.remainingMilkL)} L`}
+                        </span>
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="rounded-lg bg-white border border-slate-200 px-2.5 py-1.5">
+                      <span className="block text-[10px] font-semibold text-slate-600">
+                        {p('Total Bill', 'कुल बिल', 'कुल बिल', 'कुल बिल', 'कुल बिल')}
+                      </span>
+                      <span className="block font-black text-slate-900 text-xs mt-0.5">
+                        {fmtCur(currentBill.totalAmount)}
+                      </span>
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* Calculation Summary Block */}
@@ -782,6 +873,12 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
                     <span>{p('Due Amount', 'बाकी राशि (Due)', 'बाकी रकम (Due)', 'बाकी रकम (Due)', 'बाँकी रकम (Due)')}:</span>
                     <span className={currentBill.remainingDue > 0 ? 'text-rose-600 font-black' : 'text-slate-700'}>
                       {fmtCur(currentBill.remainingDue)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-xs font-bold border-t border-slate-200 pt-1">
+                    <span>{p('Advance', 'एडवांस (Advance)', 'एडवांस (Advance)', 'एडवांस (Advance)', 'एडभान्स (Advance)')}:</span>
+                    <span className={advanceAmount > 0 ? 'text-[#155EEF] font-black' : 'text-slate-600'}>
+                      {fmtCur(advanceAmount)}
                     </span>
                   </div>
                 </div>
@@ -907,8 +1004,14 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
                   {currentBill.items.map((it, idx) => (
                     <div key={idx} className="flex justify-between text-[10px]">
                       <span className="w-1/2 truncate pr-1">{trData(it.description)}</span>
-                      <span className="w-1/4 text-center">{it.quantity ? trNum(it.quantity) : '-'}</span>
-                      <span className="w-1/4 text-right">{it.isInfo ? '-' : fmtCur(it.subtotal)}</span>
+                      <span className="w-1/4 text-center">
+                        {typeof it.quantity === 'number' || (typeof it.quantity === 'string' && it.quantity.trim() !== '')
+                          ? trNum(it.quantity)
+                          : '-'}
+                      </span>
+                      <span className="w-1/4 text-right">
+                        {it.isInfo ? (it.displayValue ? trData(it.displayValue) : '-') : fmtCur(it.subtotal)}
+                      </span>
                     </div>
                   ))}
                 </div>
@@ -939,6 +1042,12 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
                     <span>{p('Due', 'बाकी राशि (Due)', 'बाकी रकम (Due)', 'बाकी रकम (Due)', 'बाँकी रकम (Due)')}:</span>
                     <span className={currentBill.remainingDue > 0 ? 'text-rose-600' : ''}>
                       {fmtCur(currentBill.remainingDue)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between font-bold">
+                    <span>{p('Advance', 'एडवांस (Advance)', 'एडवांस (Advance)', 'एडवांस (Advance)', 'एडभान्स (Advance)')}:</span>
+                    <span className={advanceAmount > 0 ? 'text-[#155EEF]' : ''}>
+                      {fmtCur(advanceAmount)}
                     </span>
                   </div>
                   <div className="flex justify-between text-[10px] pt-1">

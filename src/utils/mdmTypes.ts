@@ -7,6 +7,13 @@
  * device authorization, and account data deletion state machine contracts.
  */
 
+import type {
+  FirebasePlanQuotaInfo,
+  FirebaseStorageMeasurementBreakdown,
+  FirestoreMeasurementBreakdown,
+  StorageMeasurementStatus,
+} from './firebaseStorageMetrics';
+
 export type CanonicalCloudCollection =
   | 'profile'
   | 'invoices'
@@ -195,6 +202,10 @@ export interface StorageMonitorReport {
   ownerUid: string;
   calculatedAt: number;
   isOffline: boolean;
+  measurementStatus?: StorageMeasurementStatus;
+  isCached?: boolean;
+  warning?: string | null;
+  source?: 'user_backend_sdk' | 'client_sdk' | 'local_sync_mirror' | 'test_provider';
   local: {
     totalBytes: number;
     databaseBytes: number;
@@ -220,6 +231,10 @@ export interface StorageMonitorReport {
     storageFilesBytes: number;
     backupCount: number;
     backupBytes: number;
+    nestedSubcollectionCount?: number;
+    recycleBinDocsCount?: number;
+    recycleBinDocsBytes?: number;
+    pendingPermanentDeleteCount?: number;
     attachmentsBytes?: number;
     attachmentsCount?: number;
     tempFilesBytes?: number;
@@ -235,6 +250,9 @@ export interface StorageMonitorReport {
     totalBytes: number;
     usageSourceNote: string;
   };
+  firestoreBreakdown?: FirestoreMeasurementBreakdown;
+  storageBreakdown?: FirebaseStorageMeasurementBreakdown;
+  quotas?: FirebasePlanQuotaInfo;
   modules: ModuleStorageMetric[];
   trends: StorageTrendPoint[];
 }

@@ -1402,6 +1402,8 @@ function createFirebaseWipeAdapter(db: FirebaseFirestore.Firestore): WipeBackend
       if (sharedSnap && !sharedSnap.empty) remainingPaths.push(`shared_hisab/${sharedSnap.docs[0].id}`);
       const adSnap = await db.collection('direct_ad_requests').where('ownerUid', '==', uid).limit(1).get().catch(() => null);
       if (adSnap && !adSnap.empty) remainingPaths.push(`direct_ad_requests/${adSnap.docs[0].id}`);
+      const fbSnap = await db.collection('feedback_tickets').where('ownerUid', '==', uid).limit(1).get().catch(() => null);
+      if (fbSnap && !fbSnap.empty) remainingPaths.push(`feedback_tickets/${fbSnap.docs[0].id}`);
       const bakVal = await db.collection('backupValidation').doc(uid).collection('records').limit(1).get().catch(() => null);
       if (bakVal && !bakVal.empty) remainingPaths.push(`backupValidation/${uid}/records/${bakVal.docs[0].id}`);
       const permReg = await db.collection('permanentDeletionRegistry').doc(uid).collection('records').limit(1).get().catch(() => null);

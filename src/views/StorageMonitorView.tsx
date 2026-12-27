@@ -9,8 +9,9 @@
  * displays last calculated timestamp, and contains ZERO Clear Cache functionality.
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   Cloud,
   Database,
@@ -30,6 +31,12 @@ import {
   getCachedStorageReport,
   runSafeStorageCleanup,
 } from '../utils/storageMonitor';
+import {
+  computeFirebaseQuotaStats,
+  FIREBASE_STORAGE_LIMIT_BYTES,
+  subscribeStorageCacheInvalidation,
+} from '../utils/firebaseUsageEstimator';
+import { FIREBASE_PLAN_QUOTAS, StorageMeasurementStatus } from '../utils/firebaseStorageMetrics';
 import { pick5 } from '../utils/i18nHelper';
 import { localizeNumberString } from '../utils/universalTranslator';
 import { playTapSound } from '../utils/audio';
@@ -52,29 +59,60 @@ export const StorageMonitorView: React.FC<StorageMonitorViewProps> = ({
     getCachedStorageReport(activeUid)
   );
   const [calculating, setCalculating] = useState(false);
+  const [measureStatus, setMeasureStatus] = useState<StorageMeasurementStatus>(() =>
+    getCachedStorageReport(activeUid)?.measurementStatus || 'Loading'
+  );
   const [cleaning, setCleaning] = useState(false);
 
   const p = (en: string, hi: string, bho: string, mai: string, ne: string) =>
     pick5(language, { en, hi, bho, mai, ne }, 'StorageMonitorView');
 
-  const recalculate = async () => {
-    setCalculating(true);
-    try {
-      const next = await calculateStorageMonitorReport(activeUid);
-      setReport(next);
-    } finally {
-      setCalculating(false);
-    }
-  };
+  const recalculate = useCallback(
+    async (forceRefresh = false) => {
+      setCalculating(true);
+      setMeasureStatus('Measuring');
+      try {
+        const next = await calculateStorageMonitorReport(activeUid, { forceRefresh });
+        setReport(next);
+        setMeasureStatus(next.measurementStatus || 'Updated');
+      } catch {
+        setMeasureStatus('Failed');
+      } finally {
+        setCalculating(false);
+      }
+    },
+    [activeUid]
+  );
 
   useEffect(() => {
-    void recalculate();
-  }, [activeUid]);
+    void recalculate(false);
+  }, [recalculate]);
+
+  // 60-second automatic refresh + instant refresh on confirmed permanent deletion
+  useEffect(() => {
+    const timer = setInterval(() => {
+      void recalculate(true);
+    }, 60_000);
+    const unsub = subscribeStorageCacheInvalidation((changedUid) => {
+      if (!changedUid || changedUid === activeUid) {
+        void recalculate(true);
+      }
+    });
+    return () => {
+      clearInterval(timer);
+      unsub();
+    };
+  }, [activeUid, recalculate]);
 
   const maxModuleBytes = Math.max(
     1,
     ...(report?.modules.map((m) => m.localBytes + m.estimatedCloudBytes) || [1])
   );
+
+  const cloudUsedBytes = report ? report.cloud.totalBytes : 0;
+  const quotaStats = report
+    ? computeFirebaseQuotaStats(cloudUsedBytes, FIREBASE_STORAGE_LIMIT_BYTES)
+    : null;
 
   return (
     <div className="space-y-4 pb-6 select-none" data-testid="storage-monitor-view">
@@ -95,19 +133,40 @@ export const StorageMonitorView: React.FC<StorageMonitorViewProps> = ({
             </button>
           )}
           <div className="min-w-0">
-            <h2 className="text-base font-extrabold text-[#18243A] dark:text-[#EFF4FB] flex items-center gap-2 truncate">
-              <HardDrive className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" />
-              <span>{p('Storage Monitor', 'स्टोरेज मॉनिटर', 'स्टोरेज मॉनिटर', 'स्टोरेज मॉनिटर', 'भण्डारण मनिटर')}</span>
-            </h2>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="text-base font-extrabold text-[#18243A] dark:text-[#EFF4FB] flex items-center gap-2 truncate">
+                <HardDrive className="w-4 h-4 text-[#2455C5] dark:text-[#7BA5FF] shrink-0" />
+                <span>{p('Storage Monitor', 'स्टोरेज मॉनिटर', 'स्टोरेज मॉनिटर', 'स्टोरेज मॉनिटर', 'भण्डारण मनिटर')}</span>
+              </h2>
+              <span
+                data-testid="user-storage-status-badge"
+                className={`text-[10px] font-extrabold px-2 py-0.5 rounded border ${
+                  measureStatus === 'Updated'
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35'
+                    : measureStatus === 'Failed'
+                    ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35'
+                    : measureStatus === 'Partial Measurement'
+                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/35'
+                    : 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35'
+                }`}
+              >
+                {measureStatus}
+              </span>
+              {report && (
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded border bg-slate-500/10 text-[#68758A] dark:text-[#94A3B8] border-slate-400/25">
+                  {report.isCached ? 'Cached (≤60s)' : 'Fresh'}
+                </span>
+              )}
+            </div>
             <p className="text-[11px] text-[#68758A] dark:text-[#94A3B8] truncate">
               {p(
-                'Last calculated:',
-                'अंतिम गणना:',
+                'Last updated:',
+                'अंतिम अपडेट:',
                 'अंतिम जाँच:',
                 'अंतिम गणना:',
-                'अन्तिम गणना:'
+                'अन्तिम अपडेट:'
               )}{' '}
-              {report ? new Date(report.calculatedAt).toLocaleString() : '—'}
+              {report ? new Date(report.calculatedAt).toLocaleString() : '—'} · Auto-refresh 60s
             </p>
           </div>
         </div>
@@ -117,14 +176,65 @@ export const StorageMonitorView: React.FC<StorageMonitorViewProps> = ({
           disabled={calculating}
           onClick={() => {
             playTapSound();
-            void recalculate();
+            void recalculate(true);
           }}
           className="px-3 py-2 rounded-xl neu-btn text-xs font-extrabold text-[#2455C5] dark:text-[#7BA5FF] flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${calculating ? 'animate-spin' : ''}`} />
-          <span>{p('Recalculate', 'पुनः जांचें', 'फेर से नापीं', 'पुनः जाँचू', 'पुनः गणना')}</span>
+          <span>{calculating ? p('Measuring...', 'जाँच जारी...', 'नापत बा...', 'जाँचैत...', 'मापन हुँदै...') : p('Refresh', 'रिफ्रेश', 'रिफ्रेश', 'रिफ्रेश', 'रिफ्रेस')}</span>
         </button>
       </div>
+
+      {report?.warning && (
+        <div
+          data-testid="user-storage-warning"
+          className="neu-card rounded-2xl p-3 border border-amber-500/35 bg-amber-500/10 text-[11px] font-semibold text-amber-800 dark:text-amber-200 flex items-start gap-2"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-300 mt-0.5" />
+          <span>{report.warning}</span>
+        </div>
+      )}
+
+      {report && quotaStats && (
+        <div className="neu-card rounded-2xl p-4 space-y-2.5" data-testid="user-firebase-quota-card">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-xs font-extrabold text-[#18243A] dark:text-[#EFF4FB]">
+              Cloud Account Storage Limit: 1 GB
+            </span>
+            <span className="text-xs font-extrabold text-[#2455C5] dark:text-[#7BA5FF] tabular-nums">
+              {quotaStats.usedFormatted} / 1 GB ({quotaStats.usedPercentText})
+            </span>
+          </div>
+          <div className="w-full h-2 rounded-full neu-inset-sm overflow-hidden">
+            <div
+              className={`h-full rounded-full transition-all ${
+                quotaStats.usedPercent >= 85 ? 'bg-rose-500' : 'bg-[#2455C5]'
+              }`}
+              style={{
+                width: `${quotaStats.usedBytes > 0 ? Math.max(2, quotaStats.usedPercent) : 0}%`,
+              }}
+            />
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+            <div className="p-2 rounded-xl neu-inset-sm">
+              <span className="text-[10px] font-bold text-[#68758A] dark:text-[#94A3B8] block">Total Limit</span>
+              <span className="font-extrabold text-[#18243A] dark:text-[#EFF4FB] tabular-nums">1 GB</span>
+            </div>
+            <div className="p-2 rounded-xl neu-inset-sm">
+              <span className="text-[10px] font-bold text-[#68758A] dark:text-[#94A3B8] block">Used Storage</span>
+              <span className="font-extrabold text-[#18243A] dark:text-[#EFF4FB] tabular-nums">{quotaStats.usedFormatted}</span>
+            </div>
+            <div className="p-2 rounded-xl neu-inset-sm">
+              <span className="text-[10px] font-bold text-[#68758A] dark:text-[#94A3B8] block">Available Storage</span>
+              <span className="font-extrabold text-emerald-700 dark:text-emerald-300 tabular-nums">{quotaStats.remainingFormatted}</span>
+            </div>
+            <div className="p-2 rounded-xl neu-inset-sm">
+              <span className="text-[10px] font-bold text-[#68758A] dark:text-[#94A3B8] block">Usage %</span>
+              <span className="font-extrabold text-[#18243A] dark:text-[#EFF4FB] tabular-nums">{quotaStats.usedPercentText}</span>
+            </div>
+          </div>
+        </div>
+      )}
 
       {report && (
         <>
@@ -302,6 +412,105 @@ export const StorageMonitorView: React.FC<StorageMonitorViewProps> = ({
               </div>
             </div>
 
+            {/* Separate Cloud Database vs Cloud File Storage Breakdown */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+              <div className="p-3 rounded-xl neu-inset-sm space-y-1.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-extrabold text-[#2455C5] dark:text-[#7BA5FF]">
+                    A. Cloud Database (1 GiB Spark Limit)
+                  </span>
+                  <span className="font-extrabold text-[#18243A] dark:text-[#EFF4FB] tabular-nums">
+                    {formatBytesCompact(
+                      report.firestoreBreakdown?.usedBytes ?? report.cloud.estimatedDatabaseBytes
+                    )}
+                  </span>
+                </div>
+                <div className="space-y-1 text-[10px] text-[#68758A] dark:text-[#94A3B8]">
+                  <div className="flex justify-between">
+                    <span>User Docs & Profile</span>
+                    <span className="font-bold tabular-nums">
+                      {report.firestoreBreakdown?.categories.userDocuments.count ?? 0} (
+                      {formatBytesCompact(report.firestoreBreakdown?.categories.userDocuments.bytes ?? 0)})
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Nested Subcollections</span>
+                    <span className="font-bold tabular-nums">
+                      {report.firestoreBreakdown?.nestedSubcollectionCount ?? 0} cols (
+                      {formatBytesCompact(report.firestoreBreakdown?.categories.nestedSubcollections.bytes ?? 0)})
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Hisab & Calculations</span>
+                    <span className="font-bold tabular-nums">
+                      {report.firestoreBreakdown?.categories.hisabAndCalculations.count ?? 0} (
+                      {formatBytesCompact(report.firestoreBreakdown?.categories.hisabAndCalculations.bytes ?? 0)})
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Invoices, History & Recycle Bin</span>
+                    <span className="font-bold tabular-nums">
+                      {report.firestoreBreakdown?.categories.invoicesAndHistory.count ?? 0} (
+                      {formatBytesCompact(report.firestoreBreakdown?.categories.invoicesAndHistory.bytes ?? 0)})
+                    </span>
+                  </div>
+                  <p className="text-[9px] text-amber-700 dark:text-amber-300 pt-0.5">
+                    Recycle Bin records ({report.firestoreBreakdown?.recycleBinDocsCount ?? report.local.recycleBinCount}) remain counted until permanently deleted.
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl neu-inset-sm space-y-1.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-extrabold text-[#2455C5] dark:text-[#7BA5FF]">
+                    B. Cloud File Storage (5 GB Spark Bucket)
+                  </span>
+                  <span className="font-extrabold text-[#18243A] dark:text-[#EFF4FB] tabular-nums">
+                    {formatBytesCompact(
+                      report.storageBreakdown?.usedBytes ??
+                        report.cloud.storageFilesBytes + report.cloud.backupBytes
+                    )}
+                  </span>
+                </div>
+                <div className="space-y-1 text-[10px] text-[#68758A] dark:text-[#94A3B8]">
+                  <div className="flex justify-between">
+                    <span>Images</span>
+                    <span className="font-bold tabular-nums">
+                      {report.storageBreakdown?.categories.images.count ?? 0} (
+                      {formatBytesCompact(report.storageBreakdown?.categories.images.bytes ?? 0)})
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>PDFs</span>
+                    <span className="font-bold tabular-nums">
+                      {report.storageBreakdown?.categories.pdfs.count ?? 0} (
+                      {formatBytesCompact(report.storageBreakdown?.categories.pdfs.bytes ?? 0)})
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Documents</span>
+                    <span className="font-bold tabular-nums">
+                      {report.storageBreakdown?.categories.documents.count ?? 0} (
+                      {formatBytesCompact(report.storageBreakdown?.categories.documents.bytes ?? 0)})
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Uploaded / Backups & Other</span>
+                    <span className="font-bold tabular-nums">
+                      {(report.storageBreakdown?.categories.uploadedFiles.count ?? 0) +
+                        (report.storageBreakdown?.categories.otherFiles.count ?? 0)}{' '}
+                      (
+                      {formatBytesCompact(
+                        (report.storageBreakdown?.categories.uploadedFiles.bytes ?? 0) +
+                          (report.storageBreakdown?.categories.otherFiles.bytes ?? 0)
+                      )}
+                      )
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
             {user && !user.isGuest && (
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                 <div className="text-[11px] font-semibold text-[#68758A] dark:text-[#94A3B8]">
@@ -333,8 +542,9 @@ export const StorageMonitorView: React.FC<StorageMonitorViewProps> = ({
                     setCleaning(true);
                     try {
                       const res = await runSafeStorageCleanup(activeUid, { pruneObsoleteBackups: false });
-                      const next = await calculateStorageMonitorReport(activeUid);
+                      const next = await calculateStorageMonitorReport(activeUid, { forceRefresh: true });
                       setReport(next);
+                      setMeasureStatus(next.measurementStatus || 'Updated');
                       showToast?.(
                         `${p('Cleanup complete:', 'सफाई पूर्ण:', 'सफाई पूरा:', 'सफाइ पूरा:', 'सफाइ पूरा:')} ${res.deletedCount} (${formatBytesCompact(res.reclaimedBytes)})`
                       );
@@ -351,8 +561,9 @@ export const StorageMonitorView: React.FC<StorageMonitorViewProps> = ({
               </div>
             )}
 
-            <p className="text-[11px] font-semibold text-[#68758A] dark:text-[#94A3B8]">
-              {report.cloud.usageSourceNote || 'Available Cloud usage info'}
+            <p className="text-[10px] font-semibold text-[#68758A] dark:text-[#94A3B8]">
+              {report.cloud.usageSourceNote || 'Available Cloud usage info'} ·{' '}
+              {(report.quotas || FIREBASE_PLAN_QUOTAS).quotaRuleNote}
             </p>
           </div>
 

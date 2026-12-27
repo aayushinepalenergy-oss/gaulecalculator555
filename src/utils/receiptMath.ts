@@ -19,6 +19,8 @@ export interface RawReceiptInputItem {
   details?: string;
   /** Informational row (duration, daily rate, monthly EMI note, history metadata) — excluded from bill total */
   isInfo?: boolean;
+  /** Formatted display value shown in the right column for info-only rows */
+  displayValue?: string;
 }
 
 export interface NormalizedReceiptLineItem {
@@ -30,6 +32,7 @@ export interface NormalizedReceiptLineItem {
   subtotal: number;
   details?: string;
   isInfo?: boolean;
+  displayValue?: string;
 }
 
 const DEVANAGARI_DIGITS: Record<string, string> = {
@@ -96,6 +99,13 @@ export function normalizeReceiptItems(
 ): NormalizedReceiptLineItem[] {
   if (items.length > 0) {
     return items.map((it, idx) => {
+      const displayVal =
+        it.displayValue !== undefined
+          ? it.displayValue
+          : it.value !== undefined && String(it.value).trim() !== ''
+          ? String(it.value)
+          : undefined;
+
       if (it.isInfo) {
         return {
           id: `item-${idx}`,
@@ -106,6 +116,7 @@ export function normalizeReceiptItems(
           subtotal: 0,
           details: it.details,
           isInfo: true,
+          ...(displayVal ? { displayValue: displayVal } : {}),
         };
       }
 
@@ -117,6 +128,12 @@ export function normalizeReceiptItems(
         sub = parsed !== null ? parsed : 0;
       }
 
+      const inferredInfo =
+        it.subtotal === undefined &&
+        parseLocalizedCurrency(it.value) === null &&
+        it.value !== undefined &&
+        String(it.value).trim() !== '';
+
       return {
         id: `item-${idx}`,
         description: it.label,
@@ -125,12 +142,8 @@ export function normalizeReceiptItems(
         rate: it.rate,
         subtotal: sub,
         details: it.details,
-        // Automatically treat zero-subtotal rows that carry explicit display value text and no subtotal override as info
-        isInfo:
-          it.subtotal === undefined &&
-          parseLocalizedCurrency(it.value) === null &&
-          it.value !== undefined &&
-          String(it.value).trim() !== '',
+        isInfo: inferredInfo,
+        ...(inferredInfo && displayVal ? { displayValue: displayVal } : {}),
       };
     });
   }
@@ -157,6 +170,7 @@ export function computeReceiptFinancials(params: {
   totalAmount: number;
   paidAmount: number;
   remainingDue: number;
+  advanceAmount: number;
   paymentStatus: ReceiptPaymentStatus;
 } {
   const safeDiscount = Math.max(0, roundMoney(Number(params.discount) || 0));
@@ -184,6 +198,7 @@ export function computeReceiptFinancials(params: {
       ? Math.max(0, roundMoney(params.paidAmount))
       : totalAmount;
   const remainingDue = Math.max(0, roundMoney(totalAmount - safePaid));
+  const advanceAmount = Math.max(0, roundMoney(safePaid - totalAmount));
 
   let paymentStatus: ReceiptPaymentStatus = 'PAID';
   if (totalAmount > 0) {
@@ -198,6 +213,7 @@ export function computeReceiptFinancials(params: {
     totalAmount,
     paidAmount: safePaid,
     remainingDue,
+    advanceAmount,
     paymentStatus,
   };
 }

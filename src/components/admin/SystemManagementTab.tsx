@@ -79,11 +79,17 @@ import {
   type ErrorDiagnosticReport,
 } from '../../utils/errorDiagnosticCatalog';
 import {
-  ClientFirebaseUsageResult,
   computeFirebaseQuotaStats,
+  fetchAdminFirebaseStorageSummary,
   FIREBASE_STORAGE_LIMIT_BYTES,
-  measureClientFirebaseStorageUsage,
+  formatFirebaseBytes,
+  subscribeStorageCacheInvalidation,
 } from '../../utils/firebaseUsageEstimator';
+import {
+  DetailedFirebaseStorageSummary,
+  FIREBASE_PLAN_QUOTAS,
+  StorageMeasurementStatus,
+} from '../../utils/firebaseStorageMetrics';
 import { ServiceConnectionKey } from '../../utils/serviceConnectionHelpers';
 import { ActiveServiceSummary, ServiceConnectionModal } from './ServiceConnectionModal';
 import { playTapSound } from '../../utils/audio';
@@ -253,20 +259,42 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
   const [savingFlags, setSavingFlags] = useState(false);
   const [toolSearchQuery, setToolSearchQuery] = useState('');
   const [toolCategoryFilter, setToolCategoryFilter] = useState<ToolCategory>('all');
-  const [firebaseUsage, setFirebaseUsage] = useState<ClientFirebaseUsageResult | null>(null);
+  const [firebaseUsage, setFirebaseUsage] = useState<DetailedFirebaseStorageSummary | null>(null);
+  const [storageMeasureStatus, setStorageMeasureStatus] = useState<StorageMeasurementStatus>('Loading');
   const [measuringFirebase, setMeasuringFirebase] = useState(false);
+  const [showStorageDetails, setShowStorageDetails] = useState(true);
 
-  const refreshFirebaseUsage = useCallback(async () => {
-    setMeasuringFirebase(true);
-    try {
-      const result = await measureClientFirebaseStorageUsage();
-      if (result) {
+  const refreshFirebaseUsage = useCallback(
+    async (opts?: {
+      forceRefresh?: boolean;
+      serverSummaryOverride?: DetailedFirebaseStorageSummary | null;
+    }) => {
+      setMeasuringFirebase(true);
+      setStorageMeasureStatus('Measuring');
+      try {
+        const result = await fetchAdminFirebaseStorageSummary({
+          forceRefresh: opts?.forceRefresh,
+          serverSummaryOverride: opts?.serverSummaryOverride,
+        });
         setFirebaseUsage(result);
+        setStorageMeasureStatus(result.status);
+      } catch (err: any) {
+        setStorageMeasureStatus('Failed');
+        setFirebaseUsage((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: 'Failed',
+                warning: String(err?.message || 'Firebase measurement failed.'),
+              }
+            : null
+        );
+      } finally {
+        setMeasuringFirebase(false);
       }
-    } finally {
-      setMeasuringFirebase(false);
-    }
-  }, []);
+    },
+    []
+  );
 
   const onOverviewSyncRef = React.useRef(onOverviewSync);
   onOverviewSyncRef.current = onOverviewSync;
@@ -275,17 +303,29 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
     return appConfigManager.subscribe(setAppConfig);
   }, []);
 
+  useEffect(() => {
+    return subscribeStorageCacheInvalidation(() => {
+      void refreshFirebaseUsage({ forceRefresh: true });
+    });
+  }, [refreshFirebaseUsage]);
+
   const loadModuleData = useCallback(
-    async (target: SystemModuleId) => {
+    async (target: SystemModuleId, options?: { forceRefresh?: boolean }) => {
       setLoading(true);
       setAuthError(null);
       try {
         if (target === 'overview') {
-          void refreshFirebaseUsage();
-          const res = await fetchAdminSystemJson('/overview');
-          if (!res.ok) setAuthError(typeof res.error === 'string' ? res.error : 'Failed to load overview');
-          else {
+          const qs = options?.forceRefresh ? '?refresh=1' : '';
+          const res = await fetchAdminSystemJson(`/overview${qs}`);
+          if (!res.ok) {
+            setAuthError(typeof res.error === 'string' ? res.error : 'Failed to load overview');
+            void refreshFirebaseUsage({ forceRefresh: options?.forceRefresh });
+          } else {
             setOverview(res.data);
+            void refreshFirebaseUsage({
+              forceRefresh: options?.forceRefresh,
+              serverSummaryOverride: res.data?.firebaseStorageSummary || null,
+            });
             const openErrors = Number(res.data?.errorSummary?.open ?? 0);
             const overallHealth = String(
               res.data?.healthSummary?.overallStatus || res.data?.statuses?.health || 'PENDING'
@@ -353,12 +393,21 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
         setLoading(false);
       }
     },
-    [errorCatFilter, errorSeverityFilter, errorStatusFilter, errorToolFilter]
+    [errorCatFilter, errorSeverityFilter, errorStatusFilter, errorToolFilter, refreshFirebaseUsage]
   );
 
   useEffect(() => {
     void loadModuleData(subTab);
   }, [subTab, loadModuleData]);
+
+  // Automatic 60-second storage refresh while Admin overview is open
+  useEffect(() => {
+    if (subTab !== 'overview') return;
+    const timer = setInterval(() => {
+      void refreshFirebaseUsage({ forceRefresh: true });
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, [subTab, refreshFirebaseUsage]);
 
   const syncFeatureFlagsToServerAndFirestore = async (
     updates: Partial<ProtectedAppConfig['features']>
@@ -870,25 +919,28 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
     [overview?.recentActivities, securityLogs, appConfig.features.auditHistory]
   );
 
-  const serverFbBytes =
-    overview?.firebaseStorageSummary?.serverMeasured &&
-    typeof overview?.firebaseStorageSummary?.usedBytes === 'number'
-      ? overview.firebaseStorageSummary.usedBytes
-      : null;
-  const clientFbBytes = firebaseUsage ? firebaseUsage.usedBytes : null;
+  const activeStorageSummary = useMemo<DetailedFirebaseStorageSummary | null>(() => {
+    if (firebaseUsage) return firebaseUsage;
+    if (overview?.firebaseStorageSummary && typeof overview.firebaseStorageSummary === 'object') {
+      return overview.firebaseStorageSummary as DetailedFirebaseStorageSummary;
+    }
+    return null;
+  }, [firebaseUsage, overview?.firebaseStorageSummary]);
+
   const measuredFirebaseBytes =
-    serverFbBytes !== null || clientFbBytes !== null
-      ? Math.max(serverFbBytes ?? 0, clientFbBytes ?? 0)
+    typeof activeStorageSummary?.usedBytes === 'number'
+      ? activeStorageSummary.usedBytes
       : null;
+
   const firebaseQuotaStats = useMemo(
     () =>
       measuredFirebaseBytes !== null
         ? computeFirebaseQuotaStats(
             measuredFirebaseBytes,
-            overview?.firebaseStorageSummary?.limitBytes || FIREBASE_STORAGE_LIMIT_BYTES
+            activeStorageSummary?.limitBytes || FIREBASE_STORAGE_LIMIT_BYTES
           )
         : null,
-    [measuredFirebaseBytes, overview?.firebaseStorageSummary?.limitBytes]
+    [measuredFirebaseBytes, activeStorageSummary?.limitBytes]
   );
 
   const isControlledFromSidebar = activeSubTab !== undefined;
@@ -940,7 +992,7 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
             type="button"
             onClick={() => {
               playTapSound();
-              void loadModuleData(subTab);
+              void loadModuleData(subTab, { forceRefresh: true });
             }}
             disabled={loading}
             className="px-3 py-1.5 rounded-xl bg-slate-800 border border-slate-700 text-xs font-bold text-slate-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
@@ -1042,7 +1094,7 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
                   type="button"
                   onClick={() => {
                     playTapSound();
-                    void loadModuleData('overview');
+                    void loadModuleData('overview', { forceRefresh: true });
                   }}
                   disabled={loading}
                   className="px-3 py-2 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
@@ -1157,7 +1209,8 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
               type="button"
               onClick={() => {
                 playTapSound();
-                void refreshFirebaseUsage();
+                setShowStorageDetails(true);
+                void refreshFirebaseUsage({ forceRefresh: true });
               }}
               className="group relative overflow-hidden rounded-2xl p-3.5 sm:p-4 text-left border border-amber-400/25 bg-gradient-to-br from-amber-600/20 via-orange-950/35 to-slate-900/80 hover:border-amber-400/50 transition cursor-pointer"
             >
@@ -1173,10 +1226,25 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
                 {firebaseQuotaStats
                   ? `${firebaseQuotaStats.usedFormatted} / 1 GB`
                   : measuringFirebase
-                  ? 'Checking…'
+                  ? 'Measuring…'
                   : '— / 1 GB'}
               </p>
-              <p className="text-xs font-bold text-slate-300">Firebase Storage Full</p>
+              <p className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
+                <span>Firebase Storage Full</span>
+                <span
+                  className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded border ${
+                    storageMeasureStatus === 'Updated'
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                      : storageMeasureStatus === 'Failed'
+                      ? 'bg-rose-500/15 text-rose-300 border-rose-500/35'
+                      : storageMeasureStatus === 'Partial Measurement'
+                      ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                      : 'bg-sky-500/15 text-sky-300 border-sky-500/35'
+                  }`}
+                >
+                  {storageMeasureStatus}
+                </span>
+              </p>
               <div className="mt-2 flex items-center gap-2">
                 <div className="h-1.5 flex-1 rounded-full bg-slate-800 overflow-hidden">
                   <div
@@ -1202,10 +1270,287 @@ export const SystemManagementTab: React.FC<SystemManagementTabProps> = ({
               </div>
               <p className="mt-1 text-[10px] font-semibold text-slate-400 tabular-nums">
                 {firebaseQuotaStats
-                  ? `${firebaseQuotaStats.remainingFormatted} bacha hai (1 GB me se)`
-                  : 'Firebase usage measure ho raha hai'}
+                  ? `${firebaseQuotaStats.remainingFormatted} available · ${
+                      activeStorageSummary?.isCached ? 'Cached' : 'Fresh'
+                    }`
+                  : activeStorageSummary?.warning
+                  ? 'Backend permission warning — click to inspect'
+                  : 'Click to measure Firebase usage'}
               </p>
             </button>
+          </div>
+
+          {/* Advanced Firebase Storage Monitor (Firestore vs Firebase Storage Separated) */}
+          <div
+            className="admin-glass-card rounded-2xl p-4 space-y-3 border border-amber-500/20"
+            data-testid="admin-advanced-firebase-storage"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-xl bg-amber-500/15 border border-amber-400/25 flex items-center justify-center text-amber-300 shrink-0">
+                  <Database className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-extrabold text-white">
+                      Advanced Firebase Storage Monitor
+                    </h3>
+                    <span
+                      data-testid="admin-storage-status-badge"
+                      className={`text-[10px] font-extrabold px-2 py-0.5 rounded border ${
+                        storageMeasureStatus === 'Updated'
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                          : storageMeasureStatus === 'Failed'
+                          ? 'bg-rose-500/15 text-rose-300 border-rose-500/35'
+                          : storageMeasureStatus === 'Partial Measurement'
+                          ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                          : 'bg-sky-500/15 text-sky-300 border-sky-500/35'
+                      }`}
+                    >
+                      {storageMeasureStatus}
+                    </span>
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded border bg-slate-800/80 text-slate-300 border-slate-700">
+                      {activeStorageSummary?.isCached ? 'Cached (≤60s)' : 'Fresh Measurement'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 tabular-nums">
+                    Last Updated:{' '}
+                    {activeStorageSummary?.measuredAt
+                      ? new Date(activeStorageSummary.measuredAt).toLocaleString()
+                      : '—'}{' '}
+                    · Auto-refreshes every 60s
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowStorageDetails((v) => !v)}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-slate-200 flex items-center gap-1 cursor-pointer"
+                >
+                  {showStorageDetails ? (
+                    <>
+                      <ChevronUp className="w-3.5 h-3.5" />
+                      <span>Hide</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="w-3.5 h-3.5" />
+                      <span>Details</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  data-testid="admin-refresh-storage-btn"
+                  disabled={measuringFirebase}
+                  onClick={() => {
+                    playTapSound();
+                    void refreshFirebaseUsage({ forceRefresh: true });
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/35 text-xs font-bold text-amber-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${measuringFirebase ? 'animate-spin' : ''}`} />
+                  <span>{measuringFirebase ? 'Measuring…' : 'Refresh'}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Dashboard Summary Row */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
+                <span className="text-[10px] font-bold text-slate-400 block">Total Storage Limit</span>
+                <span className="text-xs sm:text-sm font-extrabold text-white tabular-nums">1 GB</span>
+              </div>
+              <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
+                <span className="text-[10px] font-bold text-slate-400 block">Used Storage</span>
+                <span className="text-xs sm:text-sm font-extrabold text-amber-300 tabular-nums">
+                  {firebaseQuotaStats ? firebaseQuotaStats.usedFormatted : 'Unavailable'}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
+                <span className="text-[10px] font-bold text-slate-400 block">Available Storage</span>
+                <span className="text-xs sm:text-sm font-extrabold text-emerald-300 tabular-nums">
+                  {firebaseQuotaStats ? firebaseQuotaStats.remainingFormatted : '—'}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
+                <span className="text-[10px] font-bold text-slate-400 block">Storage Usage %</span>
+                <span className="text-xs sm:text-sm font-extrabold text-white tabular-nums">
+                  {firebaseQuotaStats ? firebaseQuotaStats.usedPercentText : '—'}
+                </span>
+              </div>
+            </div>
+
+            {activeStorageSummary?.warning && (
+              <div
+                data-testid="admin-storage-warning"
+                className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-400/35 text-[11px] font-semibold text-amber-200 flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 text-amber-300 mt-0.5" />
+                <span>{activeStorageSummary.warning}</span>
+              </div>
+            )}
+
+            {showStorageDetails && (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                  {/* A. Firestore Storage */}
+                  <div className="p-3 rounded-xl bg-slate-900/75 border border-slate-800 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-extrabold text-sky-300">
+                          A. Firestore Database Storage
+                        </p>
+                        <p className="text-[10px] text-slate-400">
+                          Spark Storage Limit: 1 GiB · Separate from Firebase Storage
+                        </p>
+                      </div>
+                      <span className="text-xs font-extrabold text-white tabular-nums">
+                        {activeStorageSummary?.firestore.accessible
+                          ? formatFirebaseBytes(activeStorageSummary.firestore.usedBytes)
+                          : 'Restricted'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                      <div className="flex justify-between p-1.5 rounded-lg bg-slate-950/60">
+                        <span className="text-slate-400">User Documents</span>
+                        <span className="font-bold text-slate-200 tabular-nums">
+                          {activeStorageSummary?.firestore.categories.userDocuments.count ?? 0} (
+                          {formatFirebaseBytes(
+                            activeStorageSummary?.firestore.categories.userDocuments.bytes ?? 0
+                          )}
+                          )
+                        </span>
+                      </div>
+                      <div className="flex justify-between p-1.5 rounded-lg bg-slate-950/60">
+                        <span className="text-slate-400">Nested Subcollections</span>
+                        <span className="font-bold text-slate-200 tabular-nums">
+                          {activeStorageSummary?.firestore.nestedSubcollectionCount ?? 0} cols (
+                          {formatFirebaseBytes(
+                            activeStorageSummary?.firestore.categories.nestedSubcollections.bytes ?? 0
+                          )}
+                          )
+                        </span>
+                      </div>
+                      <div className="flex justify-between p-1.5 rounded-lg bg-slate-950/60">
+                        <span className="text-slate-400">Hisab & Calculations</span>
+                        <span className="font-bold text-slate-200 tabular-nums">
+                          {activeStorageSummary?.firestore.categories.hisabAndCalculations.count ?? 0} (
+                          {formatFirebaseBytes(
+                            activeStorageSummary?.firestore.categories.hisabAndCalculations.bytes ?? 0
+                          )}
+                          )
+                        </span>
+                      </div>
+                      <div className="flex justify-between p-1.5 rounded-lg bg-slate-950/60">
+                        <span className="text-slate-400">Invoices, History & Bin</span>
+                        <span className="font-bold text-slate-200 tabular-nums">
+                          {activeStorageSummary?.firestore.categories.invoicesAndHistory.count ?? 0} (
+                          {formatFirebaseBytes(
+                            activeStorageSummary?.firestore.categories.invoicesAndHistory.bytes ?? 0
+                          )}
+                          )
+                        </span>
+                      </div>
+                      <div className="flex justify-between p-1.5 rounded-lg bg-slate-950/60 col-span-2">
+                        <span className="text-slate-400">Other App Collections (Config/Logs/Governance)</span>
+                        <span className="font-bold text-slate-200 tabular-nums">
+                          {activeStorageSummary?.firestore.categories.otherCollections.count ?? 0} docs ·{' '}
+                          {formatFirebaseBytes(
+                            activeStorageSummary?.firestore.categories.otherCollections.bytes ?? 0
+                          )}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* B. Firebase Storage */}
+                  <div className="p-3 rounded-xl bg-slate-900/75 border border-slate-800 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-extrabold text-violet-300">
+                          B. Firebase Storage (Files & Media)
+                        </p>
+                        <p className="text-[10px] text-slate-400">
+                          Spark Bucket Quota: 5 GB · 1 GB/day download
+                        </p>
+                      </div>
+                      <span className="text-xs font-extrabold text-white tabular-nums">
+                        {activeStorageSummary?.storage.accessible
+                          ? formatFirebaseBytes(activeStorageSummary.storage.usedBytes)
+                          : 'Restricted'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                      <div className="flex justify-between p-1.5 rounded-lg bg-slate-950/60">
+                        <span className="text-slate-400">Images</span>
+                        <span className="font-bold text-slate-200 tabular-nums">
+                          {activeStorageSummary?.storage.categories.images.count ?? 0} (
+                          {formatFirebaseBytes(
+                            activeStorageSummary?.storage.categories.images.bytes ?? 0
+                          )}
+                          )
+                        </span>
+                      </div>
+                      <div className="flex justify-between p-1.5 rounded-lg bg-slate-950/60">
+                        <span className="text-slate-400">PDFs</span>
+                        <span className="font-bold text-slate-200 tabular-nums">
+                          {activeStorageSummary?.storage.categories.pdfs.count ?? 0} (
+                          {formatFirebaseBytes(
+                            activeStorageSummary?.storage.categories.pdfs.bytes ?? 0
+                          )}
+                          )
+                        </span>
+                      </div>
+                      <div className="flex justify-between p-1.5 rounded-lg bg-slate-950/60">
+                        <span className="text-slate-400">Documents</span>
+                        <span className="font-bold text-slate-200 tabular-nums">
+                          {activeStorageSummary?.storage.categories.documents.count ?? 0} (
+                          {formatFirebaseBytes(
+                            activeStorageSummary?.storage.categories.documents.bytes ?? 0
+                          )}
+                          )
+                        </span>
+                      </div>
+                      <div className="flex justify-between p-1.5 rounded-lg bg-slate-950/60">
+                        <span className="text-slate-400">Uploaded / Backups</span>
+                        <span className="font-bold text-slate-200 tabular-nums">
+                          {activeStorageSummary?.storage.categories.uploadedFiles.count ?? 0} (
+                          {formatFirebaseBytes(
+                            activeStorageSummary?.storage.categories.uploadedFiles.bytes ?? 0
+                          )}
+                          )
+                        </span>
+                      </div>
+                      <div className="flex justify-between p-1.5 rounded-lg bg-slate-950/60 col-span-2">
+                        <span className="text-slate-400">Other User-Owned Files</span>
+                        <span className="font-bold text-slate-200 tabular-nums">
+                          {activeStorageSummary?.storage.categories.otherFiles.count ?? 0} files ·{' '}
+                          {formatFirebaseBytes(
+                            activeStorageSummary?.storage.categories.otherFiles.bytes ?? 0
+                          )}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Firebase Plan & Quota Rules */}
+                <div className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800 text-[11px] text-slate-300 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    <strong className="text-slate-100">Firebase Spark Quotas:</strong> Daily{' '}
+                    {FIREBASE_PLAN_QUOTAS.dailyReadsLimit.toLocaleString()} Reads ·{' '}
+                    {FIREBASE_PLAN_QUOTAS.dailyWritesLimit.toLocaleString()} Writes ·{' '}
+                    {FIREBASE_PLAN_QUOTAS.dailyDeletesLimit.toLocaleString()} Deletes (separate from storage capacity).
+                  </span>
+                  <span className="text-amber-200/90 font-semibold">
+                    Deleting data frees storage only after Firebase confirmation and does NOT restore daily Reads/Writes quota.
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Row 2: Real-Time System Performance (Circular Gauge + Latency Chart) & Server/Service Status */}

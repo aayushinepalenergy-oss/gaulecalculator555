@@ -11,8 +11,6 @@ import {
   Trash2,
   Milk,
   RotateCcw,
-  ChevronLeft,
-  ChevronRight,
   Users,
   ArrowRight,
   Calculator,
@@ -105,8 +103,8 @@ export const DoodhCalculator: React.FC<DoodhCalculatorProps> = ({
     endYear: number;
     absentDays: number;
     calendarPaidDays: number;
-    quickStartBs: { year: number; month: number; day: number };
-    quickEndBs: { year: number; month: number; day: number };
+    quickDays: number;
+    quickDaysInput: string;
     quickPaidAmount: number;
     quickPaidInput: string;
     diaryDate: string;
@@ -145,25 +143,15 @@ export const DoodhCalculator: React.FC<DoodhCalculatorProps> = ({
   // Calendar Payment / Paid Days State
   const [calendarPaidDays, setCalendarPaidDays] = useState<number>(initialDraft.calendarPaidDays ?? 0);
 
-  // Quick Calc Tab State (Driven by BS Calendar Start & End Dates)
-  const [quickStartBs, setQuickStartBs] = useState<{ year: number; month: number; day: number }>(
-    initialDraft.quickStartBs ?? {
-      year: todayBs.year,
-      month: todayBs.month,
-      day: 1,
-    }
+  // Quick Calc Tab State (Days Milk Taken)
+  const initialQuickDays =
+    typeof initialDraft.quickDays === 'number' && !isNaN(initialDraft.quickDays)
+      ? Math.max(0, initialDraft.quickDays)
+      : 30;
+  const [quickDays, setQuickDays] = useState<number>(initialQuickDays);
+  const [quickDaysInput, setQuickDaysInput] = useState<string>(
+    initialDraft.quickDaysInput ?? String(initialQuickDays)
   );
-  const [quickEndBs, setQuickEndBs] = useState<{ year: number; month: number; day: number }>(
-    initialDraft.quickEndBs ?? {
-      year: todayBs.year,
-      month: todayBs.month,
-      day: todayBs.day,
-    }
-  );
-  const [quickCalViewYear, setQuickCalViewYear] = useState<number>(todayBs.year);
-  const [quickCalViewMonth, setQuickCalViewMonth] = useState<number>(todayBs.month);
-  const [quickCalPicking, setQuickCalPicking] = useState<'start' | 'end'>('start');
-  const [isQuickCalOpen, setIsQuickCalOpen] = useState<boolean>(false);
   const [quickPaidAmount, setQuickPaidAmount] = useState<number>(initialDraft.quickPaidAmount ?? 0);
   const [quickPaidInput, setQuickPaidInput] = useState<string>(initialDraft.quickPaidInput ?? '0');
 
@@ -189,8 +177,8 @@ export const DoodhCalculator: React.FC<DoodhCalculatorProps> = ({
       endYear,
       absentDays,
       calendarPaidDays,
-      quickStartBs,
-      quickEndBs,
+      quickDays,
+      quickDaysInput,
       quickPaidAmount,
       quickPaidInput,
       diaryDate,
@@ -210,8 +198,8 @@ export const DoodhCalculator: React.FC<DoodhCalculatorProps> = ({
     endYear,
     absentDays,
     calendarPaidDays,
-    quickStartBs,
-    quickEndBs,
+    quickDays,
+    quickDaysInput,
     quickPaidAmount,
     quickPaidInput,
     diaryDate,
@@ -268,51 +256,7 @@ export const DoodhCalculator: React.FC<DoodhCalculatorProps> = ({
   const calendarPaidAmount = Math.round(calendarPaidDays * dailyQty * rate);
   const calendarRemainingBill = Math.max(0, totalBillCalendar - calendarPaidAmount);
 
-  // Calculations for Quick Calc (from BS Calendar range)
-  const quickStartAdTime = useMemo(
-    () => bsToAd(quickStartBs.year, quickStartBs.month, quickStartBs.day).getTime(),
-    [quickStartBs]
-  );
-  const quickEndAdTime = useMemo(
-    () => bsToAd(quickEndBs.year, quickEndBs.month, quickEndBs.day).getTime(),
-    [quickEndBs]
-  );
-  const quickDays = useMemo(() => {
-    const days = Math.round((quickEndAdTime - quickStartAdTime) / (1000 * 60 * 60 * 24)) + 1;
-    return Math.max(1, days);
-  }, [quickStartAdTime, quickEndAdTime]);
-
-  const quickCalDaysCount = getBSDaysInMonth(quickCalViewYear, quickCalViewMonth);
-  const quickCalFirstDayOfWeek = getBSMonthFirstDayOfWeek(quickCalViewYear, quickCalViewMonth);
-
-  const getQuickMonthName = (m: number) => {
-    const obj = NEPALI_MONTHS[m - 1] || NEPALI_MONTHS[0];
-    return language === 'hi' ? obj.nameHi : language === 'ne' ? obj.nameNe : obj.nameEn;
-  };
-  const quickStartBsText = `${toDevanagari(quickStartBs.day)} ${getQuickMonthName(quickStartBs.month)} ${toDevanagari(quickStartBs.year)}`;
-  const quickEndBsText = `${toDevanagari(quickEndBs.day)} ${getQuickMonthName(quickEndBs.month)} ${toDevanagari(quickEndBs.year)}`;
-
-  const handleQuickCalendarDayClick = (d: number) => {
-    playTapSound();
-    const clicked = { year: quickCalViewYear, month: quickCalViewMonth, day: d };
-    const clickedAd = bsToAd(clicked.year, clicked.month, clicked.day).getTime();
-
-    if (quickCalPicking === 'start') {
-      setQuickStartBs(clicked);
-      if (clickedAd > quickEndAdTime) {
-        setQuickEndBs(clicked);
-      }
-      setQuickCalPicking('end');
-    } else {
-      if (clickedAd < quickStartAdTime) {
-        setQuickStartBs(clicked);
-        setQuickCalPicking('end');
-      } else {
-        setQuickEndBs(clicked);
-        setQuickCalPicking('start');
-      }
-    }
-  };
+  // Calculations for Quick Calc (from Days Milk Taken)
 
   const quickTotalMilk = +(quickDays * dailyQty).toFixed(2);
   const quickTotalBill = Math.round(quickTotalMilk * rate);
@@ -380,7 +324,9 @@ export const DoodhCalculator: React.FC<DoodhCalculatorProps> = ({
       toolId: 'doodh',
       toolName: language === 'ne' ? 'दूध हिसाब (Milk Ledger)' : 'Doodh Calculator (Milk)',
       date: new Date().toLocaleDateString('en-GB'),
-      bsDate: isCalendar ? `${startBsText} - ${endBsText}` : `${quickStartBsText} - ${quickEndBsText}`,
+      bsDate: isCalendar
+        ? `${startBsText} - ${endBsText}`
+        : `${totalDur} (${formatDateToBS(new Date().toISOString().split('T')[0], 'ne', true)})`,
       title: `${totalDur} - बाँकी: ${formatCurrency(remAmt, currency, language)}`,
       summary: `बाँकी: ${formatCurrency(remAmt, currency, language)} (कुल: ${formatCurrency(totalAmt, currency, language)})`,
       amount: remAmt,
@@ -451,9 +397,7 @@ export const DoodhCalculator: React.FC<DoodhCalculatorProps> = ({
       (remAmt > 0
         ? `🔴 *बाँकी रकम:* ${formatCurrency(remAmt, currency, language)} (${remDur})\n`
         : `✅ *हिसाब चुक्ता भयो (PAID)*\n`) +
-      (isCalendar
-        ? `अवधि: ${startBsText} देखि ${endBsText}\n`
-        : `अवधि: ${quickStartBsText} देखि ${quickEndBsText}\n`) +
+      (isCalendar ? `अवधि: ${startBsText} देखि ${endBsText}\n` : '') +
       `---------------------------`;
 
     void copyTextSafe(appendUserIdentityToShareText(text, language)).then((ok) => {
@@ -487,9 +431,7 @@ export const DoodhCalculator: React.FC<DoodhCalculatorProps> = ({
       (remAmt > 0
         ? `🔴 *बाँकी रकम:* ${formatCurrency(remAmt, currency, language)} (${remDur})\n`
         : `✅ *हिसाब चुक्ता भयो (PAID)*\n`) +
-      (isCalendar
-        ? `अवधि: ${startBsText} देखि ${endBsText}\n`
-        : `अवधि: ${quickStartBsText} देखि ${quickEndBsText}\n`) +
+      (isCalendar ? `अवधि: ${startBsText} देखि ${endBsText}\n` : '') +
       `---------------------------`;
 
     const finalText = appendUserIdentityToShareText(text, language);
@@ -1225,289 +1167,131 @@ export const DoodhCalculator: React.FC<DoodhCalculatorProps> = ({
       {/* Sub-Tab 2: Quick Calc */}
       {subTab === 'quick' && (
         <div className="space-y-3.5">
-          {/* Card 1: Nepali BS Calendar Date Range Picker */}
+          {/* Card 1: Days Milk Taken (कितना दिन दूध लिया) */}
           <div className="bg-white dark:bg-[#111B2E] rounded-xl p-4 border border-[#E4EAF2] dark:border-[#22314F] space-y-3">
-            <div
-              onClick={() => {
-                playTapSound();
-                setIsQuickCalOpen((prev) => !prev);
-              }}
-              className="flex items-center justify-between gap-2 cursor-pointer select-none active:scale-[0.99] transition"
-            >
-              <h4 className="text-xs font-bold text-[#172B4D] dark:text-[#EFF4FB] flex items-center gap-1.5">
-                <Calendar className="w-4 h-4 text-[#155EEF] dark:text-[#93C5FD]" />
-                <span>
-                  {language === 'hi'
-                    ? 'नेपाली BS कैलेंडर'
-                    : language === 'en'
-                    ? 'Nepali BS Calendar'
-                    : 'नेपाली पात्रो'}
-                </span>
-              </h4>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <span className="text-xs font-bold text-[#155EEF] dark:text-[#93C5FD] tabular-nums">
-                  {formatDurationMonthDays(quickDays, language).text} ({quickDays}d)
-                </span>
-                <span className="text-[10px] font-bold text-[#155EEF] dark:text-[#93C5FD] bg-[#EFF4FF] dark:bg-[#162B52] px-1.5 py-0.5 rounded-md border border-[#C7D7FE] dark:border-[#23417A]">
-                  {isQuickCalOpen ? '▲' : '▼'}
-                </span>
-              </div>
-            </div>
-
-            {/* Start Date & End Date Selector Buttons */}
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              <button
-                type="button"
-                onClick={() => {
-                  playTapSound();
-                  if (isQuickCalOpen && quickCalPicking === 'start') {
-                    setIsQuickCalOpen(false);
-                  } else {
-                    setQuickCalPicking('start');
-                    setQuickCalViewYear(quickStartBs.year);
-                    setQuickCalViewMonth(quickStartBs.month);
-                    setIsQuickCalOpen(true);
-                  }
-                }}
-                className={`p-2.5 rounded-xl border text-left transition cursor-pointer active:scale-[0.98] ${
-                  isQuickCalOpen && quickCalPicking === 'start'
-                    ? 'bg-[#EFF4FF] dark:bg-[#162B52] border-[#155EEF] dark:border-[#3B82F6]'
-                    : 'bg-[#F7F9FC] dark:bg-[#17243D] border-[#E4EAF2] dark:border-[#22314F] hover:bg-[#EFF4FF]/60 dark:hover:bg-[#1E2E4D]'
-                }`}
-              >
-                <span className="text-[10px] font-semibold text-[#155EEF] dark:text-[#93C5FD] block">
-                  {language === 'hi' ? 'शुरू तारीख (Start)' : language === 'en' ? 'Start Date (BS)' : 'सुरु मिति (Start BS)'}
-                </span>
-                <span className="text-xs font-bold text-[#172B4D] dark:text-[#EFF4FB] block truncate mt-0.5 tabular-nums">
-                  {quickStartBsText}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  playTapSound();
-                  if (isQuickCalOpen && quickCalPicking === 'end') {
-                    setIsQuickCalOpen(false);
-                  } else {
-                    setQuickCalPicking('end');
-                    setQuickCalViewYear(quickEndBs.year);
-                    setQuickCalViewMonth(quickEndBs.month);
-                    setIsQuickCalOpen(true);
-                  }
-                }}
-                className={`p-2.5 rounded-xl border text-left transition cursor-pointer active:scale-[0.98] ${
-                  isQuickCalOpen && quickCalPicking === 'end'
-                    ? 'bg-[#EFF4FF] dark:bg-[#162B52] border-[#155EEF] dark:border-[#3B82F6]'
-                    : 'bg-[#F7F9FC] dark:bg-[#17243D] border-[#E4EAF2] dark:border-[#22314F] hover:bg-[#EFF4FF]/60 dark:hover:bg-[#1E2E4D]'
-                }`}
-              >
-                <span className="text-[10px] font-semibold text-[#155EEF] dark:text-[#93C5FD] block">
-                  {language === 'hi' ? 'अंतिम तारीख (End)' : language === 'en' ? 'End Date (BS)' : 'अन्तिम मिति (End BS)'}
-                </span>
-                <span className="text-xs font-bold text-[#172B4D] dark:text-[#EFF4FB] block truncate mt-0.5 tabular-nums">
-                  {quickEndBsText}
-                </span>
-              </button>
-            </div>
-
-            {/* Inline BS Calendar Sheet */}
-            {isQuickCalOpen && (
-            <div className="p-3 bg-[#F7F9FC] dark:bg-[#0D1526] rounded-xl border border-[#C7D7FE] dark:border-[#23417A] space-y-2.5">
-              {/* Header: Big BS Year / Small AD Year & Today button */}
-              <div className="flex items-center justify-between pb-2 border-b border-[#E4EAF2] dark:border-[#22314F]">
-                <div>
-                  <div className="text-2xl font-bold text-[#155EEF] dark:text-[#93C5FD] leading-none tabular-nums">
-                    {toDevanagari(quickCalViewYear)}
-                  </div>
-                  <div className="text-[10px] font-medium text-[#667085] dark:text-[#94A3B8] mt-0.5 tabular-nums">
-                    {quickCalViewYear - 57} / {quickCalViewYear - 56} AD
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[10px] font-semibold text-[#155EEF] dark:text-[#93C5FD] bg-white dark:bg-[#111B2E] px-2 py-1 rounded-lg border border-[#E4EAF2] dark:border-[#22314F]">
-                    {quickCalPicking === 'start'
-                      ? language === 'hi' ? 'शुरू तारीख चुनें' : 'सुरु मिति छान्नुहोस्'
-                      : language === 'hi' ? 'अंतिम तारीख चुनें' : 'अन्तिम मिति छान्नुहोस्'}
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h4 className="text-xs font-bold text-[#172B4D] dark:text-[#EFF4FB] uppercase tracking-wide flex items-center gap-1.5">
+                  <Calendar className="w-4 h-4 text-[#155EEF] dark:text-[#93C5FD]" />
+                  <span>
+                    {language === 'hi'
+                      ? 'कितना दिन दूध लिया (Days)'
+                      : language === 'en'
+                      ? 'Days Milk Taken'
+                      : 'कति दिन दुध लग्यो (Days)'}
                   </span>
+                </h4>
+                <p className="text-[11px] text-[#667085] dark:text-[#94A3B8] mt-0.5">
+                  {language === 'hi'
+                    ? 'ग्राहक ने कुल कितने दिन दूध लिया?'
+                    : language === 'en'
+                    ? 'How many total days did the customer take milk?'
+                    : 'ग्राहकले जम्मा कति दिन दुध लग्यो?'}
+                </p>
+              </div>
+              <span className="text-xs font-bold text-[#155EEF] dark:text-[#93C5FD] tabular-nums shrink-0">
+                {formatDurationMonthDays(quickDays, language).text}
+              </span>
+            </div>
+
+            {/* Quick Months Preset Chips */}
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none text-xs font-semibold">
+              {[
+                { months: 1, days: 30 },
+                { months: 2, days: 60 },
+                { months: 3, days: 90 },
+                { months: 4, days: 120 },
+                { months: 5, days: 150 },
+                { months: 6, days: 180 },
+                { months: 12, days: 360 },
+              ].map((option) => {
+                const isSelected = quickDays === option.days;
+                const label =
+                  language === 'hi'
+                    ? `${option.months} ${option.months === 1 ? 'महीना' : 'महीने'} (${option.days} दिन)`
+                    : language === 'en'
+                    ? `${option.months} ${option.months === 1 ? 'Month' : 'Months'} (${option.days}d)`
+                    : `${toDevanagari(option.months)} महिना (${toDevanagari(option.days)} दिन)`;
+                return (
                   <button
+                    key={option.months}
                     type="button"
                     onClick={() => {
                       playTapSound();
-                      setQuickCalViewYear(todayBs.year);
-                      setQuickCalViewMonth(todayBs.month);
+                      setQuickDays(option.days);
+                      setQuickDaysInput(String(option.days));
                     }}
-                    className="px-2.5 py-1 rounded-lg bg-[#155EEF] hover:bg-[#1249C4] dark:bg-[#2563EB] text-white text-[10px] font-semibold active:scale-95 transition cursor-pointer"
+                    className={`min-h-[34px] py-1.5 px-2.5 rounded-lg text-center whitespace-nowrap transition cursor-pointer active:scale-95 text-[11px] tabular-nums ${
+                      isSelected
+                        ? 'bg-[#155EEF] dark:bg-[#2563EB] text-white font-semibold'
+                        : 'bg-[#F7F9FC] dark:bg-[#17243D] text-[#667085] dark:text-[#94A3B8] border border-[#E4EAF2] dark:border-[#22314F] hover:text-[#172B4D] dark:hover:text-[#EFF4FB]'
+                    }`}
                   >
-                    आज
+                    {label}
                   </button>
-                </div>
-              </div>
-
-              {/* Month / Year Navigation Controls */}
-              <div className="flex items-center justify-between gap-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    playTapSound();
-                    if (quickCalViewMonth === 1) {
-                      if (quickCalViewYear > BS_MIN_YEAR) {
-                        setQuickCalViewYear((y) => y - 1);
-                        setQuickCalViewMonth(12);
-                      }
-                    } else {
-                      setQuickCalViewMonth((m) => m - 1);
-                    }
-                  }}
-                  disabled={quickCalViewYear <= BS_MIN_YEAR && quickCalViewMonth <= 1}
-                  className="p-1.5 rounded-lg bg-white dark:bg-[#111B2E] border border-[#E4EAF2] dark:border-[#22314F] text-[#172B4D] dark:text-[#EFF4FB] hover:bg-[#EFF4FF] dark:hover:bg-[#162B52] disabled:opacity-30 active:scale-95 transition cursor-pointer"
-                  title="अघिल्लो महिना"
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                </button>
-
-                <div className="flex items-center gap-1.5">
-                  <select
-                    value={quickCalViewMonth}
-                    onChange={(e) => {
-                      playTapSound();
-                      setQuickCalViewMonth(parseInt(e.target.value));
-                    }}
-                    className="py-1 px-2 rounded-lg bg-white dark:bg-[#111B2E] border border-[#E4EAF2] dark:border-[#22314F] font-semibold text-[#172B4D] dark:text-[#EFF4FB] text-xs outline-none cursor-pointer"
-                  >
-                    {NEPALI_MONTHS.map((m) => (
-                      <option key={m.bsMonth} value={m.bsMonth}>
-                        {language === 'hi' ? m.nameHi : language === 'ne' ? m.nameNe : m.nameEn}
-                      </option>
-                    ))}
-                  </select>
-
-                  <select
-                    value={quickCalViewYear}
-                    onChange={(e) => {
-                      playTapSound();
-                      setQuickCalViewYear(parseInt(e.target.value));
-                    }}
-                    className="py-1 px-2 rounded-lg bg-white dark:bg-[#111B2E] border border-[#E4EAF2] dark:border-[#22314F] font-semibold text-[#172B4D] dark:text-[#EFF4FB] text-xs outline-none cursor-pointer tabular-nums"
-                  >
-                    {Array.from({ length: BS_MAX_YEAR - BS_MIN_YEAR + 1 }, (_, i) => BS_MIN_YEAR + i).map((y) => (
-                      <option key={y} value={y}>
-                        {toDevanagari(y)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    playTapSound();
-                    if (quickCalViewMonth === 12) {
-                      if (quickCalViewYear < BS_MAX_YEAR) {
-                        setQuickCalViewYear((y) => y + 1);
-                        setQuickCalViewMonth(1);
-                      }
-                    } else {
-                      setQuickCalViewMonth((m) => m + 1);
-                    }
-                  }}
-                  disabled={quickCalViewYear >= BS_MAX_YEAR && quickCalViewMonth >= 12}
-                  className="p-1.5 rounded-lg bg-white dark:bg-[#111B2E] border border-[#E4EAF2] dark:border-[#22314F] text-[#172B4D] dark:text-[#EFF4FB] hover:bg-[#EFF4FF] dark:hover:bg-[#162B52] disabled:opacity-30 active:scale-95 transition cursor-pointer"
-                  title="अर्को महिना"
-                >
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              </div>
-
-              {/* Weekdays Header */}
-              <div className="grid grid-cols-7 gap-1 text-center font-semibold text-[10px] text-[#667085] dark:text-[#94A3B8] pt-1">
-                {WEEKDAYS.map((w, idx) => (
-                  <div key={idx} className={w.isHoliday ? 'text-rose-600 dark:text-rose-400 font-bold' : ''}>
-                    {language === 'hi' ? w.shortHi : language === 'ne' ? w.shortNe : w.shortEn}
-                  </div>
-                ))}
-              </div>
-
-              {/* BS Calendar Days Grid */}
-              <div className="grid grid-cols-7 gap-1 text-center font-bold">
-                {Array.from({ length: quickCalFirstDayOfWeek }).map((_, idx) => (
-                  <div key={`q-spacer-${idx}`} className="h-10" />
-                ))}
-
-                {Array.from({ length: quickCalDaysCount }).map((_, i) => {
-                  const d = i + 1;
-                  const adDate = bsToAd(quickCalViewYear, quickCalViewMonth, d);
-                  const cellTime = adDate.getTime();
-                  const isSat = (quickCalFirstDayOfWeek + i) % 7 === 6;
-                  const isStart =
-                    quickStartBs.year === quickCalViewYear &&
-                    quickStartBs.month === quickCalViewMonth &&
-                    quickStartBs.day === d;
-                  const isEnd =
-                    quickEndBs.year === quickCalViewYear &&
-                    quickEndBs.month === quickCalViewMonth &&
-                    quickEndBs.day === d;
-                  const isInRange = cellTime > quickStartAdTime && cellTime < quickEndAdTime;
-                  const isToday =
-                    todayBs.year === quickCalViewYear &&
-                    todayBs.month === quickCalViewMonth &&
-                    todayBs.day === d;
-
-                  return (
-                    <button
-                      key={d}
-                      type="button"
-                      onClick={() => handleQuickCalendarDayClick(d)}
-                      className={`h-10 rounded-lg flex flex-col items-center justify-center p-0.5 transition active:scale-95 cursor-pointer border ${
-                        isStart || isEnd
-                          ? 'bg-[#155EEF] dark:bg-[#2563EB] text-white border-[#155EEF] dark:border-[#3B82F6] font-bold'
-                          : isInRange
-                          ? 'bg-[#EFF4FF] dark:bg-[#162B52] text-[#155EEF] dark:text-[#DBEAFE] border-[#C7D7FE] dark:border-[#23417A]'
-                          : isToday
-                          ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 border-amber-400 dark:border-amber-600'
-                          : isSat
-                          ? 'bg-rose-50 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/50 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800/40'
-                          : 'bg-white dark:bg-[#111B2E] hover:bg-[#EFF4FF] dark:hover:bg-[#162B52] text-[#172B4D] dark:text-[#EFF4FB] border-[#E4EAF2] dark:border-[#22314F]'
-                      }`}
-                    >
-                      <span
-                        className={`text-xs font-bold leading-tight tabular-nums ${
-                          isStart || isEnd
-                            ? 'text-white'
-                            : isSat
-                            ? 'text-rose-700 dark:text-rose-300'
-                            : 'text-[#172B4D] dark:text-[#EFF4FB]'
-                        }`}
-                      >
-                        {toDevanagari(d)}
-                      </span>
-                      <span
-                        className={`text-[8px] tabular-nums leading-none ${
-                          isStart || isEnd
-                            ? 'text-[#DBEAFE]'
-                            : isSat
-                            ? 'text-rose-500 dark:text-rose-400'
-                            : 'text-[#667085] dark:text-[#94A3B8]'
-                        }`}
-                      >
-                        {adDate.getUTCDate()}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
+                );
+              })}
             </div>
-            )}
 
-            {/* Selected Range & Total Days Footer */}
-            <div className="flex items-center justify-between pt-2 border-t border-[#E4EAF2] dark:border-[#22314F] text-xs">
-              <span className="text-[#667085] dark:text-[#94A3B8] font-medium truncate pr-2 tabular-nums">
-                {quickStartBsText} — {quickEndBsText}
+            {/* Days Input & Stepper */}
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#E4EAF2] dark:border-[#22314F]">
+              <span className="text-xs text-[#667085] dark:text-[#94A3B8] font-semibold">
+                {language === 'hi'
+                  ? 'कुल दिन (Days):'
+                  : language === 'en'
+                  ? 'Total Days:'
+                  : 'जम्मा दिन (Days):'}
               </span>
-              <span className="font-bold text-[#155EEF] dark:text-[#93C5FD] shrink-0 tabular-nums">
-                कुल: {toDevanagari(quickDays)} दिन
-              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    playTapSound();
+                    const next = Math.max(1, Math.floor(quickDays) - 1);
+                    setQuickDays(next);
+                    setQuickDaysInput(String(next));
+                  }}
+                  className="w-9 h-9 rounded-lg bg-[#F7F9FC] dark:bg-[#17243D] border border-[#E4EAF2] dark:border-[#22314F] hover:bg-[#EFF4FF] dark:hover:bg-[#1E2E4D] active:scale-95 flex items-center justify-center text-[#172B4D] dark:text-[#EFF4FB] cursor-pointer"
+                  title="-1 दिन"
+                >
+                  <Minus className="w-4 h-4" />
+                </button>
+                <div className="relative">
+                  <input
+                    type="number"
+                    inputMode="decimal"
+                    min="0"
+                    value={quickDaysInput}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setQuickDaysInput(raw);
+                      if (raw.trim() === '') {
+                        setQuickDays(0);
+                        return;
+                      }
+                      const parsed = parseFloat(raw);
+                      if (!isNaN(parsed)) {
+                        setQuickDays(Math.max(0, parsed));
+                      }
+                    }}
+                    placeholder="0"
+                    className="w-28 text-center py-2 px-3 bg-[#F7F9FC] dark:bg-[#0D1526] border border-[#E4EAF2] dark:border-[#22314F] focus:border-[#155EEF] rounded-lg text-xs font-bold text-[#172B4D] dark:text-[#EFF4FB] outline-none tabular-nums"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playTapSound();
+                    const next = Math.max(1, Math.floor(quickDays) + 1);
+                    setQuickDays(next);
+                    setQuickDaysInput(String(next));
+                  }}
+                  className="w-9 h-9 rounded-lg bg-[#F7F9FC] dark:bg-[#17243D] border border-[#E4EAF2] dark:border-[#22314F] hover:bg-[#EFF4FF] dark:hover:bg-[#1E2E4D] active:scale-95 flex items-center justify-center text-[#172B4D] dark:text-[#EFF4FB] cursor-pointer"
+                  title="+1 दिन"
+                >
+                  <Plus className="w-4 h-4" />
+                </button>
+              </div>
             </div>
           </div>
 
@@ -1868,56 +1652,109 @@ export const DoodhCalculator: React.FC<DoodhCalculatorProps> = ({
       )}
 
       {/* Printable / Shareable Universal Receipt Modal */}
-      <ReceiptModal
-        isOpen={isReceiptOpen}
-        onClose={() => setIsReceiptOpen(false)}
-        moduleType="milk"
-        title="दुध हिसाब बिल (Milk Ledger)"
-        totalAmountText={formatCurrency(
-          subTab === 'calendar' ? totalBillCalendar : quickTotalBill,
-          currency,
-          language
-        )}
-        initialPaidAmount={subTab === 'calendar' ? calendarPaidAmount : quickPaidAmount}
-        items={[
-          {
-            label: 'दुध परिमाण (Milk Quantity)',
-            value: `${subTab === 'calendar' ? totalMilkCalendar : quickTotalMilk} Liters`,
-            quantity: subTab === 'calendar' ? totalMilkCalendar : quickTotalMilk,
-            unit: 'Liters',
-            rate: rate,
-            subtotal: subTab === 'calendar' ? totalBillCalendar : quickTotalBill,
-            details: `${dailyQty} L/दिन @ रु ${rate}/L × ${formatDurationMonthDays(subTab === 'calendar' ? effectiveDays : quickDays, language).text}`,
-          },
-          {
-            label: 'कुल हिसाब अवधि (Total Duration)',
-            value: formatDurationMonthDays(subTab === 'calendar' ? effectiveDays : quickDays, language).text,
-            details: formatDurationMonthDays(subTab === 'calendar' ? effectiveDays : quickDays, language).text,
-            subtotal: 0,
-            isInfo: true,
-          },
-          {
-            label: 'दैनिक दूध (Daily Supply)',
-            value: `${dailyQty} L/दिन @ रु ${rate}/L`,
-            details: `${dailyQty} L/दिन @ रु ${rate}/L`,
-            subtotal: 0,
-            isInfo: true,
-          },
-          ...((subTab === 'calendar' ? calendarPaidAmount : quickPaidAmount) > 0
-            ? [
-                {
-                  label: 'बाँकी अवधि (Remaining Days)',
-                  value: formatDurationMonthDays(subTab === 'calendar' ? calendarRemainingDays : quickRemainingDays, language).text,
-                  details: `${formatDurationMonthDays(subTab === 'calendar' ? calendarRemainingDays : quickRemainingDays, language).text} बराबर बाँकी`,
-                  subtotal: 0,
-                  isInfo: true,
-                },
-              ]
-            : []),
-        ]}
-        note="GHAULE CALCULATOR 100% Offline Milk Ledger"
-        language={language}
-      />
+      {(() => {
+        const activeDays = subTab === 'calendar' ? effectiveDays : quickDays;
+        const activeTotalMilk = subTab === 'calendar' ? totalMilkCalendar : quickTotalMilk;
+        const activeTotalBill = subTab === 'calendar' ? totalBillCalendar : quickTotalBill;
+        const activePaidAmt = subTab === 'calendar' ? calendarPaidAmount : quickPaidAmount;
+        const activeRemBill = subTab === 'calendar' ? calendarRemainingBill : quickRemainingBill;
+        const activeAdvAmt = Math.max(0, activePaidAmt - activeTotalBill);
+        const activeRemDays = subTab === 'calendar' ? calendarRemainingDays : quickRemainingDays;
+        const activeRemMilk = rate > 0 ? +(activeRemBill / rate).toFixed(2) : 0;
+        const activeAdvMilk = rate > 0 ? +(activeAdvAmt / rate).toFixed(2) : 0;
+        const activePaidMilk = rate > 0 ? +(Math.min(activePaidAmt, activeTotalBill) / rate).toFixed(2) : 0;
+
+        return (
+          <ReceiptModal
+            isOpen={isReceiptOpen}
+            onClose={() => setIsReceiptOpen(false)}
+            moduleType="milk"
+            title="दुध हिसाब बिल (Milk Ledger)"
+            totalAmountText={formatCurrency(activeTotalBill, currency, language)}
+            initialPaidAmount={activePaidAmt}
+            items={[
+              {
+                label:
+                  language === 'hi'
+                    ? 'कुल दूध (Total Milk)'
+                    : language === 'en'
+                    ? 'Total Milk Supplied'
+                    : 'जम्मा दुध (Total Milk)',
+                value: `${activeTotalMilk} Liters`,
+                quantity: activeTotalMilk,
+                unit: 'Liters',
+                rate: rate,
+                subtotal: activeTotalBill,
+                details: `${dailyQty} L/दिन @ रु ${rate}/L × ${formatDurationMonthDays(activeDays, language).text}`,
+              },
+              {
+                label:
+                  language === 'hi'
+                    ? 'कुल हिसाब अवधि (Total Duration)'
+                    : language === 'en'
+                    ? 'Total Duration & Daily Milk'
+                    : 'कुल हिसाब अवधि (Total Duration)',
+                value: formatDurationMonthDays(activeDays, language).text,
+                details: `${dailyQty} L/दिन @ रु ${rate}/L`,
+                subtotal: 0,
+                isInfo: true,
+              },
+              {
+                label:
+                  language === 'hi'
+                    ? 'दिया गया पैसा (Paid)'
+                    : language === 'en'
+                    ? 'Amount Paid'
+                    : 'बुझाएको पैसा (Paid)',
+                quantity: activePaidMilk,
+                unit: 'Liters',
+                value: formatCurrency(activePaidAmt, currency, language),
+                details:
+                  activePaidAmt > 0
+                    ? `${activePaidMilk} L दूध बराबर जमा`
+                    : 'रु ० जमा',
+                subtotal: 0,
+                isInfo: true,
+              },
+              {
+                label:
+                  language === 'hi'
+                    ? 'बाकी दूध व पैसा (Remaining)'
+                    : language === 'en'
+                    ? 'Remaining Milk & Due'
+                    : 'बाँकी दुध र पैसा (Remaining)',
+                quantity: activeRemMilk,
+                unit: 'Liters',
+                value: formatCurrency(activeRemBill, currency, language),
+                details:
+                  activeRemBill > 0
+                    ? `${activeRemMilk} L (${formatDurationMonthDays(activeRemDays, language).text}) बाकी`
+                    : '० L (पूरा चुक्ता)',
+                subtotal: 0,
+                isInfo: true,
+              },
+              {
+                label:
+                  language === 'hi'
+                    ? 'एडवांस (Advance)'
+                    : language === 'en'
+                    ? 'Advance Balance'
+                    : 'एडभान्स (Advance)',
+                ...(activeAdvAmt > 0 ? { quantity: activeAdvMilk, unit: 'Liters' } : {}),
+                value: formatCurrency(activeAdvAmt, currency, language),
+                details:
+                  activeAdvAmt > 0
+                    ? `${activeAdvMilk} L दूध बराबर एडवांस जमा`
+                    : 'रु ० एडवांस',
+                subtotal: 0,
+                isInfo: true,
+              },
+            ]}
+            note="GHAULE CALCULATOR 100% Offline Milk Ledger"
+            language={language}
+          />
+        );
+      })()}
     </div>
   );
 };

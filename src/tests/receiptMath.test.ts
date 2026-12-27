@@ -56,7 +56,34 @@ test('Doodh Calculator bill matches exact total, paid, and remaining due without
   assert.equal(partial.totalAmount, 2550);
   assert.equal(partial.paidAmount, 500);
   assert.equal(partial.remainingDue, 2050);
+  assert.equal(partial.advanceAmount, 0);
   assert.equal(partial.paymentStatus, 'PARTIAL');
+
+  // Advance overpayment case: Total 2550, Paid 3000 -> Due 0, Advance 450, Paid 3000
+  const advItems = normalizeReceiptItems(
+    [
+      { label: 'Total Milk', value: '30 Liters', quantity: 30, unit: 'Liters', rate: 85, subtotal: 2550 },
+      { label: 'Amount Paid', value: 'रु 3,000', subtotal: 0, isInfo: true },
+      { label: 'Advance Balance', value: 'रु 450', subtotal: 0, isInfo: true },
+    ],
+    'Milk Ledger',
+    'रु 2,550'
+  );
+  assert.equal(advItems[1].displayValue, 'रु 3,000');
+  assert.equal(advItems[2].displayValue, 'रु 450');
+
+  const advanceFin = computeReceiptFinancials({
+    lineItems: advItems,
+    totalAmountText: 'रु 2,550',
+    discount: 0,
+    paidAmount: 3000,
+  });
+  assert.equal(advanceFin.subtotal, 2550);
+  assert.equal(advanceFin.totalAmount, 2550);
+  assert.equal(advanceFin.paidAmount, 3000);
+  assert.equal(advanceFin.remainingDue, 0);
+  assert.equal(advanceFin.advanceAmount, 450);
+  assert.equal(advanceFin.paymentStatus, 'PAID');
 });
 
 test('Byaj Calculator bill sums principal + interest accurately', () => {

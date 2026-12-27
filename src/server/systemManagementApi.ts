@@ -21,7 +21,8 @@ import os from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { getApps, getApp, initializeApp } from 'firebase-admin/app';
-import { getFirestore } from 'firebase-admin/firestore';
+import { getFirestore, CollectionReference } from 'firebase-admin/firestore';
+import { getStorage } from 'firebase-admin/storage';
 import {
   requireSuperAdmin,
   getFirebaseRuntimeInfo,
@@ -47,46 +48,119 @@ import {
   analyzeSystemError,
   ErrorDiagnosticReport,
 } from '../utils/errorDiagnosticCatalog';
+import {
+  classifyFirestoreDocPath,
+  classifyStorageObject,
+  createEmptyFirestoreBreakdown,
+  createEmptyStorageBreakdown,
+  DetailedFirebaseStorageSummary,
+  FIREBASE_DISPLAY_LIMIT_BYTES,
+  FIREBASE_PLAN_QUOTAS,
+  StorageMeasurementStatus,
+  utf8JsonDocBytes,
+} from '../utils/firebaseStorageMetrics';
 
 const execFileAsync = promisify(execFile);
 
-const FIREBASE_LIMIT_BYTES = 1024 * 1024 * 1024; // 1 GB limit
-let cachedServerFirebaseStorage: {
-  limitBytes: number;
-  usedBytes: number | null;
-  totalDocuments: number | null;
-  serverMeasured: boolean;
-  measuredAt: number;
-} | null = null;
+const FIREBASE_LIMIT_BYTES = FIREBASE_DISPLAY_LIMIT_BYTES; // 1 GB display limit
+const SERVER_STORAGE_CACHE_TTL_MS = 60_000;
+const MAX_SERVER_FIRESTORE_DOCS_SCAN = 20_000;
+const MAX_SERVER_STORAGE_FILES_SCAN = 10_000;
+const MAX_FIRESTORE_WALK_DEPTH = 6;
 
-async function measureServerFirebaseStorageSummary(): Promise<{
-  limitBytes: number;
-  usedBytes: number | null;
-  totalDocuments: number | null;
-  serverMeasured: boolean;
-  measuredAt: number;
-}> {
+let cachedServerFirebaseStorage: DetailedFirebaseStorageSummary | null = null;
+let customFirebaseStorageMeasurerForTesting:
+  | (() => Promise<DetailedFirebaseStorageSummary>)
+  | null = null;
+
+export function setFirebaseStorageMeasurerForTesting(
+  fn: (() => Promise<DetailedFirebaseStorageSummary>) | null
+): void {
+  customFirebaseStorageMeasurerForTesting = fn;
+  cachedServerFirebaseStorage = null;
+}
+
+export function invalidateServerFirebaseStorageCache(): void {
+  cachedServerFirebaseStorage = null;
+}
+
+function formatBackendMeasurementError(err: unknown): string {
+  const raw = String((err as any)?.message || err || 'Measurement failed');
+  if (/Could not load the default credentials|UNAUTHENTICATED|invalid-credential/i.test(raw)) {
+    return 'Firebase Admin SDK credentials unavailable on server; privileged cross-user measurement cannot run.';
+  }
+  if (/PERMISSION_DENIED|permission-denied|Missing or insufficient permissions/i.test(raw)) {
+    return 'Firebase IAM permission denied while measuring storage.';
+  }
+  if (/timeout|DEADLINE_EXCEEDED/i.test(raw)) {
+    return 'Firebase measurement request timed out before completion.';
+  }
+  return redactTelemetryText(raw, 180);
+}
+
+export async function measureServerFirebaseStorageSummary(options: {
+  forceRefresh?: boolean;
+} = {}): Promise<DetailedFirebaseStorageSummary> {
   const now = Date.now();
-  if (cachedServerFirebaseStorage && now - cachedServerFirebaseStorage.measuredAt < 60_000) {
+  if (
+    !options.forceRefresh &&
+    cachedServerFirebaseStorage &&
+    now - cachedServerFirebaseStorage.measuredAt < SERVER_STORAGE_CACHE_TTL_MS
+  ) {
+    return {
+      ...cachedServerFirebaseStorage,
+      isCached: true,
+      cacheAgeMs: Math.max(0, now - cachedServerFirebaseStorage.measuredAt),
+    };
+  }
+
+  if (customFirebaseStorageMeasurerForTesting) {
+    const customResult = await customFirebaseStorageMeasurerForTesting();
+    cachedServerFirebaseStorage = {
+      ...customResult,
+      isCached: false,
+      cacheAgeMs: 0,
+    };
     return cachedServerFirebaseStorage;
   }
 
   const fb = getFirebaseRuntimeInfo();
+  const bucketName = String(
+    runtimeServiceIntegrations?.firebase_storage?.customBucket || fb.storageBucket || ''
+  ).trim();
+
   if (!fb.projectId) {
-    return {
+    const emptyRes: DetailedFirebaseStorageSummary = {
+      status: 'Failed',
+      isCached: false,
+      measuredAt: now,
+      cacheAgeMs: 0,
+      warning: 'Firebase Project ID is not configured.',
+      source: 'unavailable',
+      serverMeasured: false,
       limitBytes: FIREBASE_LIMIT_BYTES,
       usedBytes: null,
+      availableBytes: null,
+      usedPercent: null,
       totalDocuments: null,
-      serverMeasured: false,
-      measuredAt: now,
+      totalFiles: null,
+      firestore: createEmptyFirestoreBreakdown({ error: 'Firebase Project ID not configured.' }),
+      storage: createEmptyStorageBreakdown(bucketName, { error: 'Firebase Project ID not configured.' }),
+      quotas: FIREBASE_PLAN_QUOTAS,
     };
+    cachedServerFirebaseStorage = emptyRes;
+    return emptyRes;
   }
 
+  if (!process.env.GOOGLE_APPLICATION_CREDENTIALS) {
+    process.env.GOOGLE_CLOUD_QUOTA_PROJECT = fb.projectId;
+  }
+  const adminApp = getApps().length > 0 ? getApp() : initializeApp({ projectId: fb.projectId });
+  const firestoreBreakdown = createEmptyFirestoreBreakdown();
+  const storageBreakdown = createEmptyStorageBreakdown(bucketName);
+
+  // A. Measure Firestore recursively across all root collections & nested subcollections
   try {
-    if (!process.env.GOOGLE_APPLICATION_CREDENTIALS) {
-      process.env.GOOGLE_CLOUD_QUOTA_PROJECT = fb.projectId;
-    }
-    const adminApp = getApps().length > 0 ? getApp() : initializeApp({ projectId: fb.projectId });
     const adminDb =
       isValidFirestoreDatabaseId(fb.databaseId) && fb.databaseId !== '(default)'
         ? getFirestore(adminApp, fb.databaseId)
@@ -95,52 +169,175 @@ async function measureServerFirebaseStorageSummary(): Promise<{
     const rootCols = await Promise.race([
       adminDb.listCollections(),
       new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('timeout')), 2500)
+        setTimeout(() => reject(new Error('timeout')), 3500)
       ),
     ]);
 
-    let usedBytes = 0;
-    let totalDocuments = 0;
+    const visitedNestedCols = new Set<string>();
+    const walkCollection = async (col: CollectionReference, depth: number): Promise<void> => {
+      if (depth > MAX_FIRESTORE_WALK_DEPTH) {
+        firestoreBreakdown.truncated = true;
+        return;
+      }
+      firestoreBreakdown.collectionCount += 1;
+      if (depth >= 2 && !visitedNestedCols.has(col.path)) {
+        visitedNestedCols.add(col.path);
+        firestoreBreakdown.nestedSubcollectionCount += 1;
+      }
 
-    for (const col of rootCols.slice(0, 25)) {
-      const snap = await col.limit(500).get();
-      for (const docSnap of snap.docs) {
-        totalDocuments += 1;
-        const jsonLen = Buffer.byteLength(JSON.stringify(docSnap.data() || {}), 'utf8');
-        usedBytes += jsonLen + Buffer.byteLength(docSnap.id, 'utf8') + 96;
+      let lastDoc: any = null;
+      while (firestoreBreakdown.documentCount < MAX_SERVER_FIRESTORE_DOCS_SCAN) {
+        let q: any = col.limit(400);
+        if (lastDoc) q = q.startAfter(lastDoc);
+        const snap = await q.get();
+        if (snap.empty) break;
 
-        if (col.id === 'users') {
-          const subCols = await docSnap.ref.listCollections();
-          for (const sub of subCols.slice(0, 20)) {
-            const subSnap = await sub.limit(300).get();
-            for (const subDoc of subSnap.docs) {
-              totalDocuments += 1;
-              const subLen = Buffer.byteLength(JSON.stringify(subDoc.data() || {}), 'utf8');
-              usedBytes += subLen + Buffer.byteLength(subDoc.id, 'utf8') + 96;
-            }
+        for (const docSnap of snap.docs) {
+          if (firestoreBreakdown.documentCount >= MAX_SERVER_FIRESTORE_DOCS_SCAN) {
+            firestoreBreakdown.truncated = true;
+            break;
+          }
+          const bytes = utf8JsonDocBytes(docSnap.id, docSnap.data());
+          const classified = classifyFirestoreDocPath(docSnap.ref.path);
+          firestoreBreakdown.documentCount += 1;
+          firestoreBreakdown.usedBytes += bytes;
+          firestoreBreakdown.categories[classified.category].count += 1;
+          firestoreBreakdown.categories[classified.category].bytes += bytes;
+          if (classified.isRecycleBin) {
+            firestoreBreakdown.recycleBinDocsCount += 1;
+            firestoreBreakdown.recycleBinDocsBytes += bytes;
+          }
+
+          const subCols = await docSnap.ref.listCollections().catch(() => []);
+          for (const subCol of subCols) {
+            await walkCollection(subCol, depth + 1);
           }
         }
+
+        if (snap.docs.length < 400) break;
+        lastDoc = snap.docs[snap.docs.length - 1];
+      }
+
+      if (firestoreBreakdown.documentCount >= MAX_SERVER_FIRESTORE_DOCS_SCAN) {
+        firestoreBreakdown.truncated = true;
+      }
+    };
+
+    for (const rootCol of rootCols) {
+      await walkCollection(rootCol, 1);
+      if (firestoreBreakdown.documentCount >= MAX_SERVER_FIRESTORE_DOCS_SCAN) {
+        firestoreBreakdown.truncated = true;
+        break;
       }
     }
 
-    cachedServerFirebaseStorage = {
-      limitBytes: FIREBASE_LIMIT_BYTES,
-      usedBytes,
-      totalDocuments,
-      serverMeasured: true,
-      measuredAt: now,
-    };
-    return cachedServerFirebaseStorage;
-  } catch {
-    cachedServerFirebaseStorage = {
-      limitBytes: FIREBASE_LIMIT_BYTES,
-      usedBytes: null,
-      totalDocuments: null,
-      serverMeasured: false,
-      measuredAt: now,
-    };
-    return cachedServerFirebaseStorage;
+    firestoreBreakdown.accessible = true;
+  } catch (err) {
+    firestoreBreakdown.accessible = false;
+    firestoreBreakdown.error = formatBackendMeasurementError(err);
   }
+
+  // B. Measure Firebase Storage separately across all user/app prefixes
+  if (!bucketName) {
+    storageBreakdown.accessible = false;
+    storageBreakdown.error = 'Firebase Storage bucket name is not configured.';
+  } else {
+    try {
+      const bucket = getStorage(adminApp).bucket(bucketName);
+      let pageToken: string | undefined = undefined;
+      while (storageBreakdown.fileCount < MAX_SERVER_STORAGE_FILES_SCAN) {
+        const [files, , apiResp] = await Promise.race([
+          bucket.getFiles({
+            maxResults: 500,
+            autoPaginate: false,
+            ...(pageToken ? { pageToken } : {}),
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('timeout')), 3500)
+          ),
+        ]);
+        const list = Array.isArray(files) ? files : [];
+        for (const file of list) {
+          if (storageBreakdown.fileCount >= MAX_SERVER_STORAGE_FILES_SCAN) {
+            storageBreakdown.truncated = true;
+            break;
+          }
+          const meta = (file as any).metadata || {};
+          const fileSize = Math.max(0, Number(meta.size || 0));
+          const cat = classifyStorageObject({
+            name: String((file as any).name || ''),
+            contentType: meta.contentType ? String(meta.contentType) : null,
+            customMetadata: meta.metadata || null,
+          });
+          storageBreakdown.fileCount += 1;
+          storageBreakdown.usedBytes += fileSize;
+          storageBreakdown.categories[cat].count += 1;
+          storageBreakdown.categories[cat].bytes += fileSize;
+        }
+        const nextToken = (apiResp as any)?.nextPageToken as string | undefined;
+        if (!nextToken) break;
+        pageToken = nextToken;
+      }
+      if (storageBreakdown.fileCount >= MAX_SERVER_STORAGE_FILES_SCAN) {
+        storageBreakdown.truncated = true;
+      }
+      storageBreakdown.accessible = true;
+    } catch (err) {
+      storageBreakdown.accessible = false;
+      storageBreakdown.error = formatBackendMeasurementError(err);
+    }
+  }
+
+  const fsOk = firestoreBreakdown.accessible;
+  const stOk = storageBreakdown.accessible;
+  const anyOk = fsOk || stOk;
+  const bothOk = fsOk && stOk;
+  const anyTruncated = firestoreBreakdown.truncated || storageBreakdown.truncated;
+
+  let status: StorageMeasurementStatus = 'Failed';
+  if (bothOk && !anyTruncated) {
+    status = 'Updated';
+  } else if (anyOk) {
+    status = 'Partial Measurement';
+  }
+
+  const warnings: string[] = [];
+  if (firestoreBreakdown.error) warnings.push(`Firestore: ${firestoreBreakdown.error}`);
+  if (storageBreakdown.error) warnings.push(`Storage: ${storageBreakdown.error}`);
+  if (firestoreBreakdown.truncated) warnings.push('Firestore scan reached scan limit; totals are partial.');
+  if (storageBreakdown.truncated) warnings.push('Storage scan reached object limit; totals are partial.');
+
+  const totalUsedBytes = anyOk
+    ? (fsOk ? firestoreBreakdown.usedBytes : 0) + (stOk ? storageBreakdown.usedBytes : 0)
+    : null;
+  const availableBytes =
+    totalUsedBytes !== null ? Math.max(0, FIREBASE_LIMIT_BYTES - totalUsedBytes) : null;
+  const usedPercent =
+    totalUsedBytes !== null
+      ? Math.min(100, Math.round((totalUsedBytes / FIREBASE_LIMIT_BYTES) * 10000) / 100)
+      : null;
+
+  const summary: DetailedFirebaseStorageSummary = {
+    status,
+    isCached: false,
+    measuredAt: now,
+    cacheAgeMs: 0,
+    warning: warnings.length > 0 ? warnings.join(' ') : null,
+    source: anyOk ? 'server_admin_sdk' : 'unavailable',
+    serverMeasured: anyOk,
+    limitBytes: FIREBASE_LIMIT_BYTES,
+    usedBytes: totalUsedBytes,
+    availableBytes,
+    usedPercent,
+    totalDocuments: fsOk ? firestoreBreakdown.documentCount : null,
+    totalFiles: stOk ? storageBreakdown.fileCount : null,
+    firestore: firestoreBreakdown,
+    storage: storageBreakdown,
+    quotas: FIREBASE_PLAN_QUOTAS,
+  };
+
+  cachedServerFirebaseStorage = summary;
+  return summary;
 }
 
 export type SystemErrorCategory =
@@ -1337,11 +1534,12 @@ export const systemManagementAdminRouter = Router();
 systemManagementAdminRouter.use(requireSuperAdmin);
 
 systemManagementAdminRouter.get('/overview', async (req: Request, res: Response) => {
+  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
   const [health, cdn, redis, firebaseStorageSummary] = await Promise.all([
     runRealHealthCheck(),
     inspectCdnAndSsl(req),
     optionalRedisCache.getStatusReport(false),
-    measureServerFirebaseStorageSummary(),
+    measureServerFirebaseStorageSummary({ forceRefresh }),
   ]);
   const indexes = inspectDatabaseIndexes();
   const openErrors = errorReports.filter((e) => e.status !== 'resolved').length;
@@ -1442,6 +1640,32 @@ systemManagementAdminRouter.get('/overview', async (req: Request, res: Response)
     },
     firebaseStorageSummary,
     recentActivities,
+  });
+});
+
+systemManagementAdminRouter.get('/firebase-storage', async (req: Request, res: Response) => {
+  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  const summary = await measureServerFirebaseStorageSummary({ forceRefresh });
+  return res.json({
+    success: true,
+    firebaseStorageSummary: summary,
+  });
+});
+
+systemManagementAdminRouter.post('/firebase-storage/refresh', async (_req: Request, res: Response) => {
+  invalidateServerFirebaseStorageCache();
+  const summary = await measureServerFirebaseStorageSummary({ forceRefresh: true });
+  return res.json({
+    success: true,
+    firebaseStorageSummary: summary,
+  });
+});
+
+systemManagementAdminRouter.post('/firebase-storage/invalidate', (_req: Request, res: Response) => {
+  invalidateServerFirebaseStorageCache();
+  return res.json({
+    success: true,
+    invalidatedAt: Date.now(),
   });
 });
 

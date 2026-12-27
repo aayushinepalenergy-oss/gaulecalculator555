@@ -18,12 +18,26 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getApps, getApp, initializeApp, App } from 'firebase-admin/app';
 import { getAuth, UserRecord } from 'firebase-admin/auth';
-import { getFirestore, Firestore } from 'firebase-admin/firestore';
+import { getFirestore, Firestore, CollectionReference } from 'firebase-admin/firestore';
+import { getStorage } from 'firebase-admin/storage';
 import {
   requireSuperAdmin,
   verifyFirebaseIdToken,
   VerifiedFirebaseIdToken,
+  getFirebaseRuntimeInfo,
 } from './api';
+import { invalidateServerFirebaseStorageCache } from './systemManagementApi';
+import {
+  classifyFirestoreDocPath,
+  classifyStorageObject,
+  createEmptyFirestoreBreakdown,
+  createEmptyStorageBreakdown,
+  DetailedFirebaseStorageSummary,
+  FIREBASE_DISPLAY_LIMIT_BYTES,
+  FIREBASE_PLAN_QUOTAS,
+  StorageMeasurementStatus,
+  utf8JsonDocBytes,
+} from '../utils/firebaseStorageMetrics';
 import {
   AccountActionHistoryRecord,
   AccountStatusValue,
@@ -46,7 +60,7 @@ const SUPER_ADMIN_EMAIL = (process.env.SUPER_ADMIN_EMAIL || 'gaulecalculator@gma
   .trim()
   .toLowerCase();
 
-function loadFirebaseAppletConfig(): { projectId?: string; firestoreDatabaseId?: string } {
+function loadFirebaseAppletConfig(): { projectId?: string; firestoreDatabaseId?: string; storageBucket?: string } {
   try {
     const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(cfgPath)) {
@@ -67,6 +81,9 @@ const FIRESTORE_DATABASE_ID = resolveFirestoreDatabaseId(
   process.env.FIREBASE_DATABASE_ID,
   APPLET_CFG.firestoreDatabaseId
 );
+const FIREBASE_STORAGE_BUCKET = String(
+  process.env.FIREBASE_STORAGE_BUCKET || APPLET_CFG.storageBucket || ''
+).trim();
 
 export interface GovernancePersistenceAdapter {
   listAuthUsers: () => Promise<Array<{
@@ -1159,5 +1176,292 @@ accountGovernanceUserRouter.post('/heartbeat', async (req: Request, res: Respons
     verificationReason: String(govDoc?.verificationReason || ''),
     verifiedAt: typeof govDoc?.verifiedAt === 'number' ? govDoc.verifiedAt : null,
     notifications,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// AUTHENTICATED USER-SCOPED STORAGE MEASUREMENT (/api/v1/account/storage-*)
+// Strictly reads ONLY caller's own UID data & Storage prefixes.
+// ---------------------------------------------------------------------------
+const USER_STORAGE_CACHE_TTL_MS = 60_000;
+const userStorageSummaryCache = new Map<string, DetailedFirebaseStorageSummary>();
+let customUserStorageMeasurerForTesting:
+  | ((uid: string) => Promise<DetailedFirebaseStorageSummary>)
+  | null = null;
+
+export function setUserStorageMeasurerForTesting(
+  fn: ((uid: string) => Promise<DetailedFirebaseStorageSummary>) | null
+): void {
+  customUserStorageMeasurerForTesting = fn;
+  userStorageSummaryCache.clear();
+}
+
+export function invalidateUserStorageCache(uid?: string): void {
+  if (uid) {
+    userStorageSummaryCache.delete(uid);
+  } else {
+    userStorageSummaryCache.clear();
+  }
+}
+
+function classifyBackendStorageError(err: unknown): string {
+  const msg = String((err as any)?.message || err || 'Measurement failed');
+  if (isFirestoreIamPermissionError(err) || /UNAUTHENTICATED|invalid-credential/i.test(msg)) {
+    return 'Backend Admin SDK credentials or IAM permissions are unavailable for privileged server-side measurement.';
+  }
+  if (/timeout|DEADLINE_EXCEEDED/i.test(msg)) {
+    return 'Firebase user storage measurement timed out.';
+  }
+  return msg.slice(0, 180);
+}
+
+export async function measureUserFirebaseStorageSummary(
+  uid: string,
+  options: { forceRefresh?: boolean } = {}
+): Promise<DetailedFirebaseStorageSummary> {
+  const safeUid = String(uid || '').trim();
+  const now = Date.now();
+  const cached = userStorageSummaryCache.get(safeUid);
+  if (!options.forceRefresh && cached && now - cached.measuredAt < USER_STORAGE_CACHE_TTL_MS) {
+    return {
+      ...cached,
+      isCached: true,
+      cacheAgeMs: Math.max(0, now - cached.measuredAt),
+    };
+  }
+
+  if (customUserStorageMeasurerForTesting) {
+    const res = await customUserStorageMeasurerForTesting(safeUid);
+    const stamped = { ...res, isCached: false, cacheAgeMs: 0 };
+    userStorageSummaryCache.set(safeUid, stamped);
+    return stamped;
+  }
+
+  const runtime = getFirebaseRuntimeInfo();
+  const bucketName = String(runtime.storageBucket || FIREBASE_STORAGE_BUCKET || '').trim();
+  const fsBreakdown = createEmptyFirestoreBreakdown();
+  const stBreakdown = createEmptyStorageBreakdown(bucketName);
+
+  // A. Measure UID's own Firestore tree (`users/{uid}` + recursive subcollections + UID-owned top collections)
+  try {
+    const db = getAdminFirestore();
+    const userDocRef = db.collection('users').doc(safeUid);
+    const visitedNested = new Set<string>();
+    const MAX_DOCS = 8000;
+    const MAX_DEPTH = 6;
+
+    const recordDoc = (docPath: string, docId: string, data: unknown) => {
+      const bytes = utf8JsonDocBytes(docId, data);
+      const cls = classifyFirestoreDocPath(docPath);
+      fsBreakdown.documentCount += 1;
+      fsBreakdown.usedBytes += bytes;
+      fsBreakdown.categories[cls.category].count += 1;
+      fsBreakdown.categories[cls.category].bytes += bytes;
+      if (cls.isRecycleBin) {
+        fsBreakdown.recycleBinDocsCount += 1;
+        fsBreakdown.recycleBinDocsBytes += bytes;
+      }
+    };
+
+    const walkSubcollection = async (col: CollectionReference, depth: number): Promise<void> => {
+      if (depth > MAX_DEPTH) {
+        fsBreakdown.truncated = true;
+        return;
+      }
+      fsBreakdown.collectionCount += 1;
+      if (depth >= 2 && !visitedNested.has(col.path)) {
+        visitedNested.add(col.path);
+        fsBreakdown.nestedSubcollectionCount += 1;
+      }
+      let lastDoc: any = null;
+      while (fsBreakdown.documentCount < MAX_DOCS) {
+        let q: any = col.limit(400);
+        if (lastDoc) q = q.startAfter(lastDoc);
+        const snap = await q.get();
+        if (snap.empty) break;
+        for (const d of snap.docs) {
+          if (fsBreakdown.documentCount >= MAX_DOCS) {
+            fsBreakdown.truncated = true;
+            break;
+          }
+          recordDoc(d.ref.path, d.id, d.data());
+          const nested = await d.ref.listCollections().catch(() => []);
+          for (const sub of nested) {
+            await walkSubcollection(sub, depth + 1);
+          }
+        }
+        if (snap.docs.length < 400) break;
+        lastDoc = snap.docs[snap.docs.length - 1];
+      }
+    };
+
+    const rootSnap = await Promise.race([
+      userDocRef.get(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 3500)),
+    ]);
+    if (rootSnap.exists) {
+      fsBreakdown.collectionCount += 1;
+      recordDoc(rootSnap.ref.path, rootSnap.id, rootSnap.data());
+    }
+
+    const userSubCols = await userDocRef.listCollections();
+    for (const subCol of userSubCols) {
+      await walkSubcollection(subCol, 1);
+    }
+
+    for (const ownedTop of ['shared_hisab', 'direct_ad_requests', 'feedback_tickets']) {
+      const snap = await db.collection(ownedTop).where('ownerUid', '==', safeUid).limit(500).get().catch(() => null);
+      if (snap && !snap.empty) {
+        fsBreakdown.collectionCount += 1;
+        for (const d of snap.docs) {
+          recordDoc(d.ref.path, d.id, d.data());
+          const nested = await d.ref.listCollections().catch(() => []);
+          for (const sub of nested) {
+            await walkSubcollection(sub, 2);
+          }
+        }
+      }
+    }
+
+    fsBreakdown.accessible = true;
+  } catch (err) {
+    fsBreakdown.accessible = false;
+    fsBreakdown.error = classifyBackendStorageError(err);
+  }
+
+  // B. Measure UID-owned Firebase Storage prefixes separately
+  if (!bucketName) {
+    stBreakdown.accessible = false;
+    stBreakdown.error = 'Firebase Storage bucket is not configured.';
+  } else {
+    try {
+      const bucket = getStorage(getAdminApp()).bucket(bucketName);
+      const prefixes = [
+        `users/${safeUid}/`,
+        `direct_ads/requests/${safeUid}/`,
+        `feedback_attachments/${safeUid}/`,
+        `backups/${safeUid}/`,
+        `attachments/${safeUid}/`,
+        `invoices/${safeUid}/`,
+        `documents/${safeUid}/`,
+        `temporary/${safeUid}/`,
+        `temp/${safeUid}/`,
+      ];
+      const seenFiles = new Set<string>();
+      for (const prefix of prefixes) {
+        let pageToken: string | undefined = undefined;
+        do {
+          const [files, , apiResp] = await Promise.race([
+            bucket.getFiles({
+              prefix,
+              maxResults: 500,
+              autoPaginate: false,
+              ...(pageToken ? { pageToken } : {}),
+            }),
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 3500)),
+          ]);
+          const list = Array.isArray(files) ? files : [];
+          for (const f of list) {
+            const name = String((f as any).name || '');
+            if (!name || seenFiles.has(name)) continue;
+            seenFiles.add(name);
+            const meta = (f as any).metadata || {};
+            const size = Math.max(0, Number(meta.size || 0));
+            const cat = classifyStorageObject({
+              name,
+              contentType: meta.contentType ? String(meta.contentType) : null,
+              customMetadata: meta.metadata || null,
+            });
+            stBreakdown.fileCount += 1;
+            stBreakdown.usedBytes += size;
+            stBreakdown.categories[cat].count += 1;
+            stBreakdown.categories[cat].bytes += size;
+          }
+          pageToken = (apiResp as any)?.nextPageToken as string | undefined;
+        } while (pageToken && stBreakdown.fileCount < 10_000);
+      }
+      stBreakdown.accessible = true;
+    } catch (err) {
+      stBreakdown.accessible = false;
+      stBreakdown.error = classifyBackendStorageError(err);
+    }
+  }
+
+  const fsOk = fsBreakdown.accessible;
+  const stOk = stBreakdown.accessible;
+  const anyOk = fsOk || stOk;
+  const bothOk = fsOk && stOk;
+
+  let status: StorageMeasurementStatus = 'Failed';
+  if (bothOk && !fsBreakdown.truncated && !stBreakdown.truncated) {
+    status = 'Updated';
+  } else if (anyOk) {
+    status = 'Partial Measurement';
+  }
+
+  const warnings: string[] = [];
+  if (fsBreakdown.error) warnings.push(`Firestore: ${fsBreakdown.error}`);
+  if (stBreakdown.error) warnings.push(`Storage: ${stBreakdown.error}`);
+  if (fsBreakdown.truncated) warnings.push('Firestore scan hit scan cap; usage is partial.');
+  if (stBreakdown.truncated) warnings.push('Storage scan hit file cap; usage is partial.');
+
+  const totalUsed = anyOk
+    ? (fsOk ? fsBreakdown.usedBytes : 0) + (stOk ? stBreakdown.usedBytes : 0)
+    : null;
+  const availableBytes =
+    totalUsed !== null ? Math.max(0, FIREBASE_DISPLAY_LIMIT_BYTES - totalUsed) : null;
+  const usedPercent =
+    totalUsed !== null
+      ? Math.min(100, Math.round((totalUsed / FIREBASE_DISPLAY_LIMIT_BYTES) * 10000) / 100)
+      : null;
+
+  const summary: DetailedFirebaseStorageSummary = {
+    status,
+    isCached: false,
+    measuredAt: now,
+    cacheAgeMs: 0,
+    warning: warnings.length > 0 ? warnings.join(' ') : null,
+    source: anyOk ? 'user_backend_sdk' : 'unavailable',
+    serverMeasured: anyOk,
+    limitBytes: FIREBASE_DISPLAY_LIMIT_BYTES,
+    usedBytes: totalUsed,
+    availableBytes,
+    usedPercent,
+    totalDocuments: fsOk ? fsBreakdown.documentCount : null,
+    totalFiles: stOk ? stBreakdown.fileCount : null,
+    firestore: fsBreakdown,
+    storage: stBreakdown,
+    quotas: FIREBASE_PLAN_QUOTAS,
+  };
+
+  userStorageSummaryCache.set(safeUid, summary);
+  return summary;
+}
+
+accountGovernanceUserRouter.get('/storage-summary', async (req: Request, res: Response) => {
+  const caller = await verifyCallerBearerToken(req);
+  if (!caller || !caller.uid) {
+    return res.status(401).json({ success: false, error: 'Authenticated account required.' });
+  }
+  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  const summary = await measureUserFirebaseStorageSummary(caller.uid, { forceRefresh });
+  return res.json({
+    success: true,
+    uid: caller.uid,
+    firebaseStorageSummary: summary,
+  });
+});
+
+accountGovernanceUserRouter.post('/storage-invalidate', async (req: Request, res: Response) => {
+  const caller = await verifyCallerBearerToken(req);
+  if (!caller || !caller.uid) {
+    return res.status(401).json({ success: false, error: 'Authenticated account required.' });
+  }
+  invalidateUserStorageCache(caller.uid);
+  invalidateServerFirebaseStorageCache();
+  return res.json({
+    success: true,
+    uid: caller.uid,
+    invalidatedAt: Date.now(),
   });
 });

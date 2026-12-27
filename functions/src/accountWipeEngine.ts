@@ -133,6 +133,7 @@ export function buildUserStoragePrefixes(uid: string): string[] {
   return [
     `users/${uid}/`,
     `direct_ads/requests/${uid}/`,
+    `feedback_attachments/${uid}/`,
     `backups/${uid}/`,
     `attachments/${uid}/`,
     `invoices/${uid}/`,
@@ -156,6 +157,7 @@ export function buildUserStorageVerifySubprefixes(uid: string): string[] {
     `users/${uid}/photos/`,
     `users/${uid}/scanned/`,
     `direct_ads/requests/${uid}/`,
+    `feedback_attachments/${uid}/`,
     `backups/${uid}/`,
     `attachments/${uid}/`,
     `invoices/${uid}/`,
@@ -403,8 +405,8 @@ export async function executeServerAccountDataWipe(
 
     await adapter.deleteUserRootDoc(uid);
 
-    // Step 4: Paginated deletion of owned top-level docs (`shared_hisab` + nested `access_logs`, `direct_ad_requests`)
-    for (const ownedCol of ['shared_hisab', 'direct_ad_requests']) {
+    // Step 4: Paginated deletion of owned top-level docs (`shared_hisab` + nested `access_logs`, `direct_ad_requests`, `feedback_tickets`)
+    for (const ownedCol of ['shared_hisab', 'direct_ad_requests', 'feedback_tickets']) {
       let page = 0;
       while (page < MAX_PAGES_PER_COLLECTION) {
         page += 1;

@@ -2,18 +2,19 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * GAULE CALCULATOR — STORAGE MONITOR ENGINE (PART 2)
+ * GAULE CALCULATOR — STORAGE MONITOR ENGINE (PART 2 + ADVANCED FIREBASE UPGRADE)
  *
- * Accurately measures and separates Local Storage vs Cloud Storage metrics:
- * - Local Storage: exact byte sizes across UID-scoped localStorage keys, Room mirror,
- *   Recycle Bin, Version History, Sync Queue, pending permanent deletes, inline attachments,
- *   and navigator.storage.estimate() capacity where supported.
- * - Cloud Storage: live Cloud record counts, exact Storage file sizes via Firebase Storage
- *   listAll/getMetadata, backups footprint, and explicitly labeled ESTIMATED Cloud Database size.
- * - NO Clear Cache functionality anywhere.
+ * Accurately measures and separates Local Storage vs Cloud Firestore vs Firebase Storage metrics:
+ * - Firestore Storage: user documents, nested subcollections, hisab & calculation records,
+ *   invoices & history, Recycle Bin snapshots, and other app collections.
+ * - Firebase Storage: Images, PDFs, Documents, Uploaded files (backups/receipts/feedback/ads),
+ *   and Other user-owned files via Storage metadata & E2EE customMetadata.mimeType.
+ * - Recycle Bin rule: soft-deleted/Recycle Bin records stay counted in Used Storage until
+ *   Firebase confirms permanent deletion.
+ * - Offline/pending rule: pending permanent deletions are NOT counted as completed deletion.
  */
 
-import { collection, getDocs } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocs } from 'firebase/firestore';
 import { deleteObject, getMetadata, listAll, ref } from 'firebase/storage';
 import { auth, db, storage } from '../firebase/config';
 import { normalizeSyncModuleName } from '../firebase/firestoreSanitizer';
@@ -22,18 +23,35 @@ import {
   StorageMonitorReport,
   StorageTrendPoint,
 } from './mdmTypes';
+import {
+  classifyFirestoreDocPath,
+  classifyStorageObject,
+  createEmptyFirestoreBreakdown,
+  createEmptyStorageBreakdown,
+  FIREBASE_PLAN_QUOTAS,
+  StorageMeasurementStatus,
+  utf8JsonDocBytes,
+} from './firebaseStorageMetrics';
+import {
+  fetchUserBackendStorageSummary,
+  invalidateAllClientStorageCaches,
+  notifyBackendStorageCacheInvalidation,
+} from './firebaseUsageEstimator';
 import { offlineRoomDb, isUnsyncedState } from './offlineRoomDb';
 import { getRecycleBinItems } from './recycleBinEngine';
 
 const TRENDS_KEY_PREFIX = 'ghaule_storage_trends_v1_';
 const LAST_REPORT_PREFIX = 'ghaule_storage_report_v1_';
 const CLEANUP_HISTORY_PREFIX = 'ghaule_storage_cleanup_v1_';
+const REPORT_CACHE_TTL_MS = 60_000;
 const MAX_TREND_POINTS = 14;
 
 export interface ClassifiedStorageFile {
   path: string;
   bytes: number;
   category: 'attachment' | 'backup' | 'temp' | 'failed_upload' | 'orphan' | 'duplicate';
+  contentType?: string | null;
+  customMetadata?: Record<string, unknown> | null;
   md5Hash?: string;
   updatedAt?: number;
 }
@@ -65,6 +83,12 @@ const MODULE_LABELS: Record<string, string> = {
   bankInvestment: 'Bank & Investment',
   milkManagement: 'Dairy Management',
   ramNaamJaap: 'Ram Naam Jaap',
+  invoices: 'Invoices & Receipts',
+  incomeExpense: 'Income & Expense',
+  goldSilver: 'Gold & Silver',
+  tractor: 'Tractor / Khet Jotai',
+  documents: 'Documents',
+  photos: 'Photos',
   recycleBin: 'Recycle Bin',
   versionHistory: 'Version History',
   profile: 'Profile & Settings',
@@ -74,16 +98,32 @@ const MODULE_LABELS: Record<string, string> = {
 const CLOUD_QUERY_MODULES = [
   'notes',
   'history',
+  'calculations',
   'savedRecords',
+  'customers',
+  'milkRecords',
+  'milkDiary',
   'ramNaamJaap',
   'hamroPasal',
   'milkManagement',
   'bankInvestment',
+  'byajLedger',
+  'invoices',
+  'incomeExpense',
+  'goldSilver',
+  'tractor',
+  'documents',
+  'photos',
   'branding',
   'privateProfile',
+  'devices',
+  'syncMetadata',
   'recycle_bin',
+  'recycleBin',
   'versionHistory',
   'backups',
+  'sharedHisabIndex',
+  'savedSharedHisab',
 ];
 
 function utf8ByteLength(str: string | null | undefined): number {
@@ -214,6 +254,13 @@ export function clearStorageMonitorCache(uid: string): void {
   } catch {}
 }
 
+export function invalidateAllStorageCaches(uid?: string): void {
+  if (uid) {
+    clearStorageMonitorCache(uid);
+  }
+  invalidateAllClientStorageCaches(uid);
+}
+
 function readCleanupMeta(uid: string): StoredCleanupMeta {
   if (!uid || typeof localStorage === 'undefined') {
     return { lastCleanupAt: null, lastCleanupStatus: 'idle', lastCleanupReclaimedBytes: 0 };
@@ -261,19 +308,31 @@ function saveStorageTrendPoint(uid: string, point: StorageTrendPoint): StorageTr
   return updated;
 }
 
+interface RawStorageFileEntry {
+  path: string;
+  bytes: number;
+  contentType?: string | null;
+  customMetadata?: Record<string, unknown> | null;
+  md5Hash?: string;
+  updatedAt?: number;
+  isBackup: boolean;
+}
+
 async function listStorageFolderRecursive(
   folderRef: ReturnType<typeof ref>,
   depth = 0
-): Promise<Array<{ path: string; bytes: number; md5Hash?: string; updatedAt?: number; isBackup: boolean }>> {
+): Promise<RawStorageFileEntry[]> {
   if (depth > 16) return [];
   const res = await listAll(folderRef);
-  const out: Array<{ path: string; bytes: number; md5Hash?: string; updatedAt?: number; isBackup: boolean }> = [];
+  const out: RawStorageFileEntry[] = [];
   for (const itemRef of res.items) {
     try {
       const meta = await getMetadata(itemRef);
       out.push({
         path: itemRef.fullPath,
         bytes: Number(meta.size || 0),
+        contentType: meta.contentType || null,
+        customMetadata: meta.customMetadata || null,
         md5Hash: meta.md5Hash,
         updatedAt: meta.updated ? Date.parse(meta.updated) : undefined,
         isBackup: itemRef.fullPath.includes('/backups/'),
@@ -323,57 +382,134 @@ function collectActiveReferencedStoragePaths(
 
 function classifyUserStorageFiles(
   uid: string,
-  rawFiles: Array<{ path: string; bytes: number; md5Hash?: string; updatedAt?: number; isBackup?: boolean }>,
+  rawFiles: Array<{
+    path: string;
+    bytes: number;
+    contentType?: string | null;
+    customMetadata?: Record<string, unknown> | null;
+    md5Hash?: string;
+    updatedAt?: number;
+    isBackup?: boolean;
+  }>,
   referencedPaths: Set<string>
 ): ClassifiedStorageFile[] {
   const out: ClassifiedStorageFile[] = [];
   const seenSignatures = new Set<string>();
+  const allowedPrefixes = [
+    `users/${uid}/`,
+    `direct_ads/requests/${uid}/`,
+    `feedback_attachments/${uid}/`,
+  ];
 
   for (const f of rawFiles) {
     const p = String(f.path || '');
-    if (!p.startsWith(`users/${uid}/`)) continue;
+    if (!allowedPrefixes.some((pref) => p.startsWith(pref))) continue;
     const cleanPath = p.split('#')[0].split('?')[0];
     const bytes = Math.max(0, Number(f.bytes || 0));
 
     if (f.isBackup || cleanPath.includes('/backups/')) {
-      out.push({ path: cleanPath, bytes, category: 'backup', md5Hash: f.md5Hash, updatedAt: f.updatedAt });
+      out.push({
+        path: cleanPath,
+        bytes,
+        category: 'backup',
+        contentType: f.contentType,
+        customMetadata: f.customMetadata,
+        md5Hash: f.md5Hash,
+        updatedAt: f.updatedAt,
+      });
       continue;
     }
-    if (cleanPath.includes('/temp/') || cleanPath.includes('/tmp/')) {
-      out.push({ path: cleanPath, bytes, category: 'temp', md5Hash: f.md5Hash, updatedAt: f.updatedAt });
+    if (cleanPath.includes('/temp/') || cleanPath.includes('/tmp/') || cleanPath.includes('/temporary/')) {
+      out.push({
+        path: cleanPath,
+        bytes,
+        category: 'temp',
+        contentType: f.contentType,
+        customMetadata: f.customMetadata,
+        md5Hash: f.md5Hash,
+        updatedAt: f.updatedAt,
+      });
       continue;
     }
     if (cleanPath.includes('/failed/') || cleanPath.includes('/incomplete/') || bytes === 0) {
-      out.push({ path: cleanPath, bytes, category: 'failed_upload', md5Hash: f.md5Hash, updatedAt: f.updatedAt });
+      out.push({
+        path: cleanPath,
+        bytes,
+        category: 'failed_upload',
+        contentType: f.contentType,
+        customMetadata: f.customMetadata,
+        md5Hash: f.md5Hash,
+        updatedAt: f.updatedAt,
+      });
       continue;
     }
 
     const isReferenced = referencedPaths.has(cleanPath);
     const sig = f.md5Hash ? `md5:${f.md5Hash}` : `name:${cleanPath.split('/').pop()}:${bytes}`;
     if (!isReferenced && seenSignatures.has(sig)) {
-      out.push({ path: cleanPath, bytes, category: 'duplicate', md5Hash: f.md5Hash, updatedAt: f.updatedAt });
+      out.push({
+        path: cleanPath,
+        bytes,
+        category: 'duplicate',
+        contentType: f.contentType,
+        customMetadata: f.customMetadata,
+        md5Hash: f.md5Hash,
+        updatedAt: f.updatedAt,
+      });
       continue;
     }
     seenSignatures.add(sig);
 
     if (referencedPaths.size > 0 && !isReferenced) {
-      out.push({ path: cleanPath, bytes, category: 'orphan', md5Hash: f.md5Hash, updatedAt: f.updatedAt });
+      out.push({
+        path: cleanPath,
+        bytes,
+        category: 'orphan',
+        contentType: f.contentType,
+        customMetadata: f.customMetadata,
+        md5Hash: f.md5Hash,
+        updatedAt: f.updatedAt,
+      });
     } else {
-      out.push({ path: cleanPath, bytes, category: 'attachment', md5Hash: f.md5Hash, updatedAt: f.updatedAt });
+      out.push({
+        path: cleanPath,
+        bytes,
+        category: 'attachment',
+        contentType: f.contentType,
+        customMetadata: f.customMetadata,
+        md5Hash: f.md5Hash,
+        updatedAt: f.updatedAt,
+      });
     }
   }
   return out;
 }
 
 export async function calculateStorageMonitorReport(
-  uid: string
+  uid: string,
+  options?: { forceRefresh?: boolean }
 ): Promise<StorageMonitorReport> {
   const cleanUid = String(uid || '').trim();
   const isGuest = !cleanUid || cleanUid.startsWith('guest_');
   const now = Date.now();
+  const testProvider = (globalThis as any).__GHAULE_TEST_CLOUD_STORAGE_PROVIDER__;
   const isOffline =
     Boolean((globalThis as any).__GHAULE_OFFLINE_TEST__) ||
     (typeof navigator !== 'undefined' && navigator.onLine === false);
+
+  if (!options?.forceRefresh && !testProvider && !isGuest) {
+    const cached = getCachedStorageReport(cleanUid);
+    if (
+      cached &&
+      now - cached.calculatedAt < REPORT_CACHE_TTL_MS &&
+      Boolean(cached.isOffline) === isOffline
+    ) {
+      return {
+        ...cached,
+        isCached: true,
+      };
+    }
+  }
 
   const moduleStats = new Map<
     string,
@@ -397,7 +533,6 @@ export async function calculateStorageMonitorReport(
     for (let i = 0; i < localStorage.length; i += 1) {
       const key = localStorage.key(i);
       if (!key) continue;
-      // Ignore deletion tracking & notification state so wiped accounts reflect clean zero state
       if (
         key.startsWith('ghaule_acct_del_req_v1_') ||
         key.startsWith('ghaule_del_gen_v1_') ||
@@ -458,9 +593,11 @@ export async function calculateStorageMonitorReport(
   const versionEntries = isGuest ? [] : offlineRoomDb.getVersionHistory(cleanUid);
   const tombstones = isGuest ? [] : offlineRoomDb.getTombstonesForUid(cleanUid);
 
-  const pendingSyncCount = queue.filter((q) => q.status === 'pending' || q.status === 'processing' || q.status === 'failed').length;
+  const pendingSyncCount = queue.filter(
+    (q) => q.status === 'pending' || q.status === 'processing' || q.status === 'failed'
+  ).length;
   const pendingPermanentDeleteCount = queue.filter(
-    (q) => q.operationType === 'PERMANENT_DELETE' && q.status !== 'completed'
+    (q) => q.operationType === 'PERMANENT_DELETE' && q.status !== 'completed' && q.status !== 'cancelled'
   ).length;
   const activeLocalRecords = roomRecords.filter((r) => !r.deleted && r.module !== 'recycle_bin');
 
@@ -474,7 +611,6 @@ export async function calculateStorageMonitorReport(
     }
   } catch {}
 
-  // Cloud stats: query real Cloud Database & Cloud Storage when online & authenticated
   let cloudRecordCount = 0;
   let estimatedCloudDbBytes = 0;
   let storageFileCount = 0;
@@ -491,9 +627,17 @@ export async function calculateStorageMonitorReport(
   let duplicateFilesCount = 0;
   let duplicateFilesBytes = 0;
   let usageSourceNote = 'Available Cloud usage info';
+  let measurementStatus: StorageMeasurementStatus = 'Updated';
+  let warning: string | null = null;
+  let source: StorageMonitorReport['source'] = 'local_sync_mirror';
 
-  const testProvider = (globalThis as any).__GHAULE_TEST_CLOUD_STORAGE_PROVIDER__;
+  const fsBreakdown = createEmptyFirestoreBreakdown();
+  const stBreakdown = createEmptyStorageBreakdown(
+    String((storage as any)?.app?.options?.storageBucket || '')
+  );
+
   if (typeof testProvider === 'function' && !isGuest) {
+    source = 'test_provider';
     const cloudInfo = await testProvider(cleanUid);
     cloudRecordCount = Number(cloudInfo?.recordCount || 0);
     estimatedCloudDbBytes = Number(cloudInfo?.estimatedDatabaseBytes || 0);
@@ -511,25 +655,81 @@ export async function calculateStorageMonitorReport(
     duplicateFilesCount = Number(cloudInfo?.duplicateFilesCount || 0);
     duplicateFilesBytes = Number(cloudInfo?.duplicateFilesBytes || 0);
     if (cloudInfo?.usageSourceNote) usageSourceNote = String(cloudInfo.usageSourceNote);
+    if (cloudInfo?.measurementStatus) measurementStatus = cloudInfo.measurementStatus;
+    if (cloudInfo?.warning) warning = String(cloudInfo.warning);
+
+    if (cloudInfo?.firestoreBreakdown) {
+      Object.assign(fsBreakdown, cloudInfo.firestoreBreakdown);
+    } else {
+      fsBreakdown.accessible = true;
+      fsBreakdown.usedBytes = estimatedCloudDbBytes;
+      fsBreakdown.documentCount = cloudRecordCount;
+      fsBreakdown.nestedSubcollectionCount = Number(cloudInfo?.nestedSubcollectionCount || 0);
+      fsBreakdown.recycleBinDocsCount = Number(cloudInfo?.recycleBinDocsCount || 0);
+      fsBreakdown.recycleBinDocsBytes = Number(cloudInfo?.recycleBinDocsBytes || 0);
+    }
+    if (cloudInfo?.storageBreakdown) {
+      Object.assign(stBreakdown, cloudInfo.storageBreakdown);
+    } else {
+      stBreakdown.accessible = true;
+      stBreakdown.usedBytes = storageFilesBytes + backupBytes;
+      stBreakdown.fileCount = storageFileCount + backupCount;
+      stBreakdown.categories.uploadedFiles.count = backupCount + attachmentsCount;
+      stBreakdown.categories.uploadedFiles.bytes = backupBytes + attachmentsBytes;
+    }
   } else if (!isGuest && !isOffline && auth?.currentUser?.uid === cleanUid) {
+    source = 'client_sdk';
     try {
+      // Try trusted backend measurement scoped to caller's UID first (provides full recursive subcollection scan)
+      const backendSummary = await fetchUserBackendStorageSummary({
+        forceRefresh: options?.forceRefresh,
+      });
+
       const cloudRawPayloads: unknown[] = [];
+      let clientFsReadOk = false;
+
+      // Include root `users/{uid}` document
+      try {
+        const rootSnap = await getDoc(doc(db, 'users', cleanUid));
+        clientFsReadOk = true;
+        if (rootSnap.exists()) {
+          const raw = rootSnap.data() || {};
+          const bytes = utf8JsonDocBytes(rootSnap.id, raw);
+          fsBreakdown.documentCount += 1;
+          fsBreakdown.collectionCount += 1;
+          fsBreakdown.usedBytes += bytes;
+          fsBreakdown.categories.userDocuments.count += 1;
+          fsBreakdown.categories.userDocuments.bytes += bytes;
+        }
+      } catch {}
+
       for (const colName of CLOUD_QUERY_MODULES) {
         try {
           const snap = await getDocs(collection(db, 'users', cleanUid, colName));
+          clientFsReadOk = true;
+          fsBreakdown.collectionCount += 1;
           snap.forEach((d) => {
             const raw = d.data() || {};
-            if (raw.deleted === true) return;
             cloudRawPayloads.push(raw);
-            const jsonBytes = utf8ByteLength(JSON.stringify(raw)) + 128;
-            estimatedCloudDbBytes += jsonBytes;
+            // Physical Firestore document size ALWAYS counts (including Recycle Bin & unpurged deleted envelopes!)
+            const jsonBytes = utf8JsonDocBytes(d.id, raw);
+            const cls = classifyFirestoreDocPath(d.ref.path);
+            fsBreakdown.documentCount += 1;
+            fsBreakdown.usedBytes += jsonBytes;
+            fsBreakdown.categories[cls.category].count += 1;
+            fsBreakdown.categories[cls.category].bytes += jsonBytes;
+            if (cls.isRecycleBin) {
+              fsBreakdown.recycleBinDocsCount += 1;
+              fsBreakdown.recycleBinDocsBytes += jsonBytes;
+            }
+
             if (colName === 'backups') {
               backupCount += 1;
               backupBytes += Number(raw.data?.sizeBytes || 0);
             } else {
               cloudRecordCount += 1;
               const modKey =
-                colName === 'recycle_bin'
+                colName === 'recycle_bin' || colName === 'recycleBin'
                   ? 'recycleBin'
                   : colName === 'versionHistory'
                   ? 'versionHistory'
@@ -541,11 +741,39 @@ export async function calculateStorageMonitorReport(
           });
         } catch {}
       }
-      const rawFiles = await listStorageFolderRecursive(ref(storage, `users/${cleanUid}`));
+      fsBreakdown.accessible = clientFsReadOk;
+      estimatedCloudDbBytes = fsBreakdown.usedBytes;
+
+      const rawFiles: RawStorageFileEntry[] = [];
+      let clientStReadOk = false;
+      for (const storagePrefix of [
+        `users/${cleanUid}`,
+        `direct_ads/requests/${cleanUid}`,
+        `feedback_attachments/${cleanUid}`,
+      ]) {
+        try {
+          const listed = await listStorageFolderRecursive(ref(storage, storagePrefix));
+          rawFiles.push(...listed);
+          clientStReadOk = true;
+        } catch {
+          // Prefix may be empty or restricted by Storage Rules
+        }
+      }
+
       const referenced = collectActiveReferencedStoragePaths(cleanUid, cloudRawPayloads);
       const classified = classifyUserStorageFiles(cleanUid, rawFiles, referenced);
 
       for (const cf of classified) {
+        const storageCat = classifyStorageObject({
+          name: cf.path,
+          contentType: cf.contentType,
+          customMetadata: cf.customMetadata,
+        });
+        stBreakdown.fileCount += 1;
+        stBreakdown.usedBytes += cf.bytes;
+        stBreakdown.categories[storageCat].count += 1;
+        stBreakdown.categories[storageCat].bytes += cf.bytes;
+
         if (cf.category === 'backup') {
           continue;
         }
@@ -567,6 +795,7 @@ export async function calculateStorageMonitorReport(
           duplicateFilesBytes += cf.bytes;
         }
       }
+      stBreakdown.accessible = clientStReadOk;
 
       const storageBackupsBytes = classified
         .filter((f) => f.category === 'backup')
@@ -574,26 +803,83 @@ export async function calculateStorageMonitorReport(
       if (storageBackupsBytes > backupBytes) {
         backupBytes = storageBackupsBytes;
       }
-      usageSourceNote =
-        'Database footprint is estimated from active synced documents; file sizes are measured live from Cloud Storage for your account. Cloud Console totals reflect project-wide reporting and may lag behind live deletions.';
-    } catch {
+
+      // If privileged user-scoped backend summary succeeded, use its authoritative recursive Firestore & Storage figures
+      if (backendSummary && backendSummary.serverMeasured) {
+        source = 'user_backend_sdk';
+        if (backendSummary.firestore.accessible) {
+          Object.assign(fsBreakdown, backendSummary.firestore);
+          estimatedCloudDbBytes = backendSummary.firestore.usedBytes;
+          cloudRecordCount = Math.max(cloudRecordCount, backendSummary.firestore.documentCount);
+        }
+        if (backendSummary.storage.accessible) {
+          Object.assign(stBreakdown, backendSummary.storage);
+          storageFilesBytes = backendSummary.storage.usedBytes;
+          storageFileCount = backendSummary.storage.fileCount;
+        }
+        measurementStatus = backendSummary.status;
+        warning = backendSummary.warning;
+        usageSourceNote =
+          'Verified recursively via Firebase backend across your documents, nested subcollections, Recycle Bin, and Storage files.';
+      } else {
+        measurementStatus =
+          clientFsReadOk && clientStReadOk
+            ? 'Updated'
+            : clientFsReadOk || clientStReadOk
+            ? 'Partial Measurement'
+            : 'Failed';
+        if (backendSummary?.warning) {
+          warning = `${backendSummary.warning} Showing client-SDK measurement for readable paths.`;
+        }
+        usageSourceNote =
+          'Firestore footprint is calculated across your cloud documents (including Recycle Bin); Firebase Storage file sizes are measured live from Cloud Storage.';
+      }
+    } catch (err: any) {
+      measurementStatus = 'Failed';
+      warning = String(err?.message || 'Unable to measure Firebase storage.');
       usageSourceNote = 'Using last known local sync mirror while Cloud connection is unavailable.';
     }
   } else if (!isGuest) {
-    const syncedRoom = roomRecords.filter((r) => !isUnsyncedState(r.syncState) && !r.deleted);
-    cloudRecordCount = syncedRoom.length;
-    estimatedCloudDbBytes = syncedRoom.reduce(
+    source = 'local_sync_mirror';
+    // Offline or not signed in: include active synced records AND active Recycle Bin / pending permanent deletions
+    const syncedOrPendingCloud = roomRecords.filter(
+      (r) => (!isUnsyncedState(r.syncState) && !r.deleted) || r.syncState === 'PENDING_UPLOAD'
+    );
+    cloudRecordCount = syncedOrPendingCloud.length + recycleItems.length;
+    estimatedCloudDbBytes = syncedOrPendingCloud.reduce(
       (sum, r) => sum + utf8ByteLength(JSON.stringify(r.payload || {})) + 192,
       0
     );
-    syncedRoom.forEach((r) => {
+    const recycleEstimatedBytes = recycleItems.reduce(
+      (sum, r) => sum + utf8ByteLength(JSON.stringify(r)) + 192,
+      0
+    );
+    estimatedCloudDbBytes += recycleEstimatedBytes;
+    syncedOrPendingCloud.forEach((r) => {
       const m = touchModule(String(r.module || 'other'));
       m.cloudCount += 1;
       m.estCloudBytes += utf8ByteLength(JSON.stringify(r.payload || {})) + 192;
     });
+    fsBreakdown.accessible = false;
+    fsBreakdown.usedBytes = estimatedCloudDbBytes;
+    fsBreakdown.documentCount = cloudRecordCount;
+    fsBreakdown.recycleBinDocsCount = recycleItems.length;
+    fsBreakdown.recycleBinDocsBytes = recycleEstimatedBytes;
+    measurementStatus = isOffline ? 'Partial Measurement' : 'Failed';
+    warning = isOffline
+      ? 'Offline mode: live Firebase measurement unavailable; showing last synced mirror estimate.'
+      : 'Sign in with Google to verify live Firebase storage.';
     usageSourceNote = isOffline
       ? 'Offline mode: showing estimated Cloud footprint based on synced records on this device.'
       : 'Estimated from synced records.';
+  }
+
+  if (pendingPermanentDeleteCount > 0 && !isGuest) {
+    const pendingMsg = `${pendingPermanentDeleteCount} permanent deletion(s) pending Firebase confirmation; Used Storage remains counted until confirmed.`;
+    warning = warning ? `${warning} ${pendingMsg}` : pendingMsg;
+    if (measurementStatus === 'Updated') {
+      measurementStatus = 'Partial Measurement';
+    }
   }
 
   const cleanupMeta = isGuest
@@ -620,10 +906,20 @@ export async function calculateStorageMonitorReport(
     storageFilesBytes: storageFilesBytes + backupBytes,
   });
 
+  // When using client/test provider where backupBytes may not have been added to storageFilesBytes, preserve legacy addition
+  const cloudTotalBytes =
+    source === 'user_backend_sdk'
+      ? fsBreakdown.usedBytes + stBreakdown.usedBytes
+      : estimatedCloudDbBytes + storageFilesBytes + backupBytes;
+
   const report: StorageMonitorReport = {
     ownerUid: cleanUid || 'guest',
     calculatedAt: now,
     isOffline,
+    measurementStatus,
+    isCached: false,
+    warning,
+    source,
     local: {
       totalBytes: localTotalBytes,
       databaseBytes: Math.max(0, localTotalBytes - recycleBinBytes - versionHistoryBytes - pendingQueueBytes),
@@ -648,13 +944,17 @@ export async function calculateStorageMonitorReport(
       usageBytes,
     },
     cloud: {
-      isEstimatedDatabase: true,
+      isEstimatedDatabase: source !== 'user_backend_sdk',
       estimatedDatabaseBytes: estimatedCloudDbBytes,
       recordCount: cloudRecordCount,
       storageFileCount,
       storageFilesBytes,
       backupCount,
       backupBytes,
+      nestedSubcollectionCount: fsBreakdown.nestedSubcollectionCount,
+      recycleBinDocsCount: fsBreakdown.recycleBinDocsCount,
+      recycleBinDocsBytes: fsBreakdown.recycleBinDocsBytes,
+      pendingPermanentDeleteCount,
       attachmentsBytes,
       attachmentsCount,
       tempFilesBytes,
@@ -667,9 +967,12 @@ export async function calculateStorageMonitorReport(
       lastCleanupAt: cleanupMeta.lastCleanupAt,
       lastCleanupStatus: cleanupMeta.lastCleanupStatus,
       lastCleanupReclaimedBytes: cleanupMeta.lastCleanupReclaimedBytes,
-      totalBytes: estimatedCloudDbBytes + storageFilesBytes + backupBytes,
+      totalBytes: cloudTotalBytes,
       usageSourceNote,
     },
+    firestoreBreakdown: fsBreakdown,
+    storageBreakdown: stBreakdown,
+    quotas: FIREBASE_PLAN_QUOTAS,
     modules,
     trends,
   };
@@ -833,7 +1136,11 @@ export async function runSafeStorageCleanup(
     lastCleanupReclaimedBytes: reclaimedBytes,
   });
 
-  await calculateStorageMonitorReport(cleanUid).catch(() => {});
+  if (deletedCount > 0) {
+    invalidateAllStorageCaches(cleanUid);
+    void notifyBackendStorageCacheInvalidation();
+  }
+  await calculateStorageMonitorReport(cleanUid, { forceRefresh: true }).catch(() => {});
 
   return {
     uid: cleanUid,

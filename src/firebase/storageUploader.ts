@@ -435,6 +435,7 @@ export function getUserOwnedStoragePrefixes(uid: string): string[] {
   return [
     `users/${uid}`,
     `direct_ads/requests/${uid}`,
+    `feedback_attachments/${uid}`,
     `backups/${uid}`,
     `attachments/${uid}`,
     `invoices/${uid}`,

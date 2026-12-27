@@ -84,7 +84,8 @@ import { DataManagerDashboardMetrics, VersionHistoryEntry } from '../utils/mdmTy
 import { isCurrentDeviceRevoked, MAX_ACTIVE_DEVICES_PER_ACCOUNT } from '../utils/deviceManager';
 import { cloudBackupManager } from '../utils/cloudBackupManager';
 import { getCurrentMdmSchemaVersion, getLatestMigrationReport } from '../utils/schemaMigration';
-import { clearStorageMonitorCache, getCachedStorageReport } from '../utils/storageMonitor';
+import { clearStorageMonitorCache, getCachedStorageReport, invalidateAllStorageCaches } from '../utils/storageMonitor';
+import { notifyBackendStorageCacheInvalidation } from '../utils/firebaseUsageEstimator';
 import { keyEscrowManager } from '../security/keyEscrowManager';
 
 export type DataUpdateCategory =
@@ -1251,6 +1252,13 @@ class SyncEngine {
 
     const now = item.updatedAt || Date.now();
     const collectionPath = this.resolveCloudPath(uid, String(item.collection), item.id);
+    const isDelete = item.action === 'delete';
+
+    // Never allow a stale Sync Queue write/create/update to resurrect a permanently deleted record
+    if (!isDelete && offlineRoomDb.hasTombstone(uid, String(item.collection), item.id)) {
+      this.removeFromLegacyQueue(uid, String(item.collection), item.id);
+      return;
+    }
 
     const savedRec = offlineRoomDb.upsertLocalPending({
       ownerUid: uid,
@@ -1262,6 +1270,11 @@ class SyncEngine {
       updatedAt: now,
       version: item.version,
     });
+
+    if (!isDelete && !savedRec) {
+      this.removeFromLegacyQueue(uid, String(item.collection), item.id);
+      return;
+    }
 
     const queue = this.getLegacyPendingQueue(uid);
     const filtered = queue.filter((q) => !(q.collection === item.collection && q.id === item.id));
@@ -2556,8 +2569,33 @@ class SyncEngine {
         updatedAt: rec.updatedAt,
         version: rec.version,
       });
-      if (isPermanentDelete && rec.operationId) {
-        offlineRoomDb.updateQueueOperationStatus(uid, rec.operationId, 'completed');
+      if (isPermanentDelete) {
+        if (rec.operationId) {
+          offlineRoomDb.updateQueueOperationStatus(uid, rec.operationId, 'completed');
+        }
+        offlineRoomDb
+          .getSyncQueue(uid)
+          .filter(
+            (op) =>
+              op.operationType === 'PERMANENT_DELETE' &&
+              op.recordId === rec.recordId &&
+              op.status !== 'completed' &&
+              op.status !== 'cancelled'
+          )
+          .forEach((op) => {
+            offlineRoomDb.updateQueueOperationStatus(uid, op.operationId, 'completed');
+          });
+        offlineRoomDb.upsertTombstone({
+          recordId: rec.recordId,
+          ownerUid: uid,
+          moduleName: modName,
+          originalCollection: modName,
+          originalDocumentId: rec.recordId,
+          deletionGeneration: rec.deletionGeneration ?? offlineRoomDb.getDeletionGeneration(uid),
+          deletedAt: coerceFiniteTimestamp(rec.updatedAt, Date.now()),
+          operationId: rec.operationId || `perm_sync_${Date.now()}`,
+          serverConfirmed: true,
+        });
       }
       if (typeof window !== 'undefined') {
         localStorage.removeItem(`ghaule_synced_v_${uid}_${rec.module}_${rec.recordId}`);
@@ -2819,20 +2857,27 @@ class SyncEngine {
         .getPendingAndFailedForUid(currentUid)
         .filter((r) => String(r.module) !== 'profile');
       const allPendingOrFailed = rawPendingOrFailed.filter((rec) => {
+        const isPermanentDeleteOp =
+          rec.action === 'delete' && Boolean(rec.payload?.permanentlyDeleted);
+        const isTombstonedWrite =
+          !isPermanentDeleteOp &&
+          offlineRoomDb.hasTombstone(currentUid, String(rec.module), rec.recordId);
         const isStaleByTs =
           serverTombstone.deletedBeforeAt > 0 &&
           coerceFiniteTimestamp(rec.updatedAt, 0) <= serverTombstone.deletedBeforeAt;
         const isStaleByGen =
           serverTombstone.deletionGeneration > 0 &&
           Number(rec.deletionGeneration ?? 0) < serverTombstone.deletionGeneration;
-        if (isStaleByTs || isStaleByGen) {
+        if (isTombstonedWrite || isStaleByTs || isStaleByGen) {
           offlineRoomDb.removeRecordByKey(currentUid, rec.localKey);
           if (rec.operationId) {
             offlineRoomDb.updateQueueOperationStatus(
               currentUid,
               rec.operationId,
               'cancelled',
-              'Stale pre-deletion record discarded'
+              isTombstonedWrite
+                ? 'Blocked stale sync for permanently deleted record'
+                : 'Stale pre-deletion record discarded'
             );
           }
           this.removeFromLegacyQueue(currentUid, String(rec.module), rec.recordId);
@@ -2883,6 +2928,7 @@ class SyncEngine {
       let maxRetry = 0;
       let anyFailed = false;
       let permanentAuthFailure = false;
+      let confirmedPermanentDeletesCount = 0;
       let cursor = 0;
 
       const worker = async () => {
@@ -2903,6 +2949,11 @@ class SyncEngine {
             this.notifyListeners();
 
             await this.uploadSingleRoomRecord(currentUid, rec);
+            const wasPermanentDelete =
+              rec.action === 'delete' && Boolean(rec.payload?.permanentlyDeleted);
+            if (wasPermanentDelete) {
+              confirmedPermanentDeletesCount += 1;
+            }
             if (capturedEpoch !== this.syncEpoch) {
               offlineRoomDb.markSynced(currentUid, rec.localKey, Date.now());
               this.removeFromLegacyQueue(currentUid, String(rec.module), rec.recordId);
@@ -2972,6 +3023,11 @@ class SyncEngine {
         offlineRoomDb.touchCurrentDeviceSync(currentUid, Date.now());
         void retryPendingStorageCleanup(currentUid).catch(() => {});
         void this.updateCloudSyncMetadata(currentUid);
+      }
+
+      if (confirmedPermanentDeletesCount > 0) {
+        invalidateAllStorageCaches(currentUid);
+        void notifyBackendStorageCacheInvalidation();
       }
 
       this.notifyListeners();
@@ -3734,6 +3790,8 @@ class SyncEngine {
     }
 
     clearStorageMonitorCache(uid);
+    invalidateAllStorageCaches(uid);
+    void notifyBackendStorageCacheInvalidation();
     this.resetUidSyncMetrics(uid);
 
     return { deletedDocs, deletedFiles };

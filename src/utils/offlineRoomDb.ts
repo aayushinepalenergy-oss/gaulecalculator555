@@ -699,13 +699,18 @@ export const offlineRoomDb = {
   upsertTombstone(tombstone: Omit<PermanentDeletionTombstone, 'tombstoneKey' | 'permanent'>): PermanentDeletionTombstone {
     const mod = normalizeSyncModuleName(tombstone.moduleName, tombstone.recordId);
     const tombstoneKey = makeTombstoneKey(tombstone.ownerUid, mod, tombstone.recordId);
+    const map = readTombstonesForUid(tombstone.ownerUid);
+    const existing = map.get(tombstoneKey);
     const entry: PermanentDeletionTombstone = {
       ...tombstone,
+      serverConfirmed:
+        typeof tombstone.serverConfirmed === 'boolean'
+          ? tombstone.serverConfirmed
+          : Boolean(existing?.serverConfirmed),
       moduleName: mod,
       tombstoneKey,
       permanent: true,
     };
-    const map = readTombstonesForUid(tombstone.ownerUid);
     map.set(tombstoneKey, entry);
     persistTombstonesForUid(tombstone.ownerUid, map);
     return entry;
@@ -1339,6 +1344,7 @@ export const offlineRoomDb = {
         deletionGeneration,
         deletedAt: updatedAt,
         operationId,
+        serverConfirmed: false,
       });
       this.purgeVersionHistoryForRecord(ownerUid, recordId);
     } else if (!isDelete && module !== 'recycle_bin') {

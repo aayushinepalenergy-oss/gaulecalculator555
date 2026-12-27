@@ -29,6 +29,10 @@ import { emitRecycleBinUpdated } from './recycleBinEngine';
 import { userDriveCrypto } from '../security/userDriveCrypto';
 import { keyEscrowManager } from '../security/keyEscrowManager';
 import { clearStorageMonitorCache } from './storageMonitor';
+import {
+  invalidateAllClientStorageCaches,
+  notifyBackendStorageCacheInvalidation,
+} from './firebaseUsageEstimator';
 import { purgeScannedDocumentsForUid } from './docScannerStorage';
 
 export const ACCOUNT_DELETION_CONFIRMATION_WORD = 'DELETE';
@@ -821,6 +825,8 @@ async function runCloudAccountDeletionPipeline(
       requestId,
     };
     saveDataDeletionNotification(uid, notif);
+    invalidateAllClientStorageCaches(uid);
+    void notifyBackendStorageCacheInvalidation();
     emitDeletionUpdate(completedReq, notif);
 
     return {
